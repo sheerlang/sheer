@@ -1,0 +1,59 @@
+module examples.workflow.row_polymorphism_retry
+
+import std.time.clock.{Clock}
+
+@doc("External service port queried inside a row-polymorphic retry loop.")
+pub effect Gateway {
+    fn checkHealth() -> Result<String, String>
+        effects { suspends }
+}
+
+@doc("Timing wrapper returned by synchronous duration measurement.")
+pub struct Timed<T> {
+    pub value: T,
+    pub elapsedMs: Int64,
+}
+
+@doc("Measures a synchronous row-polymorphic closure (Eff never contains suspends).")
+pub fn measureSync<T, effects Eff>(op: fn() -> T effects { Eff }) -> Timed<T>
+    effects { Clock, Eff }
+{
+    let start = Clock.nowMillis()
+    let val = op()
+    let finish = Clock.nowMillis()
+    let elapsed = if start >= 0 && finish >= start { finish - start } else { 0 }
+    return Timed { value: val, elapsedMs: elapsed }
+}
+
+@doc("Retries an async row-polymorphic operation up to maxAttempts times.")
+@why("Row variable Eff ranges over non-suspending rows so pure, sync, and async closures all compose via covariant effect subtyping.")
+pub fn withRetry<T, E, effects Eff>(maxAttempts: Int32, op: fn() -> Result<T, E> effects { suspends, Eff }) -> Result<T, E>
+    requires maxAttempts >= 1 && maxAttempts <= 10
+    effects { Clock, suspends, Eff }
+{
+    let mut attempt = 1
+    while attempt < maxAttempts
+        invariant attempt >= 1 && attempt <= maxAttempts
+        decreases maxAttempts - attempt
+    {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(_) => {
+                let _ = Clock.nowMillis()
+                attempt += 1
+            },
+        }
+    }
+    return op().await
+}
+
+@doc("Demonstrates passing pure, synchronous-Clock, and async-Gateway closures into withRetry.")
+pub fn runRetryExamples() -> Result<String, String>
+    effects { Clock, Gateway, suspends }
+{
+    let pureVal = withRetry(maxAttempts: 3, op: () => Ok(42)).await?
+    let stamped = withRetry(maxAttempts: 2, op: () => Ok(Clock.nowMillis())).await?
+    let status = withRetry(maxAttempts: 3, op: () => Gateway.checkHealth().await).await?
+    let measured = measureSync(() => pureVal)
+    return Ok("${status}:${stamped}:${measured.value}")
+}

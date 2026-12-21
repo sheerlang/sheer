@@ -1,0 +1,4 @@
+[tools]
+go = "1.26.5"
+"github:Z3Prover/z3" = "z3-5.5.0"
+"github:leanprover/elan" = "4.5.0"

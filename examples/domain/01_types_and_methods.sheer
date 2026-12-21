@@ -1,0 +1,68 @@
+@doc("Domain value types, refined wrapper types, enums, and value methods.")
+module examples.domain.types_and_methods
+
+@doc("0-50% discount percentage capped by company pricing policy.")
+@why("Caps promotional discounts centrally so no caller can construct an invalid rate.")
+pub type DiscountPct(Int32) where value >= 0 && value <= 50
+
+@doc("Customer loyalty tier.")
+pub enum Tier {
+    Standard,
+    Silver,
+    Vip(Int32),
+}
+
+@doc("Single line item on a sales order.")
+pub struct OrderLine {
+    pub sku: String,
+    pub qty: Int32,
+    unitPrice: Int32,
+}
+
+@doc("Constructs an OrderLine with validated positive quantity and non-negative unit price.")
+pub fn OrderLine.create(sku: String, qty: Int32, unitPrice: Int32) -> OrderLine
+    requires qty >= 1 && qty <= 1000
+    requires unitPrice >= 0 && unitPrice <= 1000000
+    ensures result.qty == qty && result.unitPrice == unitPrice
+{
+    return OrderLine { sku: sku, qty: qty, unitPrice: unitPrice }
+}
+
+@doc("Computes the line item subtotal in minor currency units.")
+pub fn subtotal(self: OrderLine) -> Int32
+    requires self.qty >= 0 && self.qty <= 1000
+    requires self.unitPrice >= 0 && self.unitPrice <= 1000000
+    ensures result >= 0 && result == self.qty * self.unitPrice
+{
+    return self.qty * self.unitPrice
+}
+
+@doc("Applies this discount percentage to a non-negative amount.")
+pub fn applyDiscount(self: DiscountPct, amount: Int32) -> Int32
+    requires amount >= 0 && amount <= 1000000
+    ensures result >= 0 && result <= amount
+{
+    return amount - (amount * self.value()) / 100
+}
+
+@doc("Computes bonus discount points for a customer loyalty tier.")
+pub fn bonusRate(self: Tier) -> Int32
+    ensures result >= 0 && result <= 20
+{
+    return match self {
+        Tier.Standard | Tier.Silver => 5,
+        Tier.Vip(extra) => if extra >= 0 && extra <= 20 { extra } else { 20 },
+    }
+}
+
+@doc("Quotes a discounted total for a line item.")
+pub fn quoteLine(tier: Tier, promoPct: Int32) -> Result<Int32, String>
+    requires promoPct >= 0 && promoPct <= 50
+{
+    let line = OrderLine.create(sku: "BOOK-001", qty: 2, unitPrice: 1500)
+    let promo = DiscountPct.from(promoPct)?
+    let gross = line.subtotal()
+    let discounted = promo.applyDiscount(gross)
+    let bonus = tier.bonusRate()
+    return Ok(discounted - bonus)
+}

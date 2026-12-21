@@ -1,0 +1,112 @@
+module examples.workflow.unit_tests_mocking_test
+
+import std.time.clock.{Clock}
+
+@doc("Order persistence effect exercised under deterministic test mocks.")
+pub effect OrderStore {
+    fn insertOrder(customer: String, atMs: Int64) -> Result<Int64, String>
+        effects { suspends }
+}
+
+@doc("Workflow under test combining Clock and OrderStore.")
+pub fn placeOrder(customer: String) -> Result<Int64, String>
+    effects { Clock, OrderStore, suspends }
+{
+    let now = Clock.nowMillis()
+    return OrderStore.insertOrder(customer: customer, atMs: now).await
+}
+
+@doc("Pure immutable test clock returning a fixed epoch timestamp.")
+struct FixedClock {
+    nowMs: Int64,
+}
+
+impl Clock for FixedClock {
+    fn nowMillis(self) -> Int64 {
+        return self.nowMs
+    }
+}
+
+@doc("Stateful test clock actor that advances deterministically between operations.")
+actor FakeClock(startMs: Int64)
+    requires startMs >= 0
+{
+    state currentMs: Int64 = startMs
+
+    invariant self.currentMs >= startMs
+
+    @exclusive
+    pub fn advance(self, deltaMs: Int64)
+        requires deltaMs >= 0
+    {
+        self.currentMs += deltaMs
+    }
+}
+
+impl Clock for FakeClock
+    effects { stateful }
+{
+    @exclusive
+    fn nowMillis(self) -> Int64 {
+        return self.currentMs
+    }
+}
+
+@doc("Stateful in-memory OrderStore actor for OS-effect-zero unit testing.")
+actor InMemoryDb() {
+    state nextId: Int64 = 1
+    state auditLog: List<String> = []
+
+    invariant self.nextId >= 1
+
+    @exclusive
+    pub fn count(self) -> Int32
+        ensures result >= 0
+    {
+        return self.auditLog.len()
+    }
+}
+
+impl OrderStore for InMemoryDb
+    effects { stateful }
+{
+    @exclusive
+    fn insertOrder(self, customer: String, atMs: Int64) -> Result<Int64, String> {
+        let assigned = self.nextId
+        self.nextId += 1
+        self.auditLog.push("${assigned}:${customer}@${atMs}")
+        return Ok(assigned)
+    }
+}
+
+@doc("Verifies order placement with FixedClock and InMemoryDb under OS-effect-zero @test isolation.")
+@test
+fn testFixedClockCheckout() {
+    let db = InMemoryDb()
+    let outcome = with {
+        Clock: FixedClock { nowMs: 1700000000000 },
+        OrderStore: db,
+    } {
+        placeOrder("alice").await
+    }
+    assert outcome == Ok(1)
+    assert db.count() == 1
+}
+
+@doc("Verifies multi-step checkout with stateful FakeClock and InMemoryDb.")
+@test
+fn testStatefulFakeClockCheckout() {
+    let clock = FakeClock(1700000000000)
+    let db = InMemoryDb()
+    let pairOk = with {
+        Clock: clock,
+        OrderStore: db,
+    } {
+        let first = placeOrder("alice").await
+        clock.advance(5000)
+        let second = placeOrder("bob").await
+        first == Ok(1) && second == Ok(2)
+    }
+    assert pairOk
+    assert db.count() == 2
+}

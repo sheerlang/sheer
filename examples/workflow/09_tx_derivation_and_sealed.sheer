@@ -1,0 +1,83 @@
+module examples.workflow.tx_derivation_and_sealed
+
+@doc("Authenticated caller identity returned by the sealed Auth boundary.")
+pub struct Principal {
+    pub subject: String,
+    pub role: String,
+}
+
+@doc("Security-critical authentication effect sealed to its defining module in production.")
+@why("Prevents external production modules from forging Auth implementations or blind-shadowing Auth.")
+@sealed
+pub effect Auth {
+    fn verifyToken(token: String) -> Result<Principal, String>
+        effects { suspends }
+}
+
+@doc("Production verifier allowed because it lives inside Auth's defining module.")
+pub struct PrefixVerifier {
+    requiredPrefix: String,
+}
+
+impl Auth for PrefixVerifier {
+    fn verifyToken(self, token: String) -> Result<Principal, String> {
+        if token.startsWith(self.requiredPrefix) {
+            return Ok(Principal { subject: token, role: "operator" })
+        }
+        return Err("unauthorized")
+    }
+}
+
+@doc("Transactional database effect supporting self-returning derived transaction handles.")
+pub effect Db {
+    fn beginTx() -> Result<Db, String>
+        effects { suspends }
+
+    fn commit() -> Result<Unit, String>
+        effects { suspends }
+
+    fn rollback() -> Result<Unit, String>
+        effects { suspends }
+
+    fn recordTransfer(actorId: String, fromAccount: String, toAccount: String, amount: Int32) -> Result<Unit, String>
+        requires amount >= 1 && amount <= 1000000
+        effects { suspends }
+}
+
+@doc("Executes a transfer against an explicit derived transaction handle tracked via uses(tx).")
+fn applyInTx(tx: Db, actorId: String, fromAccount: String, toAccount: String, amount: Int32) -> Result<Unit, String>
+    requires amount >= 1 && amount <= 1000000
+    effects { uses(tx), suspends }
+{
+    return with { Db: tx } {
+        Db.recordTransfer(
+            actorId: actorId,
+            fromAccount: fromAccount,
+            toAccount: toAccount,
+            amount: amount,
+        ).await
+    }
+}
+
+@doc("Authenticates the caller, opens a derived Db transaction, and commits or rolls back atomically.")
+pub fn authorizedTransfer(token: String, fromAccount: String, toAccount: String, amount: Int32) -> Result<Unit, String>
+    requires amount >= 1 && amount <= 1000000
+    effects { Auth, Db, suspends }
+{
+    let principal = Auth.verifyToken(token).await?
+    let tx = Db.beginTx().await?
+    let outcome = applyInTx(
+        tx: tx,
+        actorId: principal.subject,
+        fromAccount: fromAccount,
+        toAccount: toAccount,
+        amount: amount,
+    ).await
+    return match outcome {
+        Ok(_) => tx.commit().await,
+        Err(reason) => {
+            let _ = tx.rollback().await
+            Err(reason)
+        },
+    }
+}

@@ -1,0 +1,44 @@
+@doc("""
+Demonstrates multi-line structured documentation, architectural rationale,
+and @sensitive taint boundaries enforced by `sheer doc` (SHR-DOC-SENS-001).
+""")
+module examples.domain.sensitive_and_doc
+
+@doc("""
+Opaque bearer API token.
+Must contain at least 16 characters and must never leak into public API specs.
+""")
+@why("""
+Wrapping raw tokens in a @sensitive refined type prevents accidental logging,
+serialization, or exposure across public `sheer doc` boundaries.
+""")
+@sensitive
+pub type ApiToken(String) where value.len() >= 16
+
+@doc("Internal customer profile containing sensitive credential material.")
+pub struct CustomerSecret {
+    pub customerId: String,
+    pub displayName: String,
+    @sensitive
+    passwordHash: String,
+    @sensitive
+    taxId: String,
+}
+
+@doc("Sanitized customer summary safe for external specification and response projection.")
+pub struct PublicCustomer {
+    pub customerId: String,
+    pub displayName: String,
+}
+
+@doc("""
+Projects an internal CustomerSecret to a safe PublicCustomer summary.
+All @sensitive fields are intentionally stripped at this boundary.
+""")
+@why("""
+Explicit projection keeps PII and credential hashes confined to internal domain logic
+while giving API handlers a verified non-sensitive transfer type.
+""")
+pub fn toPublicSummary(self: CustomerSecret) -> PublicCustomer {
+    return PublicCustomer { customerId: self.customerId, displayName: self.displayName }
+}

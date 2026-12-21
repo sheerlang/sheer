@@ -1,0 +1,66 @@
+module examples.workflow.structured_concurrency
+
+@doc("Catalog pricing port queried concurrently inside task scope.")
+pub effect Catalog {
+    fn fetchPrice(sku: String) -> Result<Int32, String>
+        effects { suspends }
+}
+
+@doc("Customer profile port queried concurrently inside task scope.")
+pub effect Profile {
+    fn fetchTier(customerId: String) -> Result<String, String>
+        effects { suspends }
+}
+
+@doc("Combined response assembled from concurrent child tasks.")
+pub struct QuoteSummary {
+    pub tier: String,
+    pub price: Int32,
+}
+
+@doc("Fans out two independent queries and cancels+joins siblings automatically on failure.")
+pub fn fetchQuote(customerId: String, sku: String) -> Result<QuoteSummary, String>
+    effects { Catalog, Profile, suspends }
+{
+    return task scope {
+        let tierTask = spawn {
+            Profile.fetchTier(customerId).await
+        }
+        let priceTask = spawn {
+            Catalog.fetchPrice(sku).await
+        }
+        let tier = tierTask.await?
+        let price = priceTask.await?
+        Ok(QuoteSummary { tier: tier, price: price })
+    }
+}
+
+@doc("Demonstrates dynamic batch fan-out using a scope-local List<Task<Result<Int32, String>>>.")
+pub fn fetchBatchTotal(skus: List<String>) -> Result<Int32, String>
+    requires skus.len() <= 1000
+    effects { Catalog, suspends }
+{
+    return task scope {
+        let mut tasks: List<Task<Result<Int32, String>>> = List.new()
+        for i in 0..<skus.len()
+            invariant tasks.len() == i
+        {
+            let sku = skus[i]
+            let taskHandle = spawn {
+                Catalog.fetchPrice(sku).await
+            }
+            tasks.push(taskHandle)
+        }
+        let mut total = 0
+        for j in 0..<tasks.len()
+            invariant total >= 0 && total <= j * 1000000
+        {
+            let price = tasks[j].await?
+            if price < 0 || price > 1000000 {
+                return Err("price out of bounds")
+            }
+            total += price
+        }
+        Ok(total)
+    }
+}

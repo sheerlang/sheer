@@ -1,0 +1,26 @@
+module examples.domain.contextual_identifiers
+
+@doc("Demonstrates that contextual keywords remain legal as field names and local identifiers.")
+pub struct OrderRecord {
+    pub type: String,
+    pub state: String,
+    pub scope: String,
+    pub actor: String,
+}
+
+@doc("Reads contextual field names and binds contextual local identifiers cleanly.")
+pub fn summarizeOrder(order: OrderRecord) -> String {
+    let kind = order.type
+    let current = order.state
+    let actor = order.actor
+    let scope = order.scope
+    let result = 42
+    let mut effects = 0
+    effects += 1
+    let invariant = true
+    let where = "tokyo"
+    if invariant && result == 42 && effects == 1 {
+        return "${kind}:${current}:${actor}:${scope}:${where}"
+    }
+    return kind
+}

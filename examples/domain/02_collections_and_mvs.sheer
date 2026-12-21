@@ -1,0 +1,61 @@
+module examples.domain.collections_and_mvs
+
+@doc("Value wallet demonstrating disjoint mutable references under Managed Value Semantics.")
+pub struct Wallet {
+    pub owner: String,
+    pub balance: Int32,
+}
+
+@doc("Transfers funds between two syntactically disjoint mutable wallets.")
+pub fn transfer(mut from: Wallet, mut to: Wallet, amount: Int32) -> Bool
+    requires from.balance >= 0 && from.balance <= 1000000000
+    requires to.balance >= 0 && to.balance <= 1000000000
+    requires amount >= 1 && amount <= 1000000
+    ensures from.balance + to.balance == old(from.balance) + old(to.balance)
+{
+    if from.balance < amount {
+        return false
+    }
+    from.balance -= amount
+    to.balance += amount
+    return true
+}
+
+@doc("Demonstrates CoW value copy, slicing, compaction, and insertion-ordered vs content equality.")
+pub fn inspectCollections() -> Bool {
+    let mut base: List<Int32> = [10, 20, 30, 40, 50]
+    let snapshot = base
+    base.push(60)
+    let copiedIndependently = snapshot.len() == 5 && base.len() == 6
+
+    let window = base.slice(1..<4)
+    let compacted = window.compact()
+    let sliceOk = compacted.len() == 3
+
+    let mut left: Map<String, Int32> = Map.new()
+    left.insert(key: "alpha", value: 1)
+    left.insert(key: "beta", value: 2)
+
+    let mut right: Map<String, Int32> = Map.new()
+    right.insert(key: "beta", value: 2)
+    right.insert(key: "alpha", value: 1)
+
+    let orderSensitiveDiff = left != right
+    let contentSame = left.sameEntries(right)
+
+    let mut tagsA: Set<String> = Set.new()
+    tagsA.insert("urgent")
+    tagsA.insert("vip")
+
+    let mut tagsB: Set<String> = Set.new()
+    tagsB.insert("vip")
+    tagsB.insert("urgent")
+
+    let setContentSame = tagsA.sameElements(tagsB)
+
+    let mut checking = Wallet { owner: "alice", balance: 1000 }
+    let mut savings = Wallet { owner: "alice-savings", balance: 500 }
+    let moved = transfer(from: mut checking, to: mut savings, amount: 250)
+
+    return copiedIndependently && sliceOk && orderSensitiveDiff && contentSame && setContentSame && moved
+}

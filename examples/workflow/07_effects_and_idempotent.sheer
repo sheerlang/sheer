@@ -1,0 +1,34 @@
+module examples.workflow.effects_and_idempotent
+
+import std.time.clock.{Clock}
+
+@doc("Persistence port for idempotent invoice recording.")
+pub effect Db {
+    @idempotent
+    fn upsertInvoice(idempotencyKey: String, customer: String, amount: Int32, atMs: Int64) -> Result<Int64, String>
+        requires amount >= 0 && amount <= 10000000
+        ensures match result {
+            Ok(id) => id >= 1,
+            Err(_) => true,
+        }
+        effects { suspends }
+
+    @idempotent
+    fn findInvoiceAmount(invoiceId: Int64) -> Result<Option<Int32>, String>
+        requires invoiceId >= 1
+        effects { suspends }
+}
+
+@doc("Records an invoice using ambient Clock and Db effects.")
+pub fn submitInvoice(idempotencyKey: String, customer: String, amount: Int32) -> Result<Int64, String>
+    requires amount >= 0 && amount <= 10000000
+    effects { Clock, Db, suspends }
+{
+    let now = Clock.nowMillis()
+    return Db.upsertInvoice(
+        idempotencyKey: idempotencyKey,
+        customer: customer,
+        amount: amount,
+        atMs: now,
+    ).await
+}

@@ -1,0 +1,50 @@
+module examples.domain.generics_and_interface
+
+@doc("Pure data serialization interface (strictly effects {}).")
+pub interface Codec<T> {
+    fn schemaName(self) -> String
+    fn encode(self) -> String
+}
+
+@doc("Monetary value represented in minor currency units.")
+pub struct Money {
+    pub currency: String,
+    pub cents: Int64,
+}
+
+impl Codec<Money> for Money {
+    fn schemaName(self) -> String {
+        return "money.v1"
+    }
+
+    fn encode(self) -> String {
+        return "${self.currency}:${self.cents}"
+    }
+}
+
+@doc("Generic value envelope pairing a label with homogeneous items.")
+pub struct Envelope<T> {
+    pub label: String,
+    pub items: List<T>,
+}
+
+@doc("Constructs an Envelope containing two items in declaration order.")
+pub fn Envelope.ofPair<T>(label: String, first: T, second: T) -> Envelope<T> {
+    return Envelope { label: label, items: [first, second] }
+}
+
+@doc("Formats any Codec-conforming value with a prefix tag.")
+pub fn renderTagged<T: Codec<T>>(prefix: String, item: T) -> String {
+    let schema = item.schemaName()
+    let payload = item.encode()
+    return "${prefix}[${schema}]=${payload}"
+}
+
+@doc("Builds a sample Money envelope and formats its first entry.")
+pub fn formatSamplePair() -> String {
+    let first = Money { currency: "JPY", cents: 1200 }
+    let second = Money { currency: "JPY", cents: 800 }
+    let bundle = Envelope.ofPair(label: "checkout", first: first, second: second)
+    let tag = bundle.label
+    return renderTagged(prefix: tag, item: first)
+}

@@ -1,0 +1,51 @@
+module examples.domain.contracts_and_loops
+
+@doc("Account balance in minor currency units.")
+pub struct Balance {
+    pub cents: Int32,
+}
+
+@doc("Deposits a bounded positive delta into a mutable balance.")
+pub fn deposit(mut account: Balance, delta: Int32) -> Int32
+    requires account.cents >= 0 && account.cents <= 1000000
+    requires delta >= 1 && delta <= 1000000
+    ensures result == account.cents
+    ensures account.cents == old(account.cents) + delta
+{
+    account.cents += delta
+    return account.cents
+}
+
+@doc("Computes the sum 0 + 1 + ... + (limit - 1) with an explicit loop invariant and termination measure.")
+pub fn sumUpTo(limit: Int32) -> Int32
+    requires limit >= 0 && limit <= 1000
+    ensures result >= 0
+{
+    let mut i = 0
+    let mut total = 0
+    while i < limit
+        invariant i >= 0 && i <= limit
+        invariant total >= 0 && total <= i * limit
+        decreases limit - i
+    {
+        total += i
+        i += 1
+    }
+    assert i == limit
+    return total
+}
+
+@doc("Counts non-negative entries in a list using a range for-loop invariant.")
+pub fn countNonNegative(values: List<Int32>) -> Int32
+    ensures result >= 0 && result <= values.len()
+{
+    let mut count = 0
+    for i in 0..<values.len()
+        invariant count >= 0 && count <= i
+    {
+        if values[i] >= 0 {
+            count += 1
+        }
+    }
+    return count
+}

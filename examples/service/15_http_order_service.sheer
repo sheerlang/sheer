@@ -1,0 +1,128 @@
+module examples.service.http_order_service
+
+import std.time.clock.{Clock}
+import std.os.env.{Env}
+import std.os.net.{Net}
+import std.net.http.{Http, HttpRequest, HttpResponse, HttpServer}
+import ext.postgres.{PgPool}
+
+@doc("0-50% discount rate capped by company policy.")
+pub type DiscountPct(Int32) where value >= 0 && value <= 50
+
+@doc("Applies this discount percentage to a non-negative order amount.")
+pub fn applyDiscount(self: DiscountPct, amount: Int32) -> Int32
+    requires amount >= 0 && amount <= 1000000
+    ensures result >= 0 && result <= amount
+{
+    return amount - (amount * self.value()) / 100
+}
+
+@doc("Order persistence effect.")
+pub effect Db {
+    fn insertOrder(customer: String, amount: Int32, atMs: Int64) -> Result<Int64, String>
+        requires amount >= 0
+        effects { suspends }
+}
+
+impl Db for PgPool
+    effects { Net }
+{
+    fn insertOrder(self, customer: String, amount: Int32, atMs: Int64) -> Result<Int64, String>
+        effects { Net, suspends }
+    {
+        return self.queryScalarInt64(
+            sql: "INSERT INTO orders (customer, amount, created_at_ms) VALUES ($1, $2, $3) RETURNING id",
+            arg1: customer,
+            arg2: amount,
+            arg3: atMs,
+        ).await
+    }
+}
+
+@doc("Concurrency-safe stock ledger with leaf-only @exclusive state transitions.")
+pub actor StockLedger(capacity: Int32)
+    requires capacity >= 1 && capacity <= 1000
+{
+    state available: Int32 = capacity
+    state reserved: Int32 = 0
+
+    invariant self.available >= 0 && self.reserved >= 0
+    invariant self.available + self.reserved == capacity
+
+    @exclusive
+    pub fn reserve(self, qty: Int32) -> Result<Int32, String>
+        requires qty >= 1 && qty <= capacity
+        ensures match result {
+            Ok(rem) => rem == self.available && self.reserved == old(self.reserved) + qty,
+            Err(_) => self.available == old(self.available) && self.reserved == old(self.reserved),
+        }
+    {
+        if qty > self.available {
+            return Err("insufficient")
+        }
+        self.available -= qty
+        self.reserved += qty
+        return Ok(self.available)
+    }
+
+    @exclusive
+    pub fn release(self, qty: Int32)
+        requires qty >= 1 && qty <= capacity
+    {
+        if qty <= self.reserved {
+            self.reserved -= qty
+            self.available += qty
+        }
+    }
+}
+
+@doc("Handles HTTP order creation with Saga compensation on persistence failure.")
+pub fn handleCreateOrder(ledger: StockLedger, promo: DiscountPct, req: HttpRequest) -> HttpResponse
+    effects { Clock, Db, stateful, suspends }
+{
+    return match ledger.reserve(1) {
+        Err(reason) => HttpResponse {
+            status: 409,
+            contentType: "application/json",
+            body: "{\"error\":\"${reason}\"}",
+        },
+        Ok(_) => {
+            let now = Clock.nowMillis()
+            let price = promo.applyDiscount(100)
+            match Db.insertOrder(customer: req.body, amount: price, atMs: now).await {
+                Ok(id) => HttpResponse {
+                    status: 201,
+                    contentType: "application/json",
+                    body: "{\"id\":${id}}",
+                },
+                Err(reason) => {
+                    ledger.release(1)
+                    HttpResponse {
+                        status: 503,
+                        contentType: "application/json",
+                        body: "{\"error\":\"${reason}\"}",
+                    }
+                },
+            }
+        },
+    }
+}
+
+@doc("Production service entrypoint wiring Postgres and the standard HTTP server.")
+pub fn main() -> Result<Unit, String>
+    effects { Clock, Env, Net, stateful, suspends }
+{
+    let dsn = Env.get("DATABASE_URL")?
+    let pg = PgPool.connect(dsn).await?
+    let promo = DiscountPct.from(10)?
+    let ledger = StockLedger(100)
+    with {
+        Db: pg,
+        Http: HttpServer.default(),
+    } {
+        return Http.listen(
+            addr: ":8080",
+            handler: (req) => handleCreateOrder(ledger: ledger, promo: promo, req: req).await,
+        ).await
+    }
+}

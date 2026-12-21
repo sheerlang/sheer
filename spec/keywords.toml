@@ -1,0 +1,103 @@
+# Single source of truth for Sheer's lexical vocabulary.
+# Enforced by cmd/sheer-gate check-all.
+
+[meta]
+spec_version = "0.0.1"
+language = "sheer"
+file_extension = ".sheer"
+diagnostic_prefix = "SHR-"
+
+[hard]
+keywords = [
+  "fn",
+  "let",
+  "mut",
+  "self",
+  "if",
+  "else",
+  "match",
+  "while",
+  "for",
+  "in",
+  "return",
+  "true",
+  "false",
+  "spawn",
+  "with",
+]
+
+[contextual]
+declaration = [
+  "module",
+  "import",
+  "as",
+  "pub",
+  "struct",
+  "enum",
+  "type",
+  "const",
+  "effect",
+  "interface",
+  "impl",
+  "actor",
+]
+clause_and_effect = [
+  "where",
+  "effects",
+  "uses",
+  "suspends",
+  "stateful",
+  "requires",
+  "ensures",
+  "result",
+  "invariant",
+  "decreases",
+  "state",
+  "old",
+  "implies",
+  "forall",
+  "exists",
+  "assert",
+  "task",
+  "scope",
+  "await",
+]
+# `await` is contextual in general, but forbidden as a field, method, or associated-function name.
+forbidden_as_member_name = [
+  "await",
+]
+
+[attributes]
+standard = [
+  "doc",
+  "why",
+  "sensitive",
+  "test",
+  "exclusive",
+  "idempotent",
+  "sealed",
+]
+
+[retired]
+forbidden = [
+  "move",
+  "panics",
+  "reads",
+  "writes",
+  "record",
+  "newtype",
+  "inout",
+  "cap",
+  "capability",
+  "Host",
+  "iff",
+  "static",
+  "component",
+  "unsafe",
+  "gc",
+  "alloc",
+  "Unique",
+  "Frozen",
+  "SecondClass",
+  "@approved",
+]

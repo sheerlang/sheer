@@ -1,0 +1,73 @@
+module examples.workflow.actor_stock_ledger
+
+@doc("External payment port invoked outside @exclusive critical sections.")
+pub effect Billing {
+    fn charge(customer: String, total: Int32) -> Result<Int64, String>
+        requires total >= 0 && total <= 10000000
+        effects { suspends }
+}
+
+@doc("Inventory ledger actor with leaf-only pure @exclusive transitions and Saga compensation.")
+pub actor StockLedger(limit: Int32)
+    requires limit >= 1 && limit <= 10000
+{
+    state available: Int32 = limit
+    state reserved: Int32 = 0
+
+    invariant self.available >= 0 && self.reserved >= 0
+    invariant self.available + self.reserved == limit
+
+    @doc("Atomically reserves stock units under mutex; strictly pure (effects {}).")
+    @exclusive
+    pub fn reserve(self, qty: Int32) -> Result<Int32, String>
+        requires qty >= 1 && qty <= limit
+        ensures match result {
+            Ok(rem) => rem == self.available && self.reserved == old(self.reserved) + qty,
+            Err(_) => self.available == old(self.available) && self.reserved == old(self.reserved),
+        }
+    {
+        if qty > self.available {
+            return Err("insufficient stock")
+        }
+        self.available -= qty
+        self.reserved += qty
+        return Ok(self.available)
+    }
+
+    @doc("Compensates a prior reservation; strictly pure (effects {}).")
+    @exclusive
+    pub fn release(self, qty: Int32)
+        requires qty >= 1 && qty <= limit
+    {
+        if qty <= self.reserved {
+            self.reserved -= qty
+            self.available += qty
+        }
+    }
+
+    @doc("Reads current available stock without performing any external effect.")
+    @exclusive
+    pub fn availableQty(self) -> Int32
+        ensures result >= 0 && result <= limit
+    {
+        return self.available
+    }
+
+    @doc("Saga workflow: reserves stock synchronously, charges Billing asynchronously, and compensates on failure.")
+    @why("Non-@exclusive methods never touch mutable state directly, eliminating lock-held I/O and deadlocks.")
+    pub fn reserveAndCharge(self, customer: String, qty: Int32, unitPrice: Int32) -> Result<Int64, String>
+        requires qty >= 1 && qty <= limit
+        requires unitPrice >= 0 && unitPrice <= 1000
+        effects { Billing, stateful, suspends }
+    {
+        let _ = self.reserve(qty)?
+        let total = qty * unitPrice
+        return match Billing.charge(customer: customer, total: total).await {
+            Ok(receiptId) => Ok(receiptId),
+            Err(reason) => {
+                self.release(qty)
+                Err(reason)
+            },
+        }
+    }
+}

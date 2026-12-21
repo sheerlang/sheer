@@ -1,0 +1,28 @@
+@doc("External PostgreSQL client driver package built on std.os.net.Net.")
+module ext.postgres
+
+import std.os.net.{Net}
+
+@doc("PostgreSQL connection pool handle backed by std.os.net.Net.")
+pub struct PgPool {
+    dsn: String,
+}
+
+@doc("Opens a PostgreSQL connection pool for the given DSN.")
+pub fn PgPool.connect(dsn: String) -> Result<PgPool, String>
+    effects { Net, suspends }
+{
+    return Ok(PgPool { dsn: dsn })
+}
+
+@doc("Executes a parameterized query returning a single Int64 scalar.")
+pub fn queryScalarInt64(self: PgPool, sql: String, arg1: String, arg2: Int32, arg3: Int64) -> Result<Int64, String>
+    effects { Net, suspends }
+{
+    let _ = self.dsn
+    let _ = sql
+    let _ = arg1
+    let _ = arg2
+    let _ = arg3
+    return Ok(1)
+}

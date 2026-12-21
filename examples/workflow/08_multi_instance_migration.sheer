@@ -1,0 +1,27 @@
+module examples.workflow.multi_instance_migration
+
+@doc("Single ledger entry copied during cross-database account migration.")
+pub struct LedgerEntry {
+    pub entryId: Int64,
+    pub amount: Int32,
+}
+
+@doc("Database port supporting account-scoped batch export and import.")
+pub effect Db {
+    fn loadEntries(accountId: String) -> Result<List<LedgerEntry>, String>
+        effects { suspends }
+
+    fn saveEntries(accountId: String, entries: List<LedgerEntry>) -> Result<Int32, String>
+        effects { suspends }
+}
+
+@doc("Copies an account's entries from a source Db instance to a destination Db instance.")
+@why("Mode B parameter effects keep src and dst provenance distinct via uses(src) and uses(dst).")
+pub fn migrate(src: Db, dst: Db, accountId: String) -> Result<Int32, String>
+    effects { uses(src), uses(dst), suspends }
+{
+    let entries = src.loadEntries(accountId).await?
+    return with { Db: dst } {
+        Db.saveEntries(accountId: accountId, entries: entries).await
+    }
+}

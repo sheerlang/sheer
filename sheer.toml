@@ -1,0 +1,9 @@
+[package]
+name = "sheer-examples"
+version = "0.0.1"
+edition = "2026"
+
+[layers]
+domain = ["examples/domain/**"]
+workflow = ["examples/workflow/**"]
+service = ["examples/service/**"]

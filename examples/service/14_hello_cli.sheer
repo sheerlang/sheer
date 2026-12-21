@@ -1,0 +1,15 @@
+module examples.service.hello_cli
+
+import std.os.env.{Env}
+import std.os.io.{Stdio}
+
+@doc("Minimal Sheer CLI entrypoint declaring only the exact OS boundary effects it uses.")
+pub fn main()
+    effects { Env, Stdio }
+{
+    let user = match Env.get("SHEER_USER") {
+        Ok(name) => name,
+        Err(_) => "world",
+    }
+    Stdio.println("Hello, ${user}!")
+}

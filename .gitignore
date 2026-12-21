@@ -1,0 +1,22 @@
+# Build artifacts and Go outputs
+/bin/
+/dist/
+/sheer
+/sheer-gate
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
