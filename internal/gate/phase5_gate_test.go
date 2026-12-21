@@ -171,20 +171,89 @@ pub fn leakToken(tok: ApiToken) -> ApiToken {
     return tok
 }
 `
-	tmp := writePhase5TestWorkspace(t, "examples/domain/sensitive_leak.sheer", src)
-	vs := CheckPhase5Determinism(tmp)
-	if !hasCode(vs, "SHR-GATE-SPEC-001") {
-		t.Fatalf("expected SHR-GATE-SPEC-001 for @sensitive leak, got: %v", vs)
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "sheer.toml"), []byte(testPhase5Manifest), 0o644); err != nil {
+		t.Fatalf("write sheer.toml: %v", err)
 	}
-	foundSens := false
-	for _, v := range vs {
-		if v.Code == "SHR-GATE-SPEC-001" && strings.Contains(v.Message, "SHR-DOC-SENS-001") {
-			foundSens = true
+	// Copy spec/keywords.toml from repo root so CheckAll only fails on the @sensitive leak.
+	kwSrc, err := os.ReadFile(filepath.Join(repoRoot(t), "spec", "keywords.toml"))
+	if err != nil {
+		t.Fatalf("read repo spec/keywords.toml: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "spec"), 0o755); err != nil {
+		t.Fatalf("mkdir spec: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "spec", "keywords.toml"), kwSrc, 0o644); err != nil {
+		t.Fatalf("write spec/keywords.toml: %v", err)
+	}
+
+	relPath := "examples/domain/sensitive_leak.sheer"
+	full := filepath.Join(tmp, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(full), err)
+	}
+	if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+		t.Fatalf("write %s: %v", relPath, err)
+	}
+
+	// 1. sir.CheckDir must catch [SHR-DOC-SENS-001] directly (P1-3 / Opus M5).
+	prog, err := sir.CheckDir(tmp, sir.CheckOptions{})
+	if err != nil {
+		t.Fatalf("sir.CheckDir returned unexpected fatal error: %v", err)
+	}
+	if prog == nil || !cst.HasErrors(prog.Diagnostics) {
+		t.Fatalf("expected sir.CheckDir to report [SHR-DOC-SENS-001], got: %v", prog)
+	}
+	foundSIRSens := false
+	for _, d := range prog.Diagnostics {
+		if d.Severity == cst.SeverityError && d.Code == "SHR-DOC-SENS-001" {
+			foundSIRSens = true
 			break
 		}
 	}
-	if !foundSens {
-		t.Fatalf("expected SHR-GATE-SPEC-001 violation referencing SHR-DOC-SENS-001, got: %v", vs)
+	if !foundSIRSens {
+		t.Fatalf("expected sir.CheckDir error diagnostic with code SHR-DOC-SENS-001, got: %v", prog.Diagnostics)
+	}
+
+	// 2. CheckSheerSamples must catch the leak as SHR-GATE-SHR-007 referencing [SHR-DOC-SENS-001].
+	sampleVs := CheckSheerSamples(tmp)
+	foundSampleSens := false
+	for _, v := range sampleVs {
+		if v.Code == "SHR-GATE-SHR-007" && strings.Contains(v.Message, "[SHR-DOC-SENS-001]") {
+			foundSampleSens = true
+			break
+		}
+	}
+	if !foundSampleSens {
+		t.Fatalf("expected CheckSheerSamples to report SHR-GATE-SHR-007 containing [SHR-DOC-SENS-001], got: %v", sampleVs)
+	}
+
+	// 3. Both spec determinism gate on prog and CheckAll(tmp) must reject the workspace fail-closed.
+	specVs := checkSpecDeterminism(prog)
+	foundSpecSens := false
+	for _, v := range specVs {
+		if v.Code == "SHR-GATE-SPEC-001" && strings.Contains(v.Message, "SHR-DOC-SENS-001") {
+			foundSpecSens = true
+			break
+		}
+	}
+	if !foundSpecSens {
+		t.Fatalf("expected checkSpecDeterminism(prog) to report SHR-GATE-SPEC-001 referencing SHR-DOC-SENS-001, got: %v", specVs)
+	}
+
+	rep := CheckAll(tmp)
+	if rep.OK() {
+		t.Fatalf("expected CheckAll to reject workspace with @sensitive leak fail-closed, but got 0 violations")
+	}
+	foundAllSens := false
+	for _, v := range rep.Violations {
+		if v.Code == "SHR-GATE-SHR-007" && strings.Contains(v.Message, "[SHR-DOC-SENS-001]") {
+			foundAllSens = true
+			break
+		}
+	}
+	if !foundAllSens {
+		t.Fatalf("expected CheckAll violations to include SHR-GATE-SHR-007 referencing [SHR-DOC-SENS-001], got: %v", rep.Violations)
 	}
 }
 

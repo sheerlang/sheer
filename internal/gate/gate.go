@@ -60,6 +60,8 @@ func CheckAll(root string) Report {
 	rep.Violations = append(rep.Violations, CheckKeywords(root)...)
 	rep.Violations = append(rep.Violations, CheckGoPurity(root)...)
 	rep.Violations = append(rep.Violations, CheckProtocolNeutrality(root)...)
+	rep.Violations = append(rep.Violations, CheckSIRResolvedRefs(root)...)
+	rep.Violations = append(rep.Violations, CheckGitSafety(root)...)
 	rep.Violations = append(rep.Violations, CheckSheerSamples(root)...)
 	rep.Violations = append(rep.Violations, CheckCodegen(root)...)
 	rep.Violations = append(rep.Violations, CheckPhase5Determinism(root)...)

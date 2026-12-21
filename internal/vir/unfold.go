@@ -732,7 +732,7 @@ func (s *lowerState) buildTypeInvRec(term Expr, t sir.Type, isParam bool, visite
 
 func (s *lowerState) evalWrapperWhere(nt *sir.NamedType, td *cst.TypeDecl, innerVal Expr) Expr {
 	env := s.ctx.env
-	mod := env.prog.ModuleByPath[nt.Module]
+	mod := env.prog.CanonicalModule(nt.Module)
 	tInfo := env.lookupType(nt.Module, nt.Name)
 	sub := s.fork()
 	sub.curMod = mod
@@ -786,7 +786,7 @@ func (s *lowerState) evalWrapperWhere(nt *sir.NamedType, td *cst.TypeDecl, inner
 
 func (s *lowerState) evalActorCtorRequiresOnHandle(nt *sir.NamedType, en *TypeEntry, ad *cst.ActorDecl, handle Expr) []Expr {
 	env := s.ctx.env
-	mod := env.prog.ModuleByPath[nt.Module]
+	mod := env.prog.CanonicalModule(nt.Module)
 	tInfo := env.lookupType(nt.Module, nt.Name)
 	sub := s.fork()
 	sub.curMod = mod
@@ -864,7 +864,7 @@ func (s *lowerState) unfoldConst(modPath, constName string, span cst.Span) Expr 
 	if cd == nil || cd.Value == nil {
 		// Fallback to fresh constant symbol if external const AST is unavailable.
 		var ct sir.Type = sir.TypeInt32
-		if m := env.prog.ModuleByPath[modPath]; m != nil {
+		if m := env.prog.CanonicalModule(modPath); m != nil {
 			if t, ok := m.Consts[constName]; ok && t != nil {
 				ct = t
 			}
@@ -872,7 +872,7 @@ func (s *lowerState) unfoldConst(modPath, constName string, span cst.Span) Expr 
 		return s.ctx.declareFixedSym(env.nsPrefix+"const_"+SanitizeIdent(key), ct)
 	}
 	sub := s.fork()
-	sub.curMod = env.prog.ModuleByPath[modPath]
+	sub.curMod = env.prog.CanonicalModule(modPath)
 	sub.locals = nil
 	sub.oldLocals = nil
 	sub.ctorParams = nil
@@ -956,7 +956,7 @@ func (s *lowerState) unfoldPureHelper(
 
 	// Build isolated sub-state for unfolding the helper body.
 	sub := s.fork()
-	sub.curMod = env.prog.ModuleByPath[calleeMod]
+	sub.curMod = env.prog.CanonicalModule(calleeMod)
 	sub.locals = nil
 	sub.oldLocals = nil
 	sub.ctorParams = nil
@@ -1447,7 +1447,7 @@ func (s *lowerState) handleReturn(retVal Expr, span cst.Span) {
 				continue
 			}
 			lspState := s.fork()
-			lspState.curMod = s.ctx.env.prog.ModuleByPath[s.ctx.lspTargetMod]
+			lspState.curMod = s.ctx.env.prog.CanonicalModule(s.ctx.lspTargetMod)
 			lspState.inContract = true
 			// P0-8: Keep inEnsures = false while binding pre-call oldLocals and post-call
 			// parameters so `old(a)` resolves to pre-call `a_old` (not post-call `a`)!
@@ -2547,7 +2547,7 @@ func (s *lowerState) emitFnRefPreconditionVC(expr cst.Expr, sig *sir.FnSig) {
 	fnCtx.vcSeq = s.ctx.vcSeq
 	st := &lowerState{
 		ctx:            fnCtx,
-		curMod:         s.ctx.env.prog.ModuleByPath[sig.Module],
+		curMod:         s.ctx.env.prog.CanonicalModule(sig.Module),
 		inContract:     true,
 		typeSubstNames: tpNames,
 		typeSubstVals:  typeInsts,
@@ -2687,27 +2687,35 @@ func (s *lowerState) lowerIdentExpr(e *cst.IdentExpr) Expr {
 	if lv, _ := s.lookupLocal(e.Name); lv != nil {
 		return lv.expr
 	}
-	// Prelude nullary enum variants (`None`).
+	// Canonical SIR ResolvedRefs (P0-1: module/imported consts, unit enums, actor ctor params).
+	if s.ctx.env.prog != nil {
+		if ref := s.ctx.env.prog.ResolvedRefs[e]; ref != nil {
+			switch ref.Kind {
+			case sir.RefConst:
+				return s.unfoldConst(ref.Module, ref.Name, e.Span)
+			case sir.RefEnumUnit:
+				et := s.exprType(e)
+				en := s.ctx.env.reg.Register(et, s.ctx.env.lookupType)
+				if ref.Module == "" && ref.TypeName == "Option" && ref.Name == "None" {
+					return SymExpr(en.NoneCtor, et)
+				}
+				for _, vr := range en.Variants {
+					if vr.Name == ref.Name && len(vr.Payloads) == 0 {
+						return SymExpr(vr.Ctor, et)
+					}
+				}
+			case sir.RefActorCtorParam:
+				if lv, _ := s.lookupLocal(ref.Name); lv != nil {
+					return lv.expr
+				}
+			}
+		}
+	}
+	// Prelude nullary enum variants (`None`) fallback for synthetic AST nodes.
 	if e.Name == "None" {
 		optType := s.exprType(e)
 		en := s.ctx.env.reg.Register(optType, s.ctx.env.lookupType)
 		return SymExpr(en.NoneCtor, optType)
-	}
-	// Module constant (P0-1: unfold inline by exact body!).
-	if s.curMod != nil {
-		if _, isConst := s.curMod.Consts[e.Name]; isConst {
-			return s.unfoldConst(s.curMod.Path, e.Name, e.Span)
-		}
-		// Imported constant.
-		for _, imp := range s.curMod.Imports {
-			if imp != nil && imp.LocalName == e.Name {
-				if srcMod := s.ctx.env.prog.ModuleByPath[imp.SourceModule]; srcMod != nil {
-					if _, isConst := srcMod.Consts[imp.SourceName]; isConst {
-						return s.unfoldConst(srcMod.Path, imp.SourceName, e.Span)
-					}
-				}
-			}
-		}
 	}
 	return s.ctx.freshSym("id_"+SanitizeIdent(e.Name), s.exprType(e))
 }
@@ -3019,6 +3027,44 @@ func (s *lowerState) lowerComparison(op cst.TokenKind, lhs, rhs Expr, operandTyp
 }
 
 func (s *lowerState) lowerFieldExpr(e *cst.FieldExpr) Expr {
+	// Canonical SIR ResolvedRefs (P0-1: qualified consts, actor states, unit enums, struct fields).
+	if s.ctx.env.prog != nil {
+		if ref := s.ctx.env.prog.ResolvedRefs[e]; ref != nil {
+			switch ref.Kind {
+			case sir.RefConst:
+				return s.unfoldConst(ref.Module, ref.Name, e.Span)
+			case sir.RefActorState:
+				if sv, _, ok := s.lookupActorState(ref.Name); ok {
+					return sv
+				}
+			case sir.RefEnumUnit:
+				ft := s.exprType(e)
+				en := s.ctx.env.reg.Register(ft, s.ctx.env.lookupType)
+				if ref.Module == "" && ref.TypeName == "Option" && ref.Name == "None" {
+					return SymExpr(en.NoneCtor, ft)
+				}
+				for _, vr := range en.Variants {
+					if vr.Name == ref.Name && len(vr.Payloads) == 0 {
+						return SymExpr(vr.Ctor, ft)
+					}
+				}
+			case sir.RefStructField:
+				recv := s.lowerExpr(e.X)
+				if s.returned {
+					return Expr{}
+				}
+				recvType := s.exprType(e.X)
+				en := s.ctx.env.reg.Register(recvType, s.ctx.env.lookupType)
+				for _, f := range en.Fields {
+					if f.Name == ref.Name {
+						return CallExpr(f.Selector, f.Type, recv)
+					}
+				}
+				return s.ctx.freshSym("fld_"+SanitizeIdent(ref.Name), s.exprType(e))
+			}
+		}
+	}
+
 	// 1. Actor `self.<stateField>` inside `@exclusive` method or actor invariant.
 	if _, isSelf := e.X.(*cst.SelfExpr); isSelf && len(s.actorState) > 0 {
 		if sv, _, ok := s.lookupActorState(e.Field); ok {
@@ -3100,6 +3146,12 @@ func (s *lowerState) lowerStringLit(lit *cst.StringLit) Expr {
 		raw = raw[:len(raw)-1]
 	}
 
+	var interpRefs []sir.InterpSegmentRef
+	if s.ctx.env.prog != nil {
+		interpRefs = s.ctx.env.prog.ResolvedInterps[lit]
+	}
+	segIdx := 0
+
 	var parts []Expr
 	var litBuf strings.Builder
 	flushLit := func() {
@@ -3137,14 +3189,33 @@ func (s *lowerState) lowerStringLit(lit *cst.StringLit) Expr {
 			flushLit()
 			i += 2
 			start := i
-			for i < len(raw) && raw[i] != '}' {
+			depth := 1
+			for i < len(raw) && depth > 0 {
+				if raw[i] == '\\' && i+1 < len(raw) {
+					i += 2
+					continue
+				}
+				if raw[i] == '{' {
+					depth++
+				} else if raw[i] == '}' {
+					depth--
+					if depth == 0 {
+						break
+					}
+				}
 				i++
 			}
 			pathText := strings.TrimSpace(raw[start:i])
 			if i < len(raw) && raw[i] == '}' {
 				i++
 			}
-			interpExpr := s.lowerStringInterpPath(pathText, lit.Span)
+			var interpExpr Expr
+			if segIdx < len(interpRefs) {
+				interpExpr = s.lowerStringInterpSegment(&interpRefs[segIdx], lit.Span)
+			} else {
+				interpExpr = s.lowerStringInterpPath(pathText, lit.Span)
+			}
+			segIdx++
 			parts = append(parts, interpExpr)
 			continue
 		}
@@ -3161,6 +3232,70 @@ func (s *lowerState) lowerStringLit(lit *cst.StringLit) Expr {
 	}
 	// P1-8: String interpolation NEVER emits a MaxInt32 overflow VC!
 	return Fold(StrConcat(parts...))
+}
+
+func (s *lowerState) lowerStringInterpSegment(seg *sir.InterpSegmentRef, span cst.Span) Expr {
+	if seg == nil {
+		return StringExpr("")
+	}
+	var cur Expr
+	var curType sir.Type
+	startFieldIdx := 0
+
+	if seg.RootConst != nil && seg.RootConst.Kind == sir.RefConst {
+		cur = s.unfoldConst(seg.RootConst.Module, seg.RootConst.Name, span)
+		curType = s.substType(seg.RootConst.Type)
+	} else if seg.RootLocal == "self" {
+		if len(seg.FieldRefs) > 0 && seg.FieldRefs[0] != nil && seg.FieldRefs[0].Kind == sir.RefActorState && len(s.actorState) > 0 {
+			if sv, st, ok := s.lookupActorState(seg.FieldRefs[0].Name); ok {
+				cur = sv
+				curType = st
+				startFieldIdx = 1
+			}
+		}
+		if !cur.IsValid() {
+			if s.inOld && s.oldSelfVal.IsValid() {
+				cur = s.oldSelfVal
+				curType = s.selfType
+			} else if lv, _ := s.lookupLocal("self"); lv != nil {
+				cur = lv.expr
+				curType = lv.typ
+			} else if s.selfVal.IsValid() {
+				cur = s.selfVal
+				curType = s.selfType
+			}
+		}
+	} else if seg.RootLocal != "" {
+		if lv, _ := s.lookupLocal(seg.RootLocal); lv != nil {
+			cur = lv.expr
+			curType = lv.typ
+		}
+	}
+
+	if !cur.IsValid() {
+		return s.ctx.freshSym("interp_unknown", sir.TypeString)
+	}
+
+	for i := startFieldIdx; i < len(seg.FieldRefs); i++ {
+		fr := seg.FieldRefs[i]
+		if fr == nil {
+			break
+		}
+		en := s.ctx.env.reg.Register(curType, s.ctx.env.lookupType)
+		found := false
+		for _, f := range en.Fields {
+			if f.Name == fr.Name {
+				cur = CallExpr(f.Selector, f.Type, cur)
+				curType = f.Type
+				found = true
+				break
+			}
+		}
+		if !found {
+			break
+		}
+	}
+	return s.formatInterpValue(cur, curType)
 }
 
 func (s *lowerState) lowerStringInterpPath(pathText string, span cst.Span) Expr {
@@ -3196,23 +3331,6 @@ func (s *lowerState) lowerStringInterpPath(pathText string, span cst.Span) Expr 
 	} else if lv, _ := s.lookupLocal(root); lv != nil {
 		cur = lv.expr
 		curType = lv.typ
-	} else if s.curMod != nil {
-		if ct, isConst := s.curMod.Consts[root]; isConst {
-			cur = s.unfoldConst(s.curMod.Path, root, span)
-			curType = ct
-		} else {
-			for _, imp := range s.curMod.Imports {
-				if imp != nil && imp.LocalName == root {
-					if srcMod := s.ctx.env.prog.ModuleByPath[imp.SourceModule]; srcMod != nil {
-						if ct, ok := srcMod.Consts[imp.SourceName]; ok {
-							cur = s.unfoldConst(srcMod.Path, imp.SourceName, span)
-							curType = ct
-							break
-						}
-					}
-				}
-			}
-		}
 	}
 
 	if !cur.IsValid() {
@@ -3904,7 +4022,7 @@ func (s *lowerState) lowerActorCtorCall(e *cst.CallExpr, res *sir.CallResolution
 	td := s.ctx.env.lookupType(res.Module, res.Name)
 	if ad != nil && len(ad.Requires) > 0 {
 		reqS := s.fork()
-		reqS.curMod = s.ctx.env.prog.ModuleByPath[res.Module]
+		reqS.curMod = s.ctx.env.prog.CanonicalModule(res.Module)
 		reqS.locals = nil
 		reqS.oldLocals = nil
 		reqS.ctorParams = nil
@@ -4371,7 +4489,7 @@ func (s *lowerState) applyModularCallSpec(
 
 	// Build contract evaluation sub-state in callee's module (strictly isolated from caller locals!).
 	specS := s.fork()
-	specS.curMod = s.ctx.env.prog.ModuleByPath[calleeMod]
+	specS.curMod = s.ctx.env.prog.CanonicalModule(calleeMod)
 	specS.locals = nil
 	specS.oldLocals = nil
 	specS.ctorParams = nil
@@ -4505,7 +4623,7 @@ func (s *lowerState) applyModularCallSpec(
 
 			makeActorInvState := func(states []actorStateVar) *lowerState {
 				invS := s.fork()
-				invS.curMod = s.ctx.env.prog.ModuleByPath[actorTD.Module]
+				invS.curMod = s.ctx.env.prog.CanonicalModule(actorTD.Module)
 				invS.locals = nil
 				invS.oldLocals = nil
 				invS.ctorParams = append([]localVar(nil), actorCtorLocals...)

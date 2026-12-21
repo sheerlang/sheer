@@ -94,7 +94,7 @@ func evalWrapperFrom(t *testing.T, rt *Runtime, modPath, typeName string, inner 
 	frame := &evalFrame{
 		exec:  exec,
 		ctx:   context.Background(),
-		mod:   rt.prog.ModuleByPath[modPath],
+		mod:   rt.prog.CanonicalModule(modPath),
 		scope: &evalScope{},
 	}
 	val, trap := frame.evalTypeWrapperFrom(td, nil, inner, cst.Span{})
@@ -110,7 +110,7 @@ func newRepoActor(t *testing.T, rt *Runtime, modPath, actorName string, args ...
 	frame := &evalFrame{
 		exec:  exec,
 		ctx:   context.Background(),
-		mod:   rt.prog.ModuleByPath[modPath],
+		mod:   rt.prog.CanonicalModule(modPath),
 		scope: &evalScope{},
 	}
 	val, trap := frame.evalActorCtor(modPath, actorName, nil, args, cst.Span{})
@@ -158,7 +158,7 @@ func wrapStructHandler(t *testing.T, rt *Runtime, modPath, effMod, effName strin
 	frame := &evalFrame{
 		exec:   exec,
 		ctx:    context.Background(),
-		mod:    rt.prog.ModuleByPath[modPath],
+		mod:    rt.prog.CanonicalModule(modPath),
 		scope:  &evalScope{},
 		effEnv: bg,
 	}
@@ -5158,7 +5158,7 @@ pub fn runBuggyWrongResult() -> Int32 {
 		// Directly verify that when `ensures` fails on `WrongResultListOps`, the
 		// caller's `mut` variable is NOT modified (no write-back on contract trap).
 		exec := rt.newExecState(rt.host, false)
-		mod := rt.prog.ModuleByPath["test.p1_4.eff_mut"]
+		mod := rt.prog.CanonicalModule("test.p1_4.eff_mut")
 		callerScope := &evalScope{}
 		origList := &ListVal{Elems: []Value{Int32Val(10)}}
 		slot := callerScope.define("xs", origList, true)

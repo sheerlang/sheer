@@ -8,10 +8,6 @@ const (
 	// SchemaVersion is the versioned schema identifier for SpecGraph JSON.
 	SchemaVersion = "sheer.specgraph/v1"
 
-	// DiagCodeSensitiveLeak is the diagnostic code emitted when @sensitive data
-	// leaks across a public API boundary.
-	DiagCodeSensitiveLeak = "SHR-DOC-SENS-001"
-
 	// RedactedSensitiveExpr is the canonical replacement string for redacted
 	// @sensitive expressions and internals in SpecGraph JSON and Markdown.
 	RedactedSensitiveExpr = "<redacted: @sensitive>"
@@ -24,19 +20,6 @@ type ExtractOptions struct {
 	IncludeTests    bool
 	IncludePrivate  bool
 }
-
-// Polarity represents the direction of data flow across a public callable boundary.
-type Polarity int
-
-const (
-	// PolarityOutward denotes values flowing out of a public boundary to callers
-	// (return values, mut out-parameters, and arguments passed to caller callbacks).
-	PolarityOutward Polarity = iota
-
-	// PolarityInward denotes values flowing into a public boundary from callers
-	// (non-mut parameters and callback return values).
-	PolarityInward
-)
 
 // SpecGraph is the top-level protocol-neutral specification model serialized to JSON
 // and rendered to Markdown. Every collection uses deterministic slices (zero maps).

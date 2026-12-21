@@ -200,7 +200,7 @@ func (d *DiffContext) bridgeNestedStruct(bExpr Expr, bEn *TypeEntry, hExpr Expr,
 func (d *DiffContext) newDiffState(env *progEnv, fnCtx *fnLowerCtx, modPath string) *lowerState {
 	var mod *sir.Module
 	if env.prog != nil {
-		mod = env.prog.ModuleByPath[modPath]
+		mod = env.prog.CanonicalModule(modPath)
 	}
 	subCtx := *fnCtx
 	subCtx.env = env
@@ -295,7 +295,7 @@ func (d *DiffContext) DiffFnRequiresVC(
 	diagsBefore := len(d.Diagnostics)
 	file := ""
 	var span cst.Span
-	if headModObj := d.HeadProg.ModuleByPath[headMod]; headModObj != nil {
+	if headModObj := d.HeadProg.CanonicalModule(headMod); headModObj != nil {
 		file = headModObj.FilePath
 	}
 	if headSig != nil && headSig.Decl != nil {
@@ -405,7 +405,7 @@ func (d *DiffContext) DiffFnEnsuresVC(
 	diagsBefore := len(d.Diagnostics)
 	file := ""
 	var span cst.Span
-	if headModObj := d.HeadProg.ModuleByPath[headMod]; headModObj != nil {
+	if headModObj := d.HeadProg.CanonicalModule(headMod); headModObj != nil {
 		file = headModObj.FilePath
 	}
 	if headSig != nil && headSig.Decl != nil {
@@ -572,7 +572,7 @@ func (d *DiffContext) DiffTypeWhereVCs(modPath, typeName string) (baseToHead, he
 		diagsBefore := len(d.Diagnostics)
 		file := ""
 		var span cst.Span
-		if m := d.HeadProg.ModuleByPath[modPath]; m != nil {
+		if m := d.HeadProg.CanonicalModule(modPath); m != nil {
 			file = m.FilePath
 		}
 		if headAST != nil {
@@ -644,7 +644,7 @@ func (d *DiffContext) DiffActorCtorRequiresVCs(modPath, actorName string) (baseT
 		diagsBefore := len(d.Diagnostics)
 		file := ""
 		var span cst.Span
-		if m := d.HeadProg.ModuleByPath[modPath]; m != nil {
+		if m := d.HeadProg.CanonicalModule(modPath); m != nil {
 			file = m.FilePath
 		}
 		if headAD != nil {
@@ -727,7 +727,7 @@ func (d *DiffContext) DiffActorInvariantVC(modPath, actorName string) *DiffVCRes
 	diagsBefore := len(d.Diagnostics)
 	file := ""
 	var span cst.Span
-	if m := d.HeadProg.ModuleByPath[modPath]; m != nil {
+	if m := d.HeadProg.CanonicalModule(modPath); m != nil {
 		file = m.FilePath
 	}
 	if headAD != nil {
@@ -861,7 +861,7 @@ func (d *DiffContext) diffFnRequiresReverse(
 	diagsBefore := len(d.Diagnostics)
 	file := ""
 	var span cst.Span
-	if headModObj := d.HeadProg.ModuleByPath[headMod]; headModObj != nil {
+	if headModObj := d.HeadProg.CanonicalModule(headMod); headModObj != nil {
 		file = headModObj.FilePath
 	}
 	if headSig != nil && headSig.Decl != nil {

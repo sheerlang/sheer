@@ -75,7 +75,7 @@ func RunDiffPaths(ctx context.Context, oldPath, newPath string, opts DiffOptions
 //     full package at gitRef and the full working-tree package so all imports
 //     resolve cleanly, and filters diff findings strictly to the file's module(s).
 //   - If the file is standalone (no enclosing `sheer.toml`), extracts ONLY
-//     `<gitRef>:<relPath>` via `git show` and compares single-file vs single-file.
+//     `<gitRef>:<relPath>` from raw Git objects and compares single-file vs single-file.
 func RunDiffGitBase(ctx context.Context, repoDir, gitRef, headPath string, opts DiffOptions) (*DiffReport, error) {
 	if strings.TrimSpace(headPath) == "" {
 		headPath = repoDir
@@ -127,7 +127,7 @@ func RunDiffGitBase(ctx context.Context, repoDir, gitRef, headPath string, opts 
 		}
 
 		// Standalone `.sheer` file without an enclosing `sheer.toml`:
-		// extract ONLY `<gitRef>:<relPath>` via `git show` and compare single-file vs single-file.
+		// extract ONLY `<gitRef>:<relPath>` from raw Git objects and compare single-file vs single-file.
 		relPath, err := filepath.Rel(gitRoot, absHead)
 		if err != nil {
 			return nil, fmt.Errorf("compute relative path of %q within %q: %w", absHead, gitRoot, err)
@@ -362,7 +362,7 @@ func diffLayers(baseProg, headProg *sir.Program, onlyModSet map[string]bool, add
 		if !moduleInFilter(bMod.Path, onlyModSet) {
 			continue
 		}
-		hMod := headProg.ModuleByPath[bMod.Path]
+		hMod := headProg.CanonicalModule(bMod.Path)
 		if hMod == nil || hMod.IsTestFile || hMod.IsExternal || hMod.Package == "std" {
 			continue
 		}
@@ -388,7 +388,7 @@ func isTestCallerFn(prog *sir.Program, modPath, callerFn string) bool {
 	if prog == nil || modPath == "" || callerFn == "" {
 		return false
 	}
-	m := prog.ModuleByPath[modPath]
+	m := prog.CanonicalModule(modPath)
 	if m == nil {
 		return false
 	}
@@ -409,7 +409,7 @@ func checkTestMockLeaks(headProg *sir.Program, onlyModSet map[string]bool, add f
 		}
 		if isTestOriginHandler(headProg, edge.HandlerType) {
 			file := ""
-			if m := headProg.ModuleByPath[edge.Module]; m != nil {
+			if m := headProg.CanonicalModule(edge.Module); m != nil {
 				file = m.FilePath
 			}
 			add(DiffFinding{
@@ -458,7 +458,7 @@ func isTestOriginHandler(prog *sir.Program, handlerType string) bool {
 	}
 	if dot := strings.LastIndexByte(handlerType, '.'); dot > 0 {
 		modPath := handlerType[:dot]
-		if m := prog.ModuleByPath[modPath]; m != nil && m.IsTestFile {
+		if m := prog.CanonicalModule(modPath); m != nil && m.IsTestFile {
 			return true
 		}
 	}
@@ -499,7 +499,7 @@ func diffProductionWiring(baseProg, headProg *sir.Program, onlyModSet map[string
 			if e.IsTestFile || !moduleInFilter(e.Module, onlyModSet) {
 				continue
 			}
-			m := prog.ModuleByPath[e.Module]
+			m := prog.CanonicalModule(e.Module)
 			if m != nil && (m.IsTestFile || m.IsExternal || m.Package == "std") {
 				continue
 			}
@@ -583,7 +583,7 @@ func diffSealedEffects(baseProg, headProg *sir.Program, onlyModSet map[string]bo
 			hTD := headProg.LookupType(bMod.Path, tname)
 			if hTD != nil && hTD.Kind == sir.SymEffect && !hTD.Sealed {
 				file := bMod.FilePath
-				if hMod := headProg.ModuleByPath[bMod.Path]; hMod != nil {
+				if hMod := headProg.CanonicalModule(bMod.Path); hMod != nil {
 					file = hMod.FilePath
 				}
 				add(DiffFinding{
@@ -730,7 +730,7 @@ func computeSealedTransitiveFingerprint(prog *sir.Program, implRec *sir.ImplReco
 		if modPath == "" || modPath == "std" || strings.HasPrefix(modPath, "std.") {
 			return
 		}
-		m := prog.ModuleByPath[modPath]
+		m := prog.CanonicalModule(modPath)
 		if m == nil || m.File == nil {
 			return
 		}
@@ -792,7 +792,7 @@ func computeSealedTransitiveFingerprint(prog *sir.Program, implRec *sir.ImplReco
 		if modPath == "" || modPath == "std" || strings.HasPrefix(modPath, "std.") {
 			return
 		}
-		m := prog.ModuleByPath[modPath]
+		m := prog.CanonicalModule(modPath)
 		if m == nil {
 			return
 		}
@@ -815,7 +815,7 @@ func computeSealedTransitiveFingerprint(prog *sir.Program, implRec *sir.ImplReco
 		if modPath == "" || modPath == "std" || strings.HasPrefix(modPath, "std.") {
 			return
 		}
-		m := prog.ModuleByPath[modPath]
+		m := prog.CanonicalModule(modPath)
 		if m == nil || m.File == nil {
 			return
 		}
@@ -830,7 +830,7 @@ func computeSealedTransitiveFingerprint(prog *sir.Program, implRec *sir.ImplReco
 		if ir == nil || ir.Decl == nil || ir.Target == nil || ir.ForType == nil {
 			return
 		}
-		m := prog.ModuleByPath[ir.Module]
+		m := prog.CanonicalModule(ir.Module)
 		if m == nil {
 			return
 		}
@@ -898,6 +898,25 @@ func computeSealedTransitiveFingerprint(prog *sir.Program, implRec *sir.ImplReco
 			if ir := prog.ExprImpls[e]; ir != nil {
 				enqueueImpl(ir)
 			}
+			if ref := prog.ResolvedRefs[e]; ref != nil {
+				switch ref.Kind {
+				case sir.RefConst:
+					enqueueConst(ref.Module, ref.Name)
+				case sir.RefFnValue:
+					if ref.Sig != nil {
+						enqueueFn(ref.Sig.Module, ref.Sig.ReceiverType, ref.Sig.Name)
+					} else {
+						enqueueFn(ref.Module, ref.TypeName, ref.Name)
+					}
+				case sir.RefEnumUnit, sir.RefStructField, sir.RefActorState, sir.RefActorCtorParam:
+					if ref.Module != "" && ref.TypeName != "" {
+						enqueueType(ref.Module, ref.TypeName)
+					}
+				}
+				if ref.Type != nil {
+					enqueueSirType(ref.Type, 0)
+				}
+			}
 			switch node := e.(type) {
 			case *cst.CallExpr:
 				if res := prog.CallTargets[node]; res != nil {
@@ -920,62 +939,18 @@ func computeSealedTransitiveFingerprint(prog *sir.Program, implRec *sir.ImplReco
 						}
 					}
 				}
-			case *cst.IdentExpr:
-				// Check local const or imported const.
-				if _, isConst := item.mod.Consts[node.Name]; isConst {
-					enqueueConst(item.mod.Path, node.Name)
-				}
-				for _, imp := range item.mod.Imports {
-					if imp != nil && imp.LocalName == node.Name {
-						if srcMod := prog.ModuleByPath[imp.SourceModule]; srcMod != nil {
-							if _, isConst := srcMod.Consts[imp.SourceName]; isConst {
-								enqueueConst(srcMod.Path, imp.SourceName)
-							}
-							if _, isFn := srcMod.Fns[imp.SourceName]; isFn {
-								enqueueFn(srcMod.Path, "", imp.SourceName)
-							}
-							if _, isType := srcMod.Types[imp.SourceName]; isType {
-								enqueueType(srcMod.Path, imp.SourceName)
-							}
+			case *cst.StringLit:
+				for _, seg := range prog.ResolvedInterps[node] {
+					if seg.RootConst != nil && seg.RootConst.Kind == sir.RefConst {
+						enqueueConst(seg.RootConst.Module, seg.RootConst.Name)
+					}
+					for _, fr := range seg.FieldRefs {
+						if fr != nil && fr.Module != "" && fr.TypeName != "" {
+							enqueueType(fr.Module, fr.TypeName)
 						}
 					}
-				}
-			case *cst.FieldExpr:
-				// Handle chained module-qualified or alias-qualified paths (e.g., `ext.helper.CONST` or `alias.CONST`).
-				if segs, ok := extractFieldChain(node); ok && len(segs) >= 2 {
-					last := segs[len(segs)-1]
-					prefix := strings.Join(segs[:len(segs)-1], ".")
-					if targetMod := prog.ModuleByPath[prefix]; targetMod != nil {
-						if _, isConst := targetMod.Consts[last]; isConst {
-							enqueueConst(targetMod.Path, last)
-						}
-						if _, isFn := targetMod.Fns[last]; isFn {
-							enqueueFn(targetMod.Path, "", last)
-						}
-						if _, isType := targetMod.Types[last]; isType {
-							enqueueType(targetMod.Path, last)
-						}
-					}
-					if len(segs) == 2 {
-						for _, imp := range item.mod.Imports {
-							if imp != nil && imp.LocalName == segs[0] {
-								modCand := imp.SourceModule
-								if imp.SourceName != "" {
-									modCand = imp.SourceModule + "." + imp.SourceName
-								}
-								if targetMod := prog.ModuleByPath[modCand]; targetMod != nil {
-									if _, isConst := targetMod.Consts[last]; isConst {
-										enqueueConst(targetMod.Path, last)
-									}
-									if _, isFn := targetMod.Fns[last]; isFn {
-										enqueueFn(targetMod.Path, "", last)
-									}
-									if _, isType := targetMod.Types[last]; isType {
-										enqueueType(targetMod.Path, last)
-									}
-								}
-							}
-						}
+					if seg.FinalType != nil {
+						enqueueSirType(seg.FinalType, 0)
 					}
 				}
 			case *cst.WithExpr:
@@ -1057,7 +1032,7 @@ func diffModulesAndDecls(
 		if !moduleInFilter(bMod.Path, onlyModSet) {
 			continue
 		}
-		hMod := headProg.ModuleByPath[bMod.Path]
+		hMod := headProg.CanonicalModule(bMod.Path)
 		if hMod == nil || hMod.IsTestFile || hMod.IsExternal || hMod.Package == "std" {
 			// Entire module removed: flag every `pub` declaration as signature break.
 			reportRemovedModulePubs(bMod, add)
@@ -2681,29 +2656,6 @@ func walkFileWithBindings(file *cst.File, fn func(caller string, wb *cst.WithBin
 	}
 }
 
-func extractFieldChain(fe *cst.FieldExpr) ([]string, bool) {
-	if fe == nil {
-		return nil, false
-	}
-	var rev []string
-	cur := cst.Expr(fe)
-	for {
-		switch n := cur.(type) {
-		case *cst.FieldExpr:
-			rev = append(rev, n.Field)
-			cur = n.X
-		case *cst.IdentExpr:
-			rev = append(rev, n.Name)
-			for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-				rev[i], rev[j] = rev[j], rev[i]
-			}
-			return rev, true
-		default:
-			return nil, false
-		}
-	}
-}
-
 // walkDeclExprs recursively visits every cst.Expr inside decl.
 func walkDeclExprs(decl cst.Decl, visit func(cst.Expr)) {
 	if decl == nil {
@@ -3070,37 +3022,20 @@ func foldConstExprForDiff(prog *sir.Program, mod *sir.Module, expr cst.Expr, typ
 			}
 		}
 		return nil, false
-	case *cst.IdentExpr:
-		if mod == nil {
+	case *cst.IdentExpr, *cst.FieldExpr:
+		if prog == nil {
 			return nil, false
 		}
-		if cd := findConstAST(mod, n.Name); cd != nil {
-			return foldConstExprForDiff(prog, mod, cd.Value, mod.Consts[n.Name], depth+1)
-		}
-		if prog != nil {
-			for _, imp := range mod.Imports {
-				if imp != nil && imp.LocalName == n.Name {
-					if srcMod := prog.ModuleByPath[imp.SourceModule]; srcMod != nil {
-						if cd := findConstAST(srcMod, imp.SourceName); cd != nil {
-							return foldConstExprForDiff(prog, srcMod, cd.Value, srcMod.Consts[imp.SourceName], depth+1)
-						}
-					}
-				}
-			}
-		}
-		return nil, false
-	case *cst.FieldExpr:
-		if prog == nil || mod == nil {
+		ref := prog.ResolvedRefs[n]
+		if ref == nil || ref.Kind != sir.RefConst {
 			return nil, false
 		}
-		if segs, ok := extractFieldChain(n); ok && len(segs) >= 2 {
-			last := segs[len(segs)-1]
-			prefix := strings.Join(segs[:len(segs)-1], ".")
-			if targetMod := prog.ModuleByPath[prefix]; targetMod != nil {
-				if cd := findConstAST(targetMod, last); cd != nil {
-					return foldConstExprForDiff(prog, targetMod, cd.Value, targetMod.Consts[last], depth+1)
-				}
-			}
+		targetMod := prog.CanonicalModule(ref.Module)
+		if targetMod == nil {
+			return nil, false
+		}
+		if cd := findConstAST(targetMod, ref.Name); cd != nil {
+			return foldConstExprForDiff(prog, targetMod, cd.Value, targetMod.Consts[ref.Name], depth+1)
 		}
 		return nil, false
 	default:

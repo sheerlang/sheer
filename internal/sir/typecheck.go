@@ -220,6 +220,10 @@ type typeChecker struct {
 	recordedCallCtx    map[*cst.CallExpr]*callFinalizeInfo
 	recordedFnRefs     []cst.Expr
 	recordedFnRefCtx   map[cst.Expr]*fnRefFinalizeInfo
+	recordedRefs       []cst.Expr
+	recordedRefTPMaps  map[cst.Expr]map[string]*TypeParamInfo
+	recordedInterps    []*cst.StringLit
+	recordedInterpTPs  map[*cst.StringLit]map[string]*TypeParamInfo
 	awaitedCalls       map[*cst.CallExpr]bool
 	suspendingCalls    map[*cst.CallExpr]bool
 }
@@ -242,6 +246,8 @@ func checkProgram(prog *Program) {
 			recordedLetTPMaps:  make(map[*cst.LetStmt]map[string]*TypeParamInfo),
 			recordedCallCtx:    make(map[*cst.CallExpr]*callFinalizeInfo),
 			recordedFnRefCtx:   make(map[cst.Expr]*fnRefFinalizeInfo),
+			recordedRefTPMaps:  make(map[cst.Expr]map[string]*TypeParamInfo),
+			recordedInterpTPs:  make(map[*cst.StringLit]map[string]*TypeParamInfo),
 			awaitedCalls:       make(map[*cst.CallExpr]bool),
 			suspendingCalls:    make(map[*cst.CallExpr]bool),
 		}
@@ -292,6 +298,43 @@ func (tc *typeChecker) recordCallTarget(call *cst.CallExpr, res *CallResolution,
 		substKeys:  substKeys,
 		substVals:  substVals,
 	}
+}
+
+func (tc *typeChecker) recordRef(expr cst.Expr, ref *ResolvedRef) {
+	if expr == nil || ref == nil {
+		return
+	}
+	if tc.prog.ResolvedRefs == nil {
+		tc.prog.ResolvedRefs = make(map[cst.Expr]*ResolvedRef)
+	}
+	if _, exists := tc.prog.ResolvedRefs[expr]; !exists {
+		tc.recordedRefs = append(tc.recordedRefs, expr)
+	}
+	tc.prog.ResolvedRefs[expr] = ref
+	tc.recordedRefTPMaps[expr] = tc.currentTypeParamMap()
+}
+
+func (tc *typeChecker) recordInterps(s *cst.StringLit, segs []InterpSegmentRef) {
+	if s == nil || len(segs) == 0 {
+		return
+	}
+	if tc.prog.ResolvedInterps == nil {
+		tc.prog.ResolvedInterps = make(map[*cst.StringLit][]InterpSegmentRef)
+	}
+	if _, exists := tc.prog.ResolvedInterps[s]; !exists {
+		tc.recordedInterps = append(tc.recordedInterps, s)
+	}
+	tc.prog.ResolvedInterps[s] = segs
+	tc.recordedInterpTPs[s] = tc.currentTypeParamMap()
+}
+
+func (tc *typeChecker) enclosingActorDecl() *TypeDeclInfo {
+	for i := len(tc.fnStack) - 1; i >= 0; i-- {
+		if tc.fnStack[i] != nil && tc.fnStack[i].actorDecl != nil {
+			return tc.fnStack[i].actorDecl
+		}
+	}
+	return nil
 }
 
 func defaultUnresolvedInferVars(t Type) {
@@ -578,6 +621,32 @@ func (tc *typeChecker) finalizeModuleExprTypes() {
 			defaultUnresolvedInferVars(tc.deferred[i].substVals[j])
 		}
 	}
+	for _, e := range tc.recordedRefs {
+		if ref := tc.prog.ResolvedRefs[e]; ref != nil && ref.Type != nil {
+			defaultUnresolvedInferVars(ref.Type)
+			ref.Type = scrubRowVarsInType(ref.Type, tc.recordedRefTPMaps[e])
+		}
+	}
+	for _, sl := range tc.recordedInterps {
+		tpMap := tc.recordedInterpTPs[sl]
+		segs := tc.prog.ResolvedInterps[sl]
+		for i := range segs {
+			if segs[i].RootConst != nil && segs[i].RootConst.Type != nil {
+				defaultUnresolvedInferVars(segs[i].RootConst.Type)
+				segs[i].RootConst.Type = scrubRowVarsInType(segs[i].RootConst.Type, tpMap)
+			}
+			for _, fr := range segs[i].FieldRefs {
+				if fr != nil && fr.Type != nil {
+					defaultUnresolvedInferVars(fr.Type)
+					fr.Type = scrubRowVarsInType(fr.Type, tpMap)
+				}
+			}
+			if segs[i].FinalType != nil {
+				defaultUnresolvedInferVars(segs[i].FinalType)
+				segs[i].FinalType = scrubRowVarsInType(segs[i].FinalType, tpMap)
+			}
+		}
+	}
 
 	// Step 3: Post-unification Task<T> non-escape, deferred Map/Set Eq checks,
 	// and deferred generic bound / binary op constraints.
@@ -697,6 +766,44 @@ func (tc *typeChecker) finalizeModuleExprTypes() {
 			subst := bindTypeParamsMap(ctx.sig.TypeParams, insts)
 			if witnesses := tc.resolveBoundWitnesses(ctx.sig.TypeParams, subst, tpMap); len(witnesses) > 0 {
 				tc.prog.FnRefWitnesses[e] = witnesses
+			}
+		}
+	}
+	for _, e := range tc.recordedRefs {
+		if ref := tc.prog.ResolvedRefs[e]; ref != nil && ref.Type != nil {
+			rt := scrubRowVarsInType(tc.deepPrune(ref.Type), tc.recordedRefTPMaps[e])
+			if isNeverType(rt) {
+				rt = TypeUnit
+			}
+			ref.Type = rt
+		}
+	}
+	for _, sl := range tc.recordedInterps {
+		tpMap := tc.recordedInterpTPs[sl]
+		segs := tc.prog.ResolvedInterps[sl]
+		for i := range segs {
+			if segs[i].RootConst != nil && segs[i].RootConst.Type != nil {
+				rt := scrubRowVarsInType(tc.deepPrune(segs[i].RootConst.Type), tpMap)
+				if isNeverType(rt) {
+					rt = TypeUnit
+				}
+				segs[i].RootConst.Type = rt
+			}
+			for _, fr := range segs[i].FieldRefs {
+				if fr != nil && fr.Type != nil {
+					ft := scrubRowVarsInType(tc.deepPrune(fr.Type), tpMap)
+					if isNeverType(ft) {
+						ft = TypeUnit
+					}
+					fr.Type = ft
+				}
+			}
+			if segs[i].FinalType != nil {
+				ft := scrubRowVarsInType(tc.deepPrune(segs[i].FinalType), tpMap)
+				if isNeverType(ft) {
+					ft = TypeUnit
+				}
+				segs[i].FinalType = ft
 			}
 		}
 	}
@@ -865,6 +972,28 @@ func (tc *typeChecker) bindLocal(b *localBinding) {
 	}
 	if b.isDerived {
 		s.derivedLocals = append(s.derivedLocals, b)
+		var effNT *NamedType
+		if dh, ok := Prune(b.typ).(*DerivedHandleType); ok && dh.Effect != nil {
+			effNT = dh.Effect
+		} else if nt, ok := Prune(b.typ).(*NamedType); ok && nt.Kind == SymEffect {
+			effNT = nt
+		} else if b.derivedEffName != "" {
+			effNT = &NamedType{Module: b.derivedEffMod, Name: b.derivedEffName, Kind: SymEffect}
+		}
+		if effNT != nil {
+			if tc.mod.UsesTargets == nil {
+				tc.mod.UsesTargets = make(map[int]*NamedType)
+			}
+			tc.mod.UsesTargets[b.id] = effNT
+		}
+	}
+	if b.isModeBEffect {
+		if nt, ok := Prune(b.typ).(*NamedType); ok && nt.Kind == SymEffect {
+			if tc.mod.UsesTargets == nil {
+				tc.mod.UsesTargets = make(map[int]*NamedType)
+			}
+			tc.mod.UsesTargets[b.id] = nt
+		}
 	}
 }
 
@@ -3445,6 +3574,7 @@ func (tc *typeChecker) checkStringInterpolations(s *cst.StringLit) {
 		raw = raw[:len(raw)-1]
 	}
 
+	var interpRefs []InterpSegmentRef
 	for i := 0; i < len(raw); {
 		if raw[i] == '\\' {
 			i += 2
@@ -3465,7 +3595,8 @@ func (tc *typeChecker) checkStringInterpolations(s *cst.StringLit) {
 					depth--
 					if depth == 0 {
 						pathExpr := strings.TrimSpace(raw[start:i])
-						tc.checkInterpPath(pathExpr, s.Span)
+						segRef := tc.checkInterpPath(pathExpr, s.Span)
+						interpRefs = append(interpRefs, segRef)
 					}
 				}
 				i++
@@ -3474,69 +3605,118 @@ func (tc *typeChecker) checkStringInterpolations(s *cst.StringLit) {
 		}
 		i++
 	}
+	if len(interpRefs) > 0 {
+		tc.recordInterps(s, interpRefs)
+	}
 }
 
-func (tc *typeChecker) checkInterpPath(pathText string, span cst.Span) {
+func (tc *typeChecker) checkInterpPath(pathText string, span cst.Span) InterpSegmentRef {
+	segRef := InterpSegmentRef{RawPath: pathText, FinalType: TypeError}
 	if pathText == "" {
 		tc.errorf(span, "SHR-TYPE-INTERP", "empty string interpolation `${}`")
-		return
+		return segRef
 	}
 	segs := strings.Split(pathText, ".")
 	for _, seg := range segs {
 		if !isValidIdentName(seg) {
 			tc.errorf(span, "SHR-TYPE-INTERP",
 				"invalid string interpolation path `${%s}` (only identifier and field paths are permitted)", pathText)
-			return
+			return segRef
 		}
 	}
 
 	var curType Type
+	fieldStartIdx := 1
 	root := segs[0]
 	if root == "self" {
 		fn := tc.currentFn()
 		if fn == nil || fn.selfType == nil {
 			tc.errorf(span, "SHR-TYPE-UNDEF", "undefined `self` in string interpolation `${%s}`", pathText)
-			return
+			return segRef
 		}
 		tc.checkSelfCapture(span)
+		segRef.RootLocal = "self"
 		curType = fn.selfType
 	} else if b := tc.lookupLocal(root); b != nil {
 		tc.checkBindingCapture(b, span)
+		segRef.RootLocal = root
 		curType = b.typ
 	} else if ct, ok := tc.mod.Consts[root]; ok {
+		segRef.RootConst = &ResolvedRef{
+			Kind:   RefConst,
+			Module: tc.mod.Path,
+			Name:   root,
+			Type:   ct,
+		}
 		curType = ct
 	} else if imp := tc.lookupImport(root); imp != nil {
-		srcMod := tc.prog.ModuleByPath[imp.SourceModule]
+		srcMod := tc.prog.moduleByPath[imp.SourceModule]
 		if srcMod != nil {
 			if ct, ok := srcMod.Consts[imp.SourceName]; ok {
+				segRef.RootConst = &ResolvedRef{
+					Kind:   RefConst,
+					Module: srcMod.Path,
+					Name:   imp.SourceName,
+					Type:   ct,
+				}
 				curType = ct
+			}
+		}
+	} else if len(segs) >= 2 && !tc.isRootShadowedByValue(root) && !tc.isRootShadowedByType(root) {
+		for k := len(segs) - 1; k >= 1; k-- {
+			modStr := strings.Join(segs[:k], ".")
+			if _, exists := tc.prog.moduleByPath[modStr]; exists {
+				targetMod, diags := tc.prog.CheckModuleAccess(tc.mod, modStr, span)
+				tc.prog.Diagnostics = append(tc.prog.Diagnostics, diags...)
+				if targetMod != nil {
+					if ct, isConst := targetMod.Consts[segs[k]]; isConst {
+						if targetMod != tc.mod && !tc.isConstPub(targetMod, segs[k]) {
+							tc.errorf(span, "SHR-RES-VIS-001", "cannot access private constant %q in module %q", segs[k], targetMod.Path)
+						}
+						segRef.RootConst = &ResolvedRef{
+							Kind:   RefConst,
+							Module: targetMod.Path,
+							Name:   segs[k],
+							Type:   ct,
+						}
+						curType = ct
+						fieldStartIdx = k + 1
+						break
+					}
+				}
 			}
 		}
 	}
 
 	if curType == nil {
 		tc.errorf(span, "SHR-TYPE-UNDEF", "undefined identifier %q in string interpolation `${%s}`", root, pathText)
-		return
+		return segRef
 	}
 
-	for i := 1; i < len(segs); i++ {
+	for i := fieldStartIdx; i < len(segs); i++ {
 		fieldName := segs[i]
 		isSelfRoot := root == "self" && i == 1
-		ft := tc.resolveFieldOnType(curType, fieldName, isSelfRoot, span)
+		ft, fref := tc.resolveFieldOnTypeWithRef(curType, fieldName, isSelfRoot, span)
 		if ft == nil {
-			return
+			segRef.FinalType = TypeError
+			return segRef
+		}
+		if fref != nil {
+			segRef.FieldRefs = append(segRef.FieldRefs, fref)
 		}
 		curType = ft
 	}
 
 	curType = tc.deepPrune(curType)
+	segRef.FinalType = curType
 	if IsErrorType(curType) {
-		return
+		return segRef
 	}
 	if !isPrintableInterpType(curType) {
 		tc.errorf(span, "SHR-TYPE-INTERP",
 			"cannot interpolate value of type `%s` in `${%s}`", curType.String(), pathText)
 	}
+	return segRef
 }
 
 func isPrintableInterpType(t Type) bool {
@@ -3599,28 +3779,67 @@ func (tc *typeChecker) checkIdentExpr(e *cst.IdentExpr, expected Type) (Type, *E
 	// 1. Local lexical binding.
 	if b := tc.lookupLocal(e.Name); b != nil {
 		tc.checkBindingCapture(b, e.Span)
+		if b.isCtorParam {
+			if actorDecl := tc.enclosingActorDecl(); actorDecl != nil {
+				tc.recordRef(e, &ResolvedRef{
+					Kind:     RefActorCtorParam,
+					Module:   actorDecl.Module,
+					TypeName: actorDecl.Name,
+					Name:     b.name,
+					Type:     b.typ,
+				})
+			}
+		}
 		return tc.recordExpr(e, b.typ, EmptyEffectRow())
 	}
 
 	// 2. Module constant.
 	if ct, ok := tc.mod.Consts[e.Name]; ok {
+		tc.recordRef(e, &ResolvedRef{
+			Kind:   RefConst,
+			Module: tc.mod.Path,
+			Name:   e.Name,
+			Type:   ct,
+		})
 		return tc.recordExpr(e, ct, EmptyEffectRow())
 	}
 
 	// 3. Module top-level function as a first-class value.
 	if fnSig, ok := tc.mod.Fns[e.Name]; ok {
-		return tc.recordExpr(e, tc.recordFnRef(e, fnSig, e.Span), EmptyEffectRow())
+		fnType := tc.recordFnRef(e, fnSig, e.Span)
+		tc.recordRef(e, &ResolvedRef{
+			Kind:   RefFnValue,
+			Module: tc.mod.Path,
+			Name:   fnSig.Name,
+			Sig:    fnSig,
+			Type:   fnType,
+		})
+		return tc.recordExpr(e, fnType, EmptyEffectRow())
 	}
 
 	// 4. Imported symbol (const or fn).
 	if imp := tc.lookupImport(e.Name); imp != nil {
-		srcMod := tc.prog.ModuleByPath[imp.SourceModule]
+		srcMod := tc.prog.moduleByPath[imp.SourceModule]
 		if srcMod != nil {
 			if ct, ok := srcMod.Consts[imp.SourceName]; ok {
+				tc.recordRef(e, &ResolvedRef{
+					Kind:   RefConst,
+					Module: srcMod.Path,
+					Name:   imp.SourceName,
+					Type:   ct,
+				})
 				return tc.recordExpr(e, ct, EmptyEffectRow())
 			}
 			if fnSig, ok := srcMod.Fns[imp.SourceName]; ok {
-				return tc.recordExpr(e, tc.recordFnRef(e, fnSig, e.Span), EmptyEffectRow())
+				fnType := tc.recordFnRef(e, fnSig, e.Span)
+				tc.recordRef(e, &ResolvedRef{
+					Kind:   RefFnValue,
+					Module: srcMod.Path,
+					Name:   fnSig.Name,
+					Sig:    fnSig,
+					Type:   fnType,
+				})
+				return tc.recordExpr(e, fnType, EmptyEffectRow())
 			}
 		}
 	}
@@ -3632,6 +3851,13 @@ func (tc *typeChecker) checkIdentExpr(e *cst.IdentExpr, expected Type) (Type, *E
 			if expected != nil {
 				tc.unify(resType, expected)
 			}
+			tc.recordRef(e, &ResolvedRef{
+				Kind:     RefEnumUnit,
+				Module:   enumTD.Module,
+				TypeName: enumTD.Name,
+				Name:     variant.Name,
+				Type:     resType,
+			})
 			return tc.recordExpr(e, resType, EmptyEffectRow())
 		}
 		tc.errorf(e.Span, "SHR-CALL-ARITY",
@@ -3644,6 +3870,10 @@ func (tc *typeChecker) checkIdentExpr(e *cst.IdentExpr, expected Type) (Type, *E
 }
 
 func (tc *typeChecker) recordFnRef(e cst.Expr, sig *FnSig, span cst.Span) *FnType {
+	if sig != nil && sig.IsTest {
+		tc.errorf(span, "SHR-TEST-CALL",
+			"`@test` function %q cannot be referenced as a function value (`@test` functions are test-runner entrypoints only)", sig.Name)
+	}
 	subst := tc.freshSubstForTypeParams(sig.TypeParams)
 	tc.checkTypeParamBounds(sig.TypeParams, subst, span)
 	typeInsts := tc.typeArgsFromSubst(sig.TypeParams, subst)
@@ -3771,7 +4001,7 @@ func (tc *typeChecker) resolveTypePathDecl(path []string, span cst.Span) (*TypeD
 			return td, true
 		}
 		if imp := tc.lookupImport(name); imp != nil {
-			srcMod := tc.prog.ModuleByPath[imp.SourceModule]
+			srcMod := tc.prog.moduleByPath[imp.SourceModule]
 			if srcMod != nil {
 				if td, ok := srcMod.Types[imp.SourceName]; ok {
 					return td, true
@@ -4214,13 +4444,29 @@ func (tc *typeChecker) checkFieldExpr(e *cst.FieldExpr, expected Type) (Type, *E
 					if expected != nil {
 						tc.unify(enumType, expected)
 					}
+					tc.recordRef(e, &ResolvedRef{
+						Kind:     RefEnumUnit,
+						Module:   td.Module,
+						TypeName: td.Name,
+						Name:     v.Name,
+						Type:     enumType,
+					})
 					return tc.recordExpr(e, enumType, EmptyEffectRow())
 				}
 			}
 		}
 		if td.Kind == SymBuiltin {
 			if sig, ok := LookupPreludeAssocFn(td.Name, e.Field); ok {
-				return tc.recordExpr(e, tc.recordFnRef(e, sig, e.Span), EmptyEffectRow())
+				fnType := tc.recordFnRef(e, sig, e.Span)
+				tc.recordRef(e, &ResolvedRef{
+					Kind:     RefFnValue,
+					Module:   "",
+					TypeName: td.Name,
+					Name:     sig.Name,
+					Sig:      sig,
+					Type:     fnType,
+				})
+				return tc.recordExpr(e, fnType, EmptyEffectRow())
 			}
 		}
 		if td.Kind == SymStruct || td.Kind == SymEnum || td.Kind == SymTypeWrapper {
@@ -4229,7 +4475,16 @@ func (tc *typeChecker) checkFieldExpr(e *cst.FieldExpr, expected Type) (Type, *E
 					if td.Module != tc.mod.Path && !m.Pub {
 						tc.errorf(e.Span, "SHR-RES-VIS-001", "cannot access private associated function `%s.%s`", td.Name, m.Name)
 					}
-					return tc.recordExpr(e, tc.recordFnRef(e, m, e.Span), EmptyEffectRow())
+					fnType := tc.recordFnRef(e, m, e.Span)
+					tc.recordRef(e, &ResolvedRef{
+						Kind:     RefFnValue,
+						Module:   td.Module,
+						TypeName: td.Name,
+						Name:     m.Name,
+						Sig:      m,
+						Type:     fnType,
+					})
+					return tc.recordExpr(e, fnType, EmptyEffectRow())
 				}
 			}
 		}
@@ -4238,12 +4493,13 @@ func (tc *typeChecker) checkFieldExpr(e *cst.FieldExpr, expected Type) (Type, *E
 	}
 
 	// Check if X is a qualified module path accessing a const or fn value (e.g., `a.b.CONST`).
-	// Local variables/params always take priority over single-segment module paths (P1-8).
+	// Any-length 5-tier shadowing (P0-1): if root identifier p_0 is bound as a local/module/imported
+	// value OR a nominal type, module-prefix lookup on p_0.* is unconditionally shadowed for all k >= 1.
 	if modPath, ok := extractIdentPath(e.X); ok && len(modPath) >= 1 {
-		skipModLookup := len(modPath) == 1 && tc.lookupLocal(modPath[0]) != nil
+		skipModLookup := tc.isRootShadowedByValue(modPath[0]) || tc.isRootShadowedByType(modPath[0])
 		if !skipModLookup {
 			modStr := strings.Join(modPath, ".")
-			if _, exists := tc.prog.ModuleByPath[modStr]; exists {
+			if _, exists := tc.prog.moduleByPath[modStr]; exists {
 				targetMod, diags := tc.prog.CheckModuleAccess(tc.mod, modStr, e.Span)
 				tc.prog.Diagnostics = append(tc.prog.Diagnostics, diags...)
 				if targetMod != nil {
@@ -4251,13 +4507,27 @@ func (tc *typeChecker) checkFieldExpr(e *cst.FieldExpr, expected Type) (Type, *E
 						if targetMod != tc.mod && !tc.isConstPub(targetMod, e.Field) {
 							tc.errorf(e.Span, "SHR-RES-VIS-001", "cannot access private constant %q in module %q", e.Field, targetMod.Path)
 						}
+						tc.recordRef(e, &ResolvedRef{
+							Kind:   RefConst,
+							Module: targetMod.Path,
+							Name:   e.Field,
+							Type:   ct,
+						})
 						return tc.recordExpr(e, ct, EmptyEffectRow())
 					}
 					if fnSig, ok := targetMod.Fns[e.Field]; ok {
 						if targetMod != tc.mod && !fnSig.Pub {
 							tc.errorf(e.Span, "SHR-RES-VIS-001", "cannot access private function %q in module %q", e.Field, targetMod.Path)
 						}
-						return tc.recordExpr(e, tc.recordFnRef(e, fnSig, e.Span), EmptyEffectRow())
+						fnType := tc.recordFnRef(e, fnSig, e.Span)
+						tc.recordRef(e, &ResolvedRef{
+							Kind:   RefFnValue,
+							Module: targetMod.Path,
+							Name:   fnSig.Name,
+							Sig:    fnSig,
+							Type:   fnType,
+						})
+						return tc.recordExpr(e, fnType, EmptyEffectRow())
 					}
 				}
 			} else if IsExternalDriverPath(modStr) {
@@ -4270,33 +4540,48 @@ func (tc *typeChecker) checkFieldExpr(e *cst.FieldExpr, expected Type) (Type, *E
 
 	xt, xe := tc.checkExpr(e.X, nil)
 	_, isSelf := unwrapParenExpr(e.X).(*cst.SelfExpr)
-	ft := tc.resolveFieldOnType(xt, e.Field, isSelf, e.Span)
+	ft, fref := tc.resolveFieldOnTypeWithRef(xt, e.Field, isSelf, e.Span)
 	if ft == nil {
 		return tc.recordExpr(e, TypeError, xe)
+	}
+	if fref != nil {
+		tc.recordRef(e, fref)
 	}
 	return tc.recordExpr(e, ft, xe)
 }
 
 func (tc *typeChecker) resolveFieldOnType(recvType Type, fieldName string, isSelf bool, span cst.Span) Type {
+	ft, _ := tc.resolveFieldOnTypeWithRef(recvType, fieldName, isSelf, span)
+	return ft
+}
+
+func (tc *typeChecker) resolveFieldOnTypeWithRef(recvType Type, fieldName string, isSelf bool, span cst.Span) (Type, *ResolvedRef) {
 	rp := Prune(recvType)
 	if rp == nil || IsErrorType(rp) {
-		return TypeError
+		return TypeError, nil
 	}
 	nt, ok := rp.(*NamedType)
 	if !ok {
 		tc.errorf(span, "SHR-TYPE-FIELD", "type `%s` has no field %q", tc.displayType(rp), fieldName)
-		return nil
+		return nil, nil
 	}
 	td := tc.prog.LookupType(nt.Module, nt.Name)
 	if td == nil {
 		tc.errorf(span, "SHR-TYPE-FIELD", "type `%s` has no field %q", tc.displayType(rp), fieldName)
-		return nil
+		return nil, nil
 	}
 
 	if td.Kind == SymActor {
 		if isSelf {
 			if stType, handled := tc.checkActorSelfFieldAccess(td, fieldName, span); handled {
-				return substituteTypeParams(stType, td.TypeParams, nt.Args)
+				subType := substituteTypeParams(stType, td.TypeParams, nt.Args)
+				return subType, &ResolvedRef{
+					Kind:     RefActorState,
+					Module:   td.Module,
+					TypeName: td.Name,
+					Name:     fieldName,
+					Type:     subType,
+				}
 			}
 		}
 		// Actor state fields are always private to the actor; external access forbidden.
@@ -4304,10 +4589,10 @@ func (tc *typeChecker) resolveFieldOnType(recvType Type, fieldName string, isSel
 			tc.errorf(span, "SHR-ACTOR-STATE-DIRECT",
 				"actor `state` field %q on `%s` is private and only accessible via `self.%s` inside `@exclusive` methods",
 				fieldName, td.Name, fieldName)
-			return TypeError
+			return TypeError, nil
 		}
 		tc.errorf(span, "SHR-TYPE-FIELD", "actor `%s` has no field %q", td.Name, fieldName)
-		return nil
+		return nil, nil
 	}
 
 	if td.Kind == SymStruct {
@@ -4318,18 +4603,74 @@ func (tc *typeChecker) resolveFieldOnType(recvType Type, fieldName string, isSel
 						"cannot access private field %q on struct `%s` from module %q",
 						fieldName, td.Name, td.Module)
 				}
-				return substituteTypeParams(f.Type, td.TypeParams, nt.Args)
+				subType := substituteTypeParams(f.Type, td.TypeParams, nt.Args)
+				return subType, &ResolvedRef{
+					Kind:     RefStructField,
+					Module:   td.Module,
+					TypeName: td.Name,
+					Name:     f.Name,
+					Type:     subType,
+				}
 			}
 		}
 	}
 
 	tc.errorf(span, "SHR-TYPE-FIELD", "type `%s` has no field %q", td.Name, fieldName)
-	return nil
+	return nil, nil
 }
 
 // -----------------------------------------------------------------------------
 // Static Path Helpers
 // -----------------------------------------------------------------------------
+
+func (tc *typeChecker) isRootShadowedByValue(name string) bool {
+	if name == "" {
+		return false
+	}
+	if name == "self" {
+		return true
+	}
+	if tc.lookupLocal(name) != nil {
+		return true
+	}
+	if _, isConst := tc.mod.Consts[name]; isConst {
+		return true
+	}
+	if _, isFn := tc.mod.Fns[name]; isFn {
+		return true
+	}
+	if imp := tc.lookupImport(name); imp != nil {
+		if srcMod := tc.prog.moduleByPath[imp.SourceModule]; srcMod != nil {
+			if _, isConst := srcMod.Consts[imp.SourceName]; isConst {
+				return true
+			}
+			if _, isFn := srcMod.Fns[imp.SourceName]; isFn {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (tc *typeChecker) isRootShadowedByType(name string) bool {
+	if name == "" {
+		return false
+	}
+	if _, isType := tc.mod.Types[name]; isType {
+		return true
+	}
+	if imp := tc.lookupImport(name); imp != nil {
+		if srcMod := tc.prog.moduleByPath[imp.SourceModule]; srcMod != nil {
+			if _, isType := srcMod.Types[imp.SourceName]; isType {
+				return true
+			}
+		}
+	}
+	if _, isBuiltin := LookupBuiltinType(name); isBuiltin {
+		return true
+	}
+	return false
+}
 
 func extractIdentPath(expr cst.Expr) ([]string, bool) {
 	expr = unwrapParenExpr(expr)
@@ -4355,17 +4696,16 @@ func (tc *typeChecker) tryResolveStaticTypeExpr(expr cst.Expr) (*TypeDeclInfo, b
 	if !ok || len(path) == 0 {
 		return nil, false
 	}
-	// If single segment matches a local variable or module const, it's a VALUE, not a static type!
-	if len(path) == 1 {
-		if tc.lookupLocal(path[0]) != nil {
-			return nil, false
-		}
-		if _, isConst := tc.mod.Consts[path[0]]; isConst {
-			return nil, false
-		}
-		if _, isFn := tc.mod.Fns[path[0]]; isFn {
-			return nil, false
-		}
+	// Any-length 5-tier shadowing (P0-1): if root identifier p_0 is bound as a value
+	// (local, current-module const/fn, or imported const/fn), p_0.p_1...p_k is ALWAYS
+	// a value expression for ALL path lengths k >= 0.
+	if tc.isRootShadowedByValue(path[0]) {
+		return nil, false
+	}
+	// If p_0 matches a current-module, imported, or Prelude nominal type, module-prefix
+	// lookup on p_0.* is shadowed for all k >= 1.
+	if len(path) > 1 && tc.isRootShadowedByType(path[0]) {
+		return nil, false
 	}
 	return tc.resolveTypePathDecl(path, expr.NodeSpan())
 }
@@ -4451,6 +4791,17 @@ func (tc *typeChecker) checkIdentCall(call *cst.CallExpr, id *cst.IdentExpr, exp
 	if b := tc.lookupLocal(id.Name); b != nil {
 		tc.checkBindingCapture(b, id.Span)
 		tc.recordExpr(id, b.typ, EmptyEffectRow())
+		if b.isCtorParam {
+			if actorDecl := tc.enclosingActorDecl(); actorDecl != nil {
+				tc.recordRef(id, &ResolvedRef{
+					Kind:     RefActorCtorParam,
+					Module:   actorDecl.Module,
+					TypeName: actorDecl.Name,
+					Name:     b.name,
+					Type:     b.typ,
+				})
+			}
+		}
 		return tc.checkClosureValueCall(call, b.typ, EmptyEffectRow(), expected)
 	}
 
@@ -4487,7 +4838,7 @@ func (tc *typeChecker) checkIdentCall(call *cst.CallExpr, id *cst.IdentExpr, exp
 
 	// 5. Imported `fn` or `actor`.
 	if imp := tc.lookupImport(id.Name); imp != nil {
-		srcMod := tc.prog.ModuleByPath[imp.SourceModule]
+		srcMod := tc.prog.moduleByPath[imp.SourceModule]
 		if srcMod != nil {
 			if sig, ok := srcMod.Fns[imp.SourceName]; ok {
 				return tc.checkSigCall(call, sig, CallFn, srcMod.Path, "", nil, nil, false, nil, expected)
@@ -4570,12 +4921,13 @@ func (tc *typeChecker) checkFieldCall(call *cst.CallExpr, fe *cst.FieldExpr, exp
 	}
 
 	// Case A2: Module-qualified function or actor constructor (`a.b.fn(...)`).
-	// Local variables/params always take priority over single-segment module paths (P1-8).
+	// Any-length 5-tier shadowing (P0-1): if root identifier p_0 is bound as a local/module/imported
+	// value OR a nominal type, module-prefix lookup on p_0.* is unconditionally shadowed for all k >= 1.
 	if modPath, ok := extractIdentPath(fe.X); ok && len(modPath) >= 1 {
-		skipModLookup := len(modPath) == 1 && tc.lookupLocal(modPath[0]) != nil
+		skipModLookup := tc.isRootShadowedByValue(modPath[0]) || tc.isRootShadowedByType(modPath[0])
 		if !skipModLookup {
 			modStr := strings.Join(modPath, ".")
-			if _, exists := tc.prog.ModuleByPath[modStr]; exists {
+			if _, exists := tc.prog.moduleByPath[modStr]; exists {
 				targetMod, diags := tc.prog.CheckModuleAccess(tc.mod, modStr, fe.Span)
 				tc.prog.Diagnostics = append(tc.prog.Diagnostics, diags...)
 				if targetMod != nil {
@@ -4817,6 +5169,13 @@ func (tc *typeChecker) checkFieldCall(call *cst.CallExpr, fe *cst.FieldExpr, exp
 						}
 						ft := substituteTypeParams(f.Type, ownerDecl.TypeParams, nt.Args)
 						tc.recordExpr(fe, ft, recvEff)
+						tc.recordRef(fe, &ResolvedRef{
+							Kind:     RefStructField,
+							Module:   ownerDecl.Module,
+							TypeName: ownerDecl.Name,
+							Name:     f.Name,
+							Type:     ft,
+						})
 						return tc.checkClosureValueCall(call, ft, recvEff, expected)
 					}
 				}
@@ -5177,6 +5536,10 @@ func (tc *typeChecker) checkSigCallWithRecv(
 	recvEff *EffectRow,
 	expected Type,
 ) (Type, *EffectRow) {
+	if sig != nil && sig.IsTest {
+		tc.errorf(call.Span, "SHR-TEST-CALL",
+			"`@test` function %q cannot be called directly (`@test` functions are test-runner entrypoints only)", sig.Name)
+	}
 	subst := make(map[string]Type)
 	for _, tp := range sig.TypeParams {
 		if tp != nil && !tp.IsEffectRow {
@@ -6690,7 +7053,7 @@ func (tc *typeChecker) resolveEffectByName(name string, span cst.Span) (*TypeDec
 		return td, true
 	}
 	if imp := tc.lookupImport(name); imp != nil {
-		srcMod := tc.prog.ModuleByPath[imp.SourceModule]
+		srcMod := tc.prog.moduleByPath[imp.SourceModule]
 		if srcMod != nil {
 			if td, ok := srcMod.Types[imp.SourceName]; ok {
 				if td.Kind != SymEffect {

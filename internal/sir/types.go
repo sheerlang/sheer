@@ -1387,34 +1387,38 @@ type ImportBinding struct {
 // TypeOrder, FnOrder, and ConstOrder preserve deterministic declaration order so
 // core passes never iterate over Go maps directly.
 type Module struct {
-	Path       string
-	Package    string
-	FilePath   string
-	Layer      Layer
-	IsTestFile bool
-	IsExternal bool
-	File       *cst.File
-	Imports    []*ImportBinding
-	Types      map[string]*TypeDeclInfo
-	Fns        map[string]*FnSig
-	Consts     map[string]Type
-	Impls      []*ImplRecord
-	TypeOrder  []string
-	FnOrder    []string
-	ConstOrder []string
-	program    *Program
+	Path           string
+	Package        string
+	FilePath       string
+	Layer          Layer
+	PublicBoundary bool
+	IsTestFile     bool
+	IsExternal     bool
+	File           *cst.File
+	Imports        []*ImportBinding
+	Types          map[string]*TypeDeclInfo
+	Fns            map[string]*FnSig
+	Consts         map[string]Type
+	Impls          []*ImplRecord
+	TypeOrder      []string
+	FnOrder        []string
+	ConstOrder     []string
+	UsesTargets    map[int]*NamedType
+	program        *Program
 }
 
 // NewModule initializes an empty Module with allocated symbol maps.
 func NewModule(path, pkg, filePath string, layer Layer) *Module {
 	return &Module{
-		Path:     path,
-		Package:  pkg,
-		FilePath: filePath,
-		Layer:    layer,
-		Types:    make(map[string]*TypeDeclInfo),
-		Fns:      make(map[string]*FnSig),
-		Consts:   make(map[string]Type),
+		Path:           path,
+		Package:        pkg,
+		FilePath:       filePath,
+		Layer:          layer,
+		PublicBoundary: layer == LayerService,
+		Types:          make(map[string]*TypeDeclInfo),
+		Fns:            make(map[string]*FnSig),
+		Consts:         make(map[string]Type),
+		UsesTargets:    make(map[int]*NamedType),
 	}
 }
 
@@ -1532,16 +1536,70 @@ type HandlerWiringEdge struct {
 	Span         cst.Span
 }
 
+// RefKind classifies a statically resolved identifier or field expression in Program.ResolvedRefs.
+type RefKind int
+
+const (
+	RefConst RefKind = iota
+	RefFnValue
+	RefEnumUnit
+	RefStructField
+	RefActorState
+	RefActorCtorParam
+)
+
+// String returns the canonical lowercase reference kind name.
+func (k RefKind) String() string {
+	switch k {
+	case RefConst:
+		return "const"
+	case RefFnValue:
+		return "fn_value"
+	case RefEnumUnit:
+		return "enum_unit"
+	case RefStructField:
+		return "struct_field"
+	case RefActorState:
+		return "actor_state"
+	case RefActorCtorParam:
+		return "actor_ctor_param"
+	default:
+		return fmt.Sprintf("RefKind(%d)", int(k))
+	}
+}
+
+// ResolvedRef records the canonical semantic resolution of a *cst.IdentExpr or *cst.FieldExpr.
+type ResolvedRef struct {
+	Kind     RefKind
+	Module   string
+	TypeName string
+	Name     string
+	Sig      *FnSig
+	Type     Type
+}
+
+// InterpSegmentRef records the statically resolved root and field projection chain
+// for a single `${...}` interpolation segment inside a *cst.StringLit.
+type InterpSegmentRef struct {
+	RawPath   string
+	RootLocal string
+	RootConst *ResolvedRef
+	FieldRefs []*ResolvedRef
+	FinalType Type
+}
+
 // Program is the complete semantic IR produced by internal/sir for a package/program.
 type Program struct {
 	Manifest         *Manifest
 	Modules          []*Module
-	ModuleByPath     map[string]*Module
+	moduleByPath     map[string]*Module
 	Impls            []*ImplRecord
 	ExprTypes        map[cst.Expr]Type
 	ExprEffects      map[cst.Expr]*EffectRow
 	LetTypes         map[*cst.LetStmt]Type
 	CallTargets      map[*cst.CallExpr]*CallResolution
+	ResolvedRefs     map[cst.Expr]*ResolvedRef
+	ResolvedInterps  map[*cst.StringLit][]InterpSegmentRef
 	FnRefSigs        map[cst.Expr]*FnSig
 	FnRefTypeInsts   map[cst.Expr][]Type
 	FnRefRowInsts    map[cst.Expr][]RowInstantiation
@@ -1552,17 +1610,20 @@ type Program struct {
 	ExprDiverges     map[cst.Expr]bool
 	WiringEdges      []HandlerWiringEdge
 	Diagnostics      []cst.Diagnostic
+	sensitiveChecked bool
 }
 
 // NewProgram initializes an empty Program with allocated lookup tables.
 func NewProgram(manifest *Manifest) *Program {
 	return &Program{
 		Manifest:         manifest,
-		ModuleByPath:     make(map[string]*Module),
+		moduleByPath:     make(map[string]*Module),
 		ExprTypes:        make(map[cst.Expr]Type),
 		ExprEffects:      make(map[cst.Expr]*EffectRow),
 		LetTypes:         make(map[*cst.LetStmt]Type),
 		CallTargets:      make(map[*cst.CallExpr]*CallResolution),
+		ResolvedRefs:     make(map[cst.Expr]*ResolvedRef),
+		ResolvedInterps:  make(map[*cst.StringLit][]InterpSegmentRef),
 		FnRefSigs:        make(map[cst.Expr]*FnSig),
 		FnRefTypeInsts:   make(map[cst.Expr][]Type),
 		FnRefRowInsts:    make(map[cst.Expr][]RowInstantiation),
@@ -1572,4 +1633,50 @@ func NewProgram(manifest *Manifest) *Program {
 		SelfReturnImpls:  make(map[*FnSig]*ImplRecord),
 		ExprDiverges:     make(map[cst.Expr]bool),
 	}
+}
+
+// CanonicalModule looks up a module by its canonical module path.
+func (p *Program) CanonicalModule(canonicalModPath string) *Module {
+	if p == nil {
+		return nil
+	}
+	return p.moduleByPath[canonicalModPath]
+}
+
+// LookupUsesTarget resolves the named effect type referenced by a `uses(...)` atom.
+// When atom.BindingID > 0, it looks up the module-scoped UsesTargets table;
+// when atom.BindingID == 0 (signature-level `uses(param)`), it resolves by atom.Name
+// against sig.Params.
+func (p *Program) LookupUsesTarget(mod *Module, sig *FnSig, atom EffectAtom) *NamedType {
+	if atom.Kind != AtomUses {
+		return nil
+	}
+	if atom.BindingID > 0 {
+		if mod != nil && mod.UsesTargets != nil {
+			if nt, ok := mod.UsesTargets[atom.BindingID]; ok && nt != nil {
+				return nt
+			}
+		}
+		return nil
+	}
+	if sig != nil {
+		for _, param := range sig.Params {
+			if param == nil || param.IsSelf || param.Name != atom.Name {
+				continue
+			}
+			pt := Prune(param.Type)
+			if nt, ok := pt.(*NamedType); ok && nt.Kind == SymEffect {
+				return nt
+			}
+			if dh, ok := pt.(*DerivedHandleType); ok && dh.Effect != nil {
+				return dh.Effect
+			}
+		}
+	}
+	return nil
+}
+
+// HasSensitiveChecked reports whether CheckSensitiveBoundaries has already run on p.
+func (p *Program) HasSensitiveChecked() bool {
+	return p != nil && p.sensitiveChecked
 }

@@ -13,9 +13,15 @@ import (
 func checkSingle(t *testing.T, src string, layer sir.Layer) *sir.Program {
 	t.Helper()
 	prog := sir.CheckSingleSource("test.sheer", src, layer, false, sir.CheckOptions{})
-	if cst.HasErrors(prog.Diagnostics) {
+	var unexpected []cst.Diagnostic
+	for _, d := range prog.Diagnostics {
+		if d.Severity == cst.SeverityError && d.Code != DiagCodeSensitiveLeak {
+			unexpected = append(unexpected, d)
+		}
+	}
+	if len(unexpected) > 0 {
 		var sb strings.Builder
-		for _, d := range prog.Diagnostics {
+		for _, d := range unexpected {
 			sb.WriteString(d.String())
 			sb.WriteByte('\n')
 		}
@@ -1235,4 +1241,31 @@ pub fn safeIgnoreArg(t: ApiToken) -> String {
 			t.Fatalf("expected ZERO diagnostics for clean closures, got:\n%s", formatDiags(diags))
 		}
 	})
+}
+
+func TestExtractDoesNotDuplicateSirSensitiveDiagnostics(t *testing.T) {
+	src := `module test.sens.nodup
+
+@sensitive
+pub type ApiToken(String) where value.len() >= 16
+
+pub fn leak(t: ApiToken) -> String {
+    return t.value()
+}
+`
+	prog := checkSingle(t, src, sir.LayerDomain)
+	sirCount := 0
+	for _, d := range prog.Diagnostics {
+		if d.Code == DiagCodeSensitiveLeak {
+			sirCount++
+		}
+	}
+	if sirCount != 1 {
+		t.Fatalf("expected 1 %s in sir.CheckFiles diagnostics, got %d", DiagCodeSensitiveLeak, sirCount)
+	}
+	g, diags := Extract(prog, ExtractOptions{})
+	if len(diags) != 1 || len(g.Diagnostics) != 1 {
+		t.Fatalf("expected Extract to return 1 non-duplicated %s diagnostic, got diags=%d graph=%d",
+			DiagCodeSensitiveLeak, len(diags), len(g.Diagnostics))
+	}
 }

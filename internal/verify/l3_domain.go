@@ -955,7 +955,7 @@ func buildModuleConstIntEnv(prog *sir.Program, modPath string) map[string]int64 
 	if prog == nil {
 		return env
 	}
-	mod := prog.ModuleByPath[modPath]
+	mod := prog.CanonicalModule(modPath)
 	if mod == nil || mod.File == nil {
 		return env
 	}
@@ -981,7 +981,7 @@ func lookupTypeWrapperAST(prog *sir.Program, modPath, name string) *cst.TypeDecl
 	if prog == nil {
 		return nil
 	}
-	mod := prog.ModuleByPath[modPath]
+	mod := prog.CanonicalModule(modPath)
 	if mod == nil || mod.File == nil {
 		return nil
 	}

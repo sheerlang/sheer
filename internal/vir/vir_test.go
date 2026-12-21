@@ -556,8 +556,8 @@ pub fn checkConst(v: Int32) -> Int32
 	pHead := checkSingle(t, headSrc)
 	dc2 := vir.BuildDiffContext(pBase, pHead)
 
-	bMod := pBase.ModuleByPath["test.m4diff"]
-	hMod := pHead.ModuleByPath["test.m4diff"]
+	bMod := pBase.CanonicalModule("test.m4diff")
+	hMod := pHead.CanonicalModule("test.m4diff")
 
 	boxRes := dc2.DiffFnRequiresVC("test.m4diff", "checkBox", bMod.Fns["checkBox"], "test.m4diff", "checkBox", hMod.Fns["checkBox"])
 	if boxRes.Unbridgeable {

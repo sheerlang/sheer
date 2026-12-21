@@ -170,7 +170,8 @@ type LowerOptions struct {
 	// IncludeTests controls whether `*_test.sheer` modules are lowered into VCs and Actors.
 	// Defaults to false per M6 (`sheer verify` skips `*_test.sheer` unless explicitly targeted).
 	IncludeTests bool
-	// TargetModules, if non-empty, restricts lowering to modules whose Path is in this slice.
+	// TargetModules, if non-empty, restricts lowering to the linked reachability closure
+	// rooted at modules whose Path is in this slice.
 	TargetModules []string
 }
 

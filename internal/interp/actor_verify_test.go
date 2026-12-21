@@ -101,7 +101,7 @@ pub actor Vault(limit: Int32)
 	if trap != nil || ah == nil {
 		t.Fatalf("InstantiateActor failed: %v", trap)
 	}
-	mod := prog.ModuleByPath["test.actor_verify"]
+	mod := prog.CanonicalModule("test.actor_verify")
 	td := mod.Types["Vault"]
 	findMethod := func(name string) *sir.FnSig {
 		for _, m := range td.Methods {
@@ -190,7 +190,7 @@ pub fn bump(mut x: Int32, d: Int32) -> Int32
 	}
 
 	// EvalContractClause on `ensures` clause with old(x) = 10, post x = 15, result = 15.
-	sig := prog.ModuleByPath["test.mut_and_clause"].Fns["bump"]
+	sig := prog.CanonicalModule("test.mut_and_clause").Fns["bump"]
 	var ensClause *cst.ContractClause
 	for _, c := range sig.Decl.Contracts {
 		if c.Kind == cst.ClauseEnsures {

@@ -1171,6 +1171,12 @@ func (f *evalFrame) evalStringLit(s *cst.StringLit) (Value, *TrapError) {
 		raw = raw[:len(raw)-1]
 	}
 
+	var resolvedInterps []sir.InterpSegmentRef
+	if f.exec != nil && f.exec.rt != nil && f.exec.rt.prog != nil {
+		resolvedInterps = f.exec.rt.prog.ResolvedInterps[s]
+	}
+	segIdx := 0
+
 	var b strings.Builder
 	b.Grow(len(raw))
 	for i := 0; i < len(raw); {
@@ -1200,14 +1206,26 @@ func (f *evalFrame) evalStringLit(s *cst.StringLit) (Value, *TrapError) {
 		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
 			i += 2
 			start := i
-			for i < len(raw) && raw[i] != '}' {
+			depth := 1
+			for i < len(raw) && depth > 0 {
+				if raw[i] == '\\' && i+1 < len(raw) {
+					i += 2
+					continue
+				}
+				if raw[i] == '{' {
+					depth++
+				} else if raw[i] == '}' {
+					depth--
+				}
 				i++
 			}
-			pathText := strings.TrimSpace(raw[start:i])
-			if i < len(raw) && raw[i] == '}' {
-				i++
+			pathText := strings.TrimSpace(raw[start : i-1])
+			if segIdx >= len(resolvedInterps) {
+				return nil, f.trapAt(TrapRuntime, s.Span, fmt.Sprintf("unresolved string interpolation `${%s}`", pathText))
 			}
-			val, trap := f.evalStringInterpPath(pathText, s.Span)
+			seg := resolvedInterps[segIdx]
+			segIdx++
+			val, trap := f.evalStringInterpSeg(seg, s.Span)
 			if trap != nil {
 				return nil, trap
 			}
@@ -1220,58 +1238,45 @@ func (f *evalFrame) evalStringLit(s *cst.StringLit) (Value, *TrapError) {
 	return StringVal(b.String()), nil
 }
 
-func (f *evalFrame) evalStringInterpPath(pathText string, span cst.Span) (Value, *TrapError) {
-	segs := strings.Split(pathText, ".")
-	if len(segs) == 0 || segs[0] == "" {
-		return nil, f.trapAt(TrapRuntime, span, fmt.Sprintf("empty string interpolation `${%s}`", pathText))
-	}
-
+func (f *evalFrame) evalStringInterpSeg(seg sir.InterpSegmentRef, span cst.Span) (Value, *TrapError) {
 	var cur Value
-	startIdx := 1
-	root := segs[0]
+	fieldStart := 0
 
-	if root == "self" {
-		if len(segs) >= 2 && f.actorWorkingState != nil {
-			if fv, ok := f.getActorWorkingField(segs[1]); ok {
+	if seg.RootLocal == "self" {
+		if len(seg.FieldRefs) > 0 && seg.FieldRefs[0] != nil && seg.FieldRefs[0].Kind == sir.RefActorState && f.actorWorkingState != nil {
+			if fv, ok := f.getActorWorkingField(seg.FieldRefs[0].Name); ok {
 				cur = fv
-				startIdx = 2
+				fieldStart = 1
 			}
 		}
 		if cur == nil {
 			if f.selfSlot == nil {
-				return nil, f.trapAt(TrapRuntime, span, fmt.Sprintf("undefined `self` in string interpolation `${%s}`", pathText))
+				return nil, f.trapAt(TrapRuntime, span, fmt.Sprintf("undefined `self` in string interpolation `${%s}`", seg.RawPath))
 			}
 			cur = f.selfSlot.Val
 		}
-	} else if slot := f.scope.lookup(root); slot != nil {
-		cur = slot.Val
-	} else if f.mod != nil {
-		if _, ok := f.mod.Consts[root]; ok {
-			v, trap := f.exec.rt.evalConst(f.exec, f.ctx, f.mod.Path, root, f.constStack)
-			if trap != nil {
-				return nil, trap.WithLocation(f.filePath(), span)
-			}
-			cur = v
-		} else if imp := f.lookupImport(root); imp != nil {
-			srcMod := f.exec.rt.prog.ModuleByPath[imp.SourceModule]
-			if srcMod != nil {
-				if _, ok := srcMod.Consts[imp.SourceName]; ok {
-					v, trap := f.exec.rt.evalConst(f.exec, f.ctx, srcMod.Path, imp.SourceName, f.constStack)
-					if trap != nil {
-						return nil, trap.WithLocation(f.filePath(), span)
-					}
-					cur = v
-				}
-			}
+	} else if seg.RootLocal != "" {
+		slot := f.scope.lookup(seg.RootLocal)
+		if slot == nil {
+			return nil, f.trapAt(TrapRuntime, span, fmt.Sprintf("undefined identifier %q in string interpolation `${%s}`", seg.RootLocal, seg.RawPath))
 		}
+		cur = slot.Val
+	} else if seg.RootConst != nil {
+		v, trap := f.exec.rt.evalConst(f.exec, f.ctx, seg.RootConst.Module, seg.RootConst.Name, f.constStack)
+		if trap != nil {
+			return nil, trap.WithLocation(f.filePath(), span)
+		}
+		cur = v
+	} else {
+		return nil, f.trapAt(TrapRuntime, span, fmt.Sprintf("unresolved string interpolation `${%s}`", seg.RawPath))
 	}
 
-	if cur == nil {
-		return nil, f.trapAt(TrapRuntime, span, fmt.Sprintf("undefined identifier %q in string interpolation `${%s}`", root, pathText))
-	}
-
-	for i := startIdx; i < len(segs); i++ {
-		fieldName := segs[i]
+	for i := fieldStart; i < len(seg.FieldRefs); i++ {
+		fref := seg.FieldRefs[i]
+		if fref == nil {
+			continue
+		}
+		fieldName := fref.Name
 		switch v := cur.(type) {
 		case *StructVal:
 			fv, ok := v.GetField(fieldName)
@@ -1318,15 +1323,9 @@ func (f *evalFrame) evalStructLit(e *cst.StructLit) (Value, flowSignal, *TrapErr
 		td = f.exec.rt.prog.LookupType(nt.Module, nt.Name)
 	}
 	if td == nil && len(e.TypePath) > 0 {
-		td = f.resolveStaticTypePath(e.TypePath)
-		if td != nil {
-			modPath = td.Module
-			typeName = td.Name
-		} else {
-			typeName = e.TypePath[len(e.TypePath)-1]
-			if f.mod != nil {
-				modPath = f.mod.Path
-			}
+		typeName = e.TypePath[len(e.TypePath)-1]
+		if f.mod != nil {
+			modPath = f.mod.Path
 		}
 	}
 
@@ -1377,56 +1376,45 @@ func (f *evalFrame) lookupImport(localName string) *sir.ImportBinding {
 }
 
 func (f *evalFrame) evalIdentExpr(e *cst.IdentExpr) (Value, *TrapError) {
-	// 1. Local lexical binding.
+	if f.exec != nil && f.exec.rt != nil && f.exec.rt.prog != nil {
+		if ref := f.exec.rt.prog.ResolvedRefs[e]; ref != nil {
+			switch ref.Kind {
+			case sir.RefConst:
+				v, trap := f.exec.rt.evalConst(f.exec, f.ctx, ref.Module, ref.Name, f.constStack)
+				if trap != nil {
+					return nil, trap.WithLocation(f.filePath(), e.Span)
+				}
+				return v, nil
+			case sir.RefFnValue:
+				sig := ref.Sig
+				if sig == nil {
+					sig = f.exec.rt.prog.FnRefSigs[e]
+				}
+				var targetMod *sir.Module
+				if ref.Module != "" {
+					targetMod = f.exec.rt.prog.CanonicalModule(ref.Module)
+				}
+				return f.makeFnRefClosure(targetMod, sig, e), nil
+			case sir.RefEnumUnit:
+				var typeArgs []sir.Type
+				if nt, isNT := f.resolveRuntimeType(f.exprType(e)).(*sir.NamedType); isNT && nt != nil {
+					typeArgs = cloneTypeArgs(nt.Args)
+				}
+				return &EnumVal{
+					Module:   ref.Module,
+					EnumName: ref.TypeName,
+					TypeArgs: typeArgs,
+					Variant:  ref.Name,
+				}, nil
+			case sir.RefActorCtorParam:
+				// Actor constructor parameters are bound in lexical scope; fall through.
+			}
+		}
+	}
+
+	// Local lexical binding.
 	if slot := f.scope.lookup(e.Name); slot != nil {
 		return cloneVal(slot.Val), nil
-	}
-
-	// 2. Module constant.
-	if f.mod != nil {
-		if _, ok := f.mod.Consts[e.Name]; ok {
-			v, trap := f.exec.rt.evalConst(f.exec, f.ctx, f.mod.Path, e.Name, f.constStack)
-			if trap != nil {
-				return nil, trap.WithLocation(f.filePath(), e.Span)
-			}
-			return v, nil
-		}
-
-		// 3. Top-level function as a first-class value.
-		if sig, ok := f.mod.Fns[e.Name]; ok && sig != nil {
-			return f.makeFnRefClosure(f.mod, sig, e), nil
-		}
-
-		// 4. Imported symbol (const or fn).
-		if imp := f.lookupImport(e.Name); imp != nil {
-			srcMod := f.exec.rt.prog.ModuleByPath[imp.SourceModule]
-			if srcMod != nil {
-				if _, ok := srcMod.Consts[imp.SourceName]; ok {
-					v, trap := f.exec.rt.evalConst(f.exec, f.ctx, srcMod.Path, imp.SourceName, f.constStack)
-					if trap != nil {
-						return nil, trap.WithLocation(f.filePath(), e.Span)
-					}
-					return v, nil
-				}
-				if sig, ok := srcMod.Fns[imp.SourceName]; ok && sig != nil {
-					return f.makeFnRefClosure(srcMod, sig, e), nil
-				}
-			}
-		}
-	}
-
-	// 5. Prelude 0-argument enum variant (`None`).
-	if enumTD, variant, ok := sir.LookupPreludeVariant(e.Name); ok && len(variant.Payload) == 0 {
-		var typeArgs []sir.Type
-		if nt, isNT := f.resolveRuntimeType(f.exprType(e)).(*sir.NamedType); isNT && nt != nil {
-			typeArgs = cloneTypeArgs(nt.Args)
-		}
-		return &EnumVal{
-			Module:   enumTD.Module,
-			EnumName: enumTD.Name,
-			TypeArgs: typeArgs,
-			Variant:  variant.Name,
-		}, nil
 	}
 
 	return nil, f.trapAt(TrapRuntime, e.Span, fmt.Sprintf("undefined identifier %q", e.Name))
@@ -1725,145 +1713,64 @@ func (f *evalFrame) evalRangeExpr(e *cst.RangeExpr) (Value, flowSignal, *TrapErr
 	}
 }
 
-func extractStaticPath(e cst.Expr) ([]string, bool) {
-	e = unwrapParens(e)
-	switch n := e.(type) {
-	case *cst.IdentExpr:
-		return []string{n.Name}, true
-	case *cst.FieldExpr:
-		base, ok := extractStaticPath(n.X)
-		if !ok {
-			return nil, false
-		}
-		out := make([]string, len(base)+1)
-		copy(out, base)
-		out[len(base)] = n.Field
-		return out, true
-	default:
-		return nil, false
-	}
-}
-
-func (f *evalFrame) resolveStaticTypePath(path []string) *sir.TypeDeclInfo {
-	if len(path) == 0 || f.exec == nil || f.exec.rt == nil {
-		return nil
-	}
-	// Lexical local bindings (and module constants) always take priority over
-	// module/type paths of any segment length.
-	if f.scope.lookup(path[0]) != nil {
-		return nil
-	}
-	if f.mod != nil {
-		if _, isConst := f.mod.Consts[path[0]]; isConst {
-			return nil
-		}
-	}
-	if len(path) == 1 {
-		name := path[0]
-		if f.mod != nil {
-			if td, ok := f.mod.Types[name]; ok {
-				return td
-			}
-			if imp := f.lookupImport(name); imp != nil {
-				if srcMod := f.exec.rt.prog.ModuleByPath[imp.SourceModule]; srcMod != nil {
-					if td, ok := srcMod.Types[imp.SourceName]; ok {
-						return td
+func (f *evalFrame) evalFieldExpr(e *cst.FieldExpr) (Value, flowSignal, *TrapError) {
+	if f.exec != nil && f.exec.rt != nil && f.exec.rt.prog != nil {
+		if ref := f.exec.rt.prog.ResolvedRefs[e]; ref != nil {
+			switch ref.Kind {
+			case sir.RefConst:
+				v, trap := f.exec.rt.evalConst(f.exec, f.ctx, ref.Module, ref.Name, f.constStack)
+				if trap != nil {
+					return nil, flowSignal{}, trap.WithLocation(f.filePath(), e.Span)
+				}
+				return v, flowSignal{}, nil
+			case sir.RefFnValue:
+				sig := ref.Sig
+				if sig == nil {
+					sig = f.exec.rt.prog.FnRefSigs[e]
+				}
+				var targetMod *sir.Module
+				if ref.Module != "" {
+					targetMod = f.exec.rt.prog.CanonicalModule(ref.Module)
+				}
+				return f.makeFnRefClosure(targetMod, sig, e), flowSignal{}, nil
+			case sir.RefEnumUnit:
+				var typeArgs []sir.Type
+				if nt, isNT := f.resolveRuntimeType(f.exprType(e)).(*sir.NamedType); isNT && nt != nil {
+					typeArgs = cloneTypeArgs(nt.Args)
+				}
+				return &EnumVal{
+					Module:   ref.Module,
+					EnumName: ref.TypeName,
+					TypeArgs: typeArgs,
+					Variant:  ref.Name,
+				}, flowSignal{}, nil
+			case sir.RefActorState:
+				if f.actorWorkingState != nil {
+					if v, ok := f.getActorWorkingField(ref.Name); ok {
+						return cloneVal(v), flowSignal{}, nil
 					}
 				}
+			case sir.RefStructField:
+				// Fall through to evaluate receiver expression and read struct field.
 			}
 		}
-		if td, ok := sir.LookupBuiltinType(name); ok {
-			return td
-		}
-		return nil
-	}
-	modStr := strings.Join(path[:len(path)-1], ".")
-	if srcMod := f.exec.rt.prog.ModuleByPath[modStr]; srcMod != nil {
-		if td, ok := srcMod.Types[path[len(path)-1]]; ok {
-			return td
-		}
-	}
-	return nil
-}
-
-func (f *evalFrame) evalFieldExpr(e *cst.FieldExpr) (Value, flowSignal, *TrapError) {
-	// 0. Static function reference resolved by SIR (associated functions like
-	// `Pct.from`, `Box.make`, `List.new`, `HttpServer.default`, or module-qualified fns).
-	if f.exec != nil && f.exec.rt != nil && f.exec.rt.prog != nil {
 		if sig := f.exec.rt.prog.FnRefSigs[e]; sig != nil {
-			targetMod := f.exec.rt.prog.ModuleByPath[sig.Module]
+			var targetMod *sir.Module
+			if sig.Module != "" {
+				targetMod = f.exec.rt.prog.CanonicalModule(sig.Module)
+			}
 			return f.makeFnRefClosure(targetMod, sig, e), flowSignal{}, nil
 		}
 	}
 
-	// 1. Static enum unit variant (`Tier.Standard`, `a.b.Tier.Standard`) or
-	// static associated function fallback (`Pct.from`, `Box.make`, `List.new`).
-	if path, ok := extractStaticPath(e.X); ok {
-		if td := f.resolveStaticTypePath(path); td != nil {
-			if td.Kind == sir.SymEnum {
-				for _, v := range td.Variants {
-					if v != nil && v.Name == e.Field {
-						var typeArgs []sir.Type
-						if nt, isNT := f.resolveRuntimeType(f.exprType(e)).(*sir.NamedType); isNT && nt != nil {
-							typeArgs = cloneTypeArgs(nt.Args)
-						}
-						return &EnumVal{
-							Module:   td.Module,
-							EnumName: td.Name,
-							TypeArgs: typeArgs,
-							Variant:  v.Name,
-						}, flowSignal{}, nil
-					}
-				}
-			}
-			if td.Kind == sir.SymBuiltin {
-				if sig, found := sir.LookupPreludeAssocFn(td.Name, e.Field); found && sig != nil {
-					return f.makeFnRefClosure(nil, sig, e), flowSignal{}, nil
-				}
-			}
-			if td.Kind == sir.SymStruct || td.Kind == sir.SymEnum || td.Kind == sir.SymTypeWrapper {
-				for _, m := range td.Methods {
-					if m != nil && !m.HasSelf && m.Name == e.Field {
-						targetMod := f.exec.rt.prog.ModuleByPath[m.Module]
-						return f.makeFnRefClosure(targetMod, m, e), flowSignal{}, nil
-					}
-				}
-			}
-		}
-		// 2. Module-qualified const or fn (`a.b.CONST`, `a.b.myFn`).
-		// Local bindings and module constants always take priority over module paths
-		// of ANY segment length.
-		skipMod := f.scope.lookup(path[0]) != nil
-		if !skipMod && f.mod != nil {
-			if _, isConst := f.mod.Consts[path[0]]; isConst {
-				skipMod = true
-			}
-		}
-		if !skipMod {
-			modStr := strings.Join(path, ".")
-			if targetMod := f.exec.rt.prog.ModuleByPath[modStr]; targetMod != nil {
-				if _, ok := targetMod.Consts[e.Field]; ok {
-					v, trap := f.exec.rt.evalConst(f.exec, f.ctx, targetMod.Path, e.Field, f.constStack)
-					if trap != nil {
-						return nil, flowSignal{}, trap.WithLocation(f.filePath(), e.Span)
-					}
-					return v, flowSignal{}, nil
-				}
-				if sig, ok := targetMod.Fns[e.Field]; ok && sig != nil {
-					return f.makeFnRefClosure(targetMod, sig, e), flowSignal{}, nil
-				}
-			}
-		}
-	}
-
-	// 3. Actor `self.<state>` access inside `@exclusive`, state init, or invariant.
+	// Actor `self.<state>` access inside `@exclusive`, state init, or invariant.
 	if _, isSelf := unwrapParens(e.X).(*cst.SelfExpr); isSelf && f.actorWorkingState != nil {
 		if v, ok := f.getActorWorkingField(e.Field); ok {
 			return cloneVal(v), flowSignal{}, nil
 		}
 	}
 
-	// 4. Value field access.
+	// Value field access.
 	xVal, flow, trap := f.evalExpr(e.X)
 	if trap != nil || flow.isReturn {
 		return nil, flow, trap
@@ -2278,7 +2185,7 @@ func (f *evalFrame) resolveEffectDeclByName(name string) *sir.TypeDeclInfo {
 			return td
 		}
 		if imp := f.lookupImport(name); imp != nil {
-			if srcMod := f.exec.rt.prog.ModuleByPath[imp.SourceModule]; srcMod != nil {
+			if srcMod := f.exec.rt.prog.CanonicalModule(imp.SourceModule); srcMod != nil {
 				if td, ok := srcMod.Types[imp.SourceName]; ok && td.Kind == sir.SymEffect {
 					return td
 				}
@@ -2358,7 +2265,7 @@ func (f *evalFrame) wrapHandlerValue(
 		return nil, f.trapAt(TrapUnhandledEffect, span,
 			fmt.Sprintf("no `impl %s` found for handler value %s", declKey(effMod, effName), val.String()))
 	}
-	implMod := f.exec.rt.prog.ModuleByPath[rec.Module]
+	implMod := f.exec.rt.prog.CanonicalModule(rec.Module)
 	return &HandlerVal{
 		EffectMod:  effMod,
 		EffectName: effName,
@@ -3861,7 +3768,7 @@ func (f *evalFrame) evalCallExpr(call *cst.CallExpr) (Value, flowSignal, *TrapEr
 		}
 		calleeRowEnv, calleeTypeEnv := f.computeCallEnvs(res.Sig, nil, nil, call, wrappedArgs)
 		f.coerceCallArgsForSig(res.Sig, call, wrappedArgs, res.RowInstantiations, calleeTypeEnv)
-		targetMod := f.exec.rt.prog.ModuleByPath[res.Module]
+		targetMod := f.exec.rt.prog.CanonicalModule(res.Module)
 		ret, _, finalArgs, callTrap := f.callFnSig(targetMod, res.Sig, nil, wrappedArgs, f.effEnv, calleeRowEnv, calleeTypeEnv, call.Span)
 		if callTrap != nil {
 			return nil, flowSignal{}, callTrap
@@ -3914,7 +3821,7 @@ func (f *evalFrame) evalCallExpr(call *cst.CallExpr) (Value, flowSignal, *TrapEr
 		}
 		calleeRowEnv, calleeTypeEnv := f.computeCallEnvs(res.Sig, nil, nil, call, wrappedArgs)
 		f.coerceCallArgsForSig(res.Sig, call, wrappedArgs, res.RowInstantiations, calleeTypeEnv)
-		targetMod := f.exec.rt.prog.ModuleByPath[res.Module]
+		targetMod := f.exec.rt.prog.CanonicalModule(res.Module)
 		ret, _, finalArgs, callTrap := f.callFnSig(targetMod, res.Sig, nil, wrappedArgs, f.effEnv, calleeRowEnv, calleeTypeEnv, call.Span)
 		if callTrap != nil {
 			return nil, flowSignal{}, callTrap
@@ -4005,7 +3912,7 @@ func (f *evalFrame) evalCallExpr(call *cst.CallExpr) (Value, flowSignal, *TrapEr
 		calleeRowEnv, calleeTypeEnv := f.computeCallEnvs(res.Sig, recvType, nil, call, wrappedArgs)
 		f.coerceCallArgsForSig(res.Sig, call, wrappedArgs, res.RowInstantiations, calleeTypeEnv)
 
-		targetMod := f.exec.rt.prog.ModuleByPath[res.Module]
+		targetMod := f.exec.rt.prog.CanonicalModule(res.Module)
 		if td != nil && td.Kind == sir.SymActor {
 			ah, ok := recvVal.(*ActorHandle)
 			if !ok || ah == nil {
@@ -4079,7 +3986,7 @@ func (f *evalFrame) evalCallExpr(call *cst.CallExpr) (Value, flowSignal, *TrapEr
 		}
 		recvType := f.runtimeTypeOfVal(recvVal, f.exprType(fe.X))
 		calleeRowEnv, calleeTypeEnv := f.computeCallEnvs(methodSig, recvType, rec, call, argVals)
-		implMod := f.exec.rt.prog.ModuleByPath[rec.Module]
+		implMod := f.exec.rt.prog.CanonicalModule(rec.Module)
 		// Interface methods are strictly pure (`effects {}`).
 		ret, _, finalArgs, callTrap := f.callFnSig(implMod, methodSig, recvVal, argVals, nil, calleeRowEnv, calleeTypeEnv, call.Span)
 		if callTrap != nil {
@@ -4179,7 +4086,7 @@ func (f *evalFrame) evalTypeWrapperFrom(td *sir.TypeDeclInfo, typeArgs []sir.Typ
 		if f.depth+1 > f.exec.maxCallDepth {
 			return nil, f.trapAt(TrapStackOverflow, span, fmt.Sprintf("maximum call depth %d exceeded", f.exec.maxCallDepth))
 		}
-		targetMod := f.exec.rt.prog.ModuleByPath[td.Module]
+		targetMod := f.exec.rt.prog.CanonicalModule(td.Module)
 		whereScope := &evalScope{}
 		whereScope.define("value", innerVal, false)
 		var whereTypeEnv []TypeArgBinding
@@ -4240,7 +4147,7 @@ func (f *evalFrame) evalEffectOpCall(
 		return nil, nil, f.trapAt(TrapStackOverflow, callSpan, fmt.Sprintf("maximum call depth %d exceeded", f.exec.maxCallDepth))
 	}
 
-	effModObj := f.exec.rt.prog.ModuleByPath[effMod]
+	effModObj := f.exec.rt.prog.CanonicalModule(effMod)
 	var opDecl *cst.FnDecl
 	if opSig != nil {
 		opDecl = opSig.Decl
@@ -4335,7 +4242,7 @@ func (f *evalFrame) evalEffectOpCall(
 		}
 		implMod := handler.ImplMod
 		if implMod == nil {
-			implMod = f.exec.rt.prog.ModuleByPath[handler.Impl.Module]
+			implMod = f.exec.rt.prog.CanonicalModule(handler.Impl.Module)
 		}
 
 		recvType := f.runtimeTypeOfVal(handler.Concrete, nil)
@@ -4457,7 +4364,7 @@ func (f *evalFrame) evalActorCtor(modPath, actorName string, typeArgs []sir.Type
 	if f.depth+1 > f.exec.maxCallDepth {
 		return nil, f.trapAt(TrapStackOverflow, callSpan, fmt.Sprintf("maximum call depth %d exceeded", f.exec.maxCallDepth))
 	}
-	mod := f.exec.rt.prog.ModuleByPath[modPath]
+	mod := f.exec.rt.prog.CanonicalModule(modPath)
 	td := f.exec.rt.prog.LookupType(modPath, actorName)
 	decl := f.exec.rt.actorDeclIndex[declKey(modPath, actorName)]
 	if mod == nil || td == nil || decl == nil {

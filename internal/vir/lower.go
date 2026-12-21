@@ -28,9 +28,13 @@ func Lower(prog *sir.Program, opts LowerOptions) *Program {
 	preRegisterProgramTypes(prog, env)
 	reg.FinalizeInhabitation()
 
-	// Lower each selected module in deterministic prog.Modules order.
-	for _, mod := range prog.Modules {
-		if !shouldLowerModule(mod, opts) {
+	// Lower all modules in the deterministic linked reachability closure (P0-2: Verified Set == Linked Set).
+	linked := sir.LinkedModules(prog, sir.LinkOptions{
+		IncludeTests: opts.IncludeTests,
+		TargetRoots:  opts.TargetModules,
+	})
+	for _, mod := range linked {
+		if mod == nil || mod.File == nil || mod.Package == "std" {
 			continue
 		}
 		lowerModule(env, mod, &vcs, &actors)
@@ -45,25 +49,6 @@ func Lower(prog *sir.Program, opts LowerOptions) *Program {
 		Diagnostics: diags,
 		Registry:    reg,
 	}
-}
-
-func shouldLowerModule(mod *sir.Module, opts LowerOptions) bool {
-	if mod == nil || mod.File == nil {
-		return false
-	}
-	if mod.Package == "std" {
-		return false
-	}
-	if mod.IsExternal {
-		return false
-	}
-	if len(opts.TargetModules) > 0 {
-		return slices.Contains(opts.TargetModules, mod.Path)
-	}
-	if mod.IsTestFile && !opts.IncludeTests {
-		return false
-	}
-	return true
 }
 
 // preRegisterProgramTypes walks all SIR declarations in deterministic order to seed TypeRegistry.
@@ -184,7 +169,7 @@ func lowerModule(env *progEnv, mod *sir.Module, vcs *[]*VC, actors *[]*ActorMach
 		case sir.SymActor:
 			if astDecl := env.lookupActorAST(mod.Path, tname); astDecl != nil {
 				am := lowerActorDecl(env, mod, td, astDecl, vcs)
-				if am != nil {
+				if am != nil && !mod.IsExternal {
 					*actors = append(*actors, am)
 				}
 			}
@@ -1081,7 +1066,7 @@ func emitLSPRequiresVC(
 	// Evaluate target op's `requires` in target module using target param names -> canonSyms.
 	if len(targetReqs) > 0 {
 		tS := st.fork()
-		tS.curMod = env.prog.ModuleByPath[implRec.Target.Module]
+		tS.curMod = env.prog.CanonicalModule(implRec.Target.Module)
 		tS.locals = nil
 		tS.oldLocals = nil
 		tS.ctorParams = nil

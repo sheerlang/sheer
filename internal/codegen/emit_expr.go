@@ -1218,6 +1218,9 @@ func (e *fnEmitter) emitStringLit(s *cst.StringLit) (string, error) {
 		raw = raw[:len(raw)-1]
 	}
 
+	resolvedInterps := e.pe.prog.ResolvedInterps[s]
+	segIdx := 0
+
 	var parts []string
 	var litBuf strings.Builder
 	flushLit := func() {
@@ -1255,14 +1258,26 @@ func (e *fnEmitter) emitStringLit(s *cst.StringLit) (string, error) {
 			flushLit()
 			i += 2
 			start := i
-			for i < len(raw) && raw[i] != '}' {
+			depth := 1
+			for i < len(raw) && depth > 0 {
+				if raw[i] == '\\' && i+1 < len(raw) {
+					i += 2
+					continue
+				}
+				if raw[i] == '{' {
+					depth++
+				} else if raw[i] == '}' {
+					depth--
+				}
 				i++
 			}
-			pathText := strings.TrimSpace(raw[start:i])
-			if i < len(raw) && raw[i] == '}' {
-				i++
+			pathText := strings.TrimSpace(raw[start : i-1])
+			if segIdx >= len(resolvedInterps) {
+				return "", fmt.Errorf("codegen: unresolved string interpolation `${%s}`", pathText)
 			}
-			segExpr, err := e.emitStringInterpPath(pathText)
+			seg := resolvedInterps[segIdx]
+			segIdx++
+			segExpr, err := e.emitStringInterpSeg(seg)
 			if err != nil {
 				return "", err
 			}
@@ -1280,32 +1295,24 @@ func (e *fnEmitter) emitStringLit(s *cst.StringLit) (string, error) {
 	return strings.Join(parts, " + "), nil
 }
 
-func (e *fnEmitter) emitStringInterpPath(pathText string) (string, error) {
-	segs := strings.Split(pathText, ".")
-	if len(segs) == 0 || segs[0] == "" {
-		return "", fmt.Errorf("codegen: empty string interpolation")
-	}
-
+func (e *fnEmitter) emitStringInterpSeg(seg sir.InterpSegmentRef) (string, error) {
 	var curExpr string
 	var curType sir.Type
-	startIdx := 1
-	root := segs[0]
+	fieldStart := 0
 
-	if root == "self" {
-		if len(segs) >= 2 && e.inActorExclusive && e.actorDecl != nil {
-			if st := lookupActorStateField(e.actorDecl, segs[1]); st != nil {
-				stateVar := e.actorWorkingVar
-				if e.inOld && e.actorOldStateVar != "" {
-					stateVar = e.actorOldStateVar
-				}
-				curExpr = stateVar + "." + MangleField(segs[1])
-				curType = st.Type
-				startIdx = 2
+	if seg.RootLocal == "self" {
+		if len(seg.FieldRefs) > 0 && seg.FieldRefs[0] != nil && seg.FieldRefs[0].Kind == sir.RefActorState && e.inActorExclusive && e.actorDecl != nil {
+			stateVar := e.actorWorkingVar
+			if e.inOld && e.actorOldStateVar != "" {
+				stateVar = e.actorOldStateVar
 			}
+			curExpr = stateVar + "." + MangleField(seg.FieldRefs[0].Name)
+			curType = seg.FieldRefs[0].Type
+			fieldStart = 1
 		}
 		if curExpr == "" {
 			if e.selfBinding == nil {
-				return "", fmt.Errorf("codegen: `self` not in scope in string interpolation `${%s}`", pathText)
+				return "", fmt.Errorf("codegen: `self` not in scope in string interpolation `${%s}`", seg.RawPath)
 			}
 			if e.inOld && e.selfBinding.oldExpr != "" {
 				curExpr = e.selfBinding.oldExpr
@@ -1316,7 +1323,11 @@ func (e *fnEmitter) emitStringInterpPath(pathText string) (string, error) {
 			}
 			curType = e.selfBinding.typ
 		}
-	} else if b := e.lookupLocal(root); b != nil {
+	} else if seg.RootLocal != "" {
+		b := e.lookupLocal(seg.RootLocal)
+		if b == nil {
+			return "", fmt.Errorf("codegen: unresolved identifier %q in string interpolation `${%s}`", seg.RootLocal, seg.RawPath)
+		}
 		if e.inOld && !b.isEnsuresLocal && b.oldExpr != "" {
 			curExpr = b.oldExpr
 		} else if b.isPtr {
@@ -1325,80 +1336,41 @@ func (e *fnEmitter) emitStringInterpPath(pathText string) (string, error) {
 			curExpr = b.goExpr
 		}
 		curType = b.typ
-	} else if e.mod != nil {
-		if ct, ok := e.mod.Consts[root]; ok {
-			curExpr = fmt.Sprintf("%s(%s)", mangleGetConst(e.mod.Path, root), e.ctxVar)
-			curType = ct
-		} else if imp := lookupModuleImport(e.mod, root); imp != nil {
-			if srcMod := e.pe.prog.ModuleByPath[imp.SourceModule]; srcMod != nil {
-				if ct, ok := srcMod.Consts[imp.SourceName]; ok {
-					curExpr = fmt.Sprintf("%s(%s)", mangleGetConst(srcMod.Path, imp.SourceName), e.ctxVar)
-					curType = ct
-				}
-			}
+	} else if seg.RootConst != nil {
+		curExpr = fmt.Sprintf("%s(%s)", mangleGetConst(seg.RootConst.Module, seg.RootConst.Name), e.ctxVar)
+		curType = seg.RootConst.Type
+	} else {
+		return "", fmt.Errorf("codegen: unresolved string interpolation `${%s}`", seg.RawPath)
+	}
+
+	for i := fieldStart; i < len(seg.FieldRefs); i++ {
+		fref := seg.FieldRefs[i]
+		if fref == nil {
+			continue
 		}
-		if curExpr == "" && len(segs) >= 2 {
-			for split := len(segs) - 1; split >= 1; split-- {
-				modStr := strings.Join(segs[:split], ".")
-				if targetMod := e.pe.prog.ModuleByPath[modStr]; targetMod != nil {
-					if ct, isConst := targetMod.Consts[segs[split]]; isConst {
-						curExpr = fmt.Sprintf("%s(%s)", mangleGetConst(targetMod.Path, segs[split]), e.ctxVar)
-						curType = ct
-						startIdx = split + 1
-						break
-					}
-				}
+		if fref.Kind == sir.RefActorState {
+			stateVar := e.actorWorkingVar
+			if e.inOld && e.actorOldStateVar != "" {
+				stateVar = e.actorOldStateVar
 			}
+			curExpr = stateVar + "." + MangleField(fref.Name)
+		} else {
+			curExpr = curExpr + "." + mangleStructField(fref.Module, fref.TypeName, fref.Name)
+		}
+		if fref.Type != nil {
+			curType = fref.Type
 		}
 	}
 
-	if curExpr == "" {
-		return "", fmt.Errorf("codegen: unresolved identifier %q in string interpolation `${%s}`", root, pathText)
+	finalType := seg.FinalType
+	if finalType == nil {
+		finalType = curType
 	}
-
-	for i := startIdx; i < len(segs); i++ {
-		fName := segs[i]
-		nt, ok := sir.Prune(curType).(*sir.NamedType)
-		if !ok || nt == nil {
-			return "", fmt.Errorf("codegen: cannot access field %q on non-nominal type %v in interpolation", fName, curType)
-		}
-		td := LookupTypeDecl(e.pe.prog, nt.Module, nt.Name)
-		if td == nil {
-			return "", fmt.Errorf("codegen: type %s.%s not found in interpolation", nt.Module, nt.Name)
-		}
-		if td.Kind == sir.SymActor {
-			if e.inActorExclusive && e.actorDecl == td {
-				if st := lookupActorStateField(td, fName); st != nil {
-					stateVar := e.actorWorkingVar
-					if e.inOld && e.actorOldStateVar != "" {
-						stateVar = e.actorOldStateVar
-					}
-					curExpr = stateVar + "." + MangleField(fName)
-					curType = substituteDeclTypeParamsLocal(st.Type, td.TypeParams, nt.Args)
-					continue
-				}
-			}
-			if cp := lookupActorCtorParam(td, fName); cp != nil {
-				curExpr = curExpr + ".ctor." + MangleField(fName)
-				curType = substituteDeclTypeParamsLocal(cp.Type, td.TypeParams, nt.Args)
-				continue
-			}
-		}
-		var fieldType sir.Type
-		for _, f := range td.Fields {
-			if f != nil && f.Name == fName {
-				fieldType = substituteDeclTypeParamsLocal(f.Type, td.TypeParams, nt.Args)
-				break
-			}
-		}
-		curExpr = curExpr + "." + mangleStructField(nt.Module, nt.Name, fName)
-		curType = fieldType
-	}
-
-	if pt, ok := sir.Prune(curType).(*sir.PrimType); ok && pt.Kind == sir.PrimString {
+	resolvedFinal, _ := resolveTypeParam(finalType, e.fnEnv)
+	if pt, ok := sir.Prune(resolvedFinal).(*sir.PrimType); ok && pt.Kind == sir.PrimString {
 		return curExpr, nil
 	}
-	return fmt.Sprintf("%s.str(%s)", e.typeRep(curType), curExpr), nil
+	return fmt.Sprintf("%s.str(%s)", e.typeRep(finalType), curExpr), nil
 }
 
 func (e *fnEmitter) emitListLit(n *cst.ListLit, listType sir.Type) (string, error) {
@@ -1495,7 +1467,34 @@ func (e *fnEmitter) emitStructLit(n *cst.StructLit, structType sir.Type) (string
 }
 
 func (e *fnEmitter) emitIdentExpr(n *cst.IdentExpr, actualType sir.Type) (string, sir.Type, error) {
-	// 1. Lexical local binding.
+	if ref := e.pe.prog.ResolvedRefs[n]; ref != nil {
+		switch ref.Kind {
+		case sir.RefConst:
+			ct := ref.Type
+			if ct == nil {
+				ct = actualType
+			}
+			return fmt.Sprintf("%s(%s)", mangleGetConst(ref.Module, ref.Name), e.ctxVar), ct, nil
+		case sir.RefEnumUnit:
+			if ref.Module == "" && ref.TypeName == "Option" && ref.Name == "None" {
+				if inner, ok := sir.IsOptionType(actualType); ok {
+					return fmt.Sprintf("shrNone[%s]()", e.lowerType(inner)), actualType, nil
+				}
+				return "shrNone[shrUnit]()", actualType, nil
+			}
+			if td := LookupTypeDecl(e.pe.prog, ref.Module, ref.TypeName); td != nil && td.Kind == sir.SymEnum {
+				for k, vr := range td.Variants {
+					if vr != nil && vr.Name == ref.Name && len(vr.Payload) == 0 {
+						return fmt.Sprintf("%s{tag: %d}", e.lowerType(actualType), k), actualType, nil
+					}
+				}
+			}
+		case sir.RefActorCtorParam:
+			// Actor constructor parameters are bound in lexical scope; fall through.
+		}
+	}
+
+	// Lexical local binding.
 	if b := e.lookupLocal(n.Name); b != nil {
 		if e.inOld && !b.isEnsuresLocal && b.oldExpr != "" {
 			return b.oldExpr, b.typ, nil
@@ -1506,64 +1505,57 @@ func (e *fnEmitter) emitIdentExpr(n *cst.IdentExpr, actualType sir.Type) (string
 		return b.goExpr, b.typ, nil
 	}
 
-	// 2. Module constant.
-	if e.mod != nil {
-		if ct, ok := e.mod.Consts[n.Name]; ok {
-			return fmt.Sprintf("%s(%s)", mangleGetConst(e.mod.Path, n.Name), e.ctxVar), ct, nil
-		}
-		if imp := lookupModuleImport(e.mod, n.Name); imp != nil {
-			if srcMod := e.pe.prog.ModuleByPath[imp.SourceModule]; srcMod != nil {
-				if ct, ok := srcMod.Consts[imp.SourceName]; ok {
-					return fmt.Sprintf("%s(%s)", mangleGetConst(srcMod.Path, imp.SourceName), e.ctxVar), ct, nil
-				}
-			}
-		}
-	}
-
-	// 3. Prelude 0-arg variant (`None`).
-	if n.Name == "None" {
-		if inner, ok := sir.IsOptionType(actualType); ok {
-			return fmt.Sprintf("shrNone[%s]()", e.lowerType(inner)), actualType, nil
-		}
-		return "shrNone[shrUnit]()", actualType, nil
-	}
-
 	return "", nil, fmt.Errorf("codegen: unresolved identifier %q", n.Name)
 }
 
 func (e *fnEmitter) emitFieldExpr(n *cst.FieldExpr, actualType sir.Type) (string, sir.Type, error) {
-	// 1. Static enum unit variant (`Tier.Standard`, `a.b.Tier.Standard`, `Option.None`).
-	if path, ok := extractStaticPath(n.X); ok {
-		if td := e.resolveStaticTypePath(path); td != nil && td.Kind == sir.SymEnum {
-			if td.Module == "" && td.Name == "Option" && n.Field == "None" {
+	if ref := e.pe.prog.ResolvedRefs[n]; ref != nil {
+		switch ref.Kind {
+		case sir.RefConst:
+			ct := ref.Type
+			if ct == nil {
+				ct = actualType
+			}
+			return fmt.Sprintf("%s(%s)", mangleGetConst(ref.Module, ref.Name), e.ctxVar), ct, nil
+		case sir.RefEnumUnit:
+			if ref.Module == "" && ref.TypeName == "Option" && ref.Name == "None" {
 				if inner, isOpt := sir.IsOptionType(actualType); isOpt {
 					return fmt.Sprintf("shrNone[%s]()", e.lowerType(inner)), actualType, nil
 				}
+				return "shrNone[shrUnit]()", actualType, nil
 			}
-			for k, vr := range td.Variants {
-				if vr != nil && vr.Name == n.Field && len(vr.Payload) == 0 {
-					return fmt.Sprintf("%s{tag: %d}", e.lowerType(actualType), k), actualType, nil
+			if td := LookupTypeDecl(e.pe.prog, ref.Module, ref.TypeName); td != nil && td.Kind == sir.SymEnum {
+				for k, vr := range td.Variants {
+					if vr != nil && vr.Name == ref.Name && len(vr.Payload) == 0 {
+						return fmt.Sprintf("%s{tag: %d}", e.lowerType(actualType), k), actualType, nil
+					}
 				}
 			}
-		}
-		// 2. Module-qualified constant (`a.b.CONST`).
-		skipMod := e.lookupLocal(path[0]) != nil
-		if !skipMod && e.mod != nil {
-			if _, isConst := e.mod.Consts[path[0]]; isConst {
-				skipMod = true
-			}
-		}
-		if !skipMod {
-			modStr := strings.Join(path, ".")
-			if targetMod := e.pe.prog.ModuleByPath[modStr]; targetMod != nil {
-				if ct, isConst := targetMod.Consts[n.Field]; isConst {
-					return fmt.Sprintf("%s(%s)", mangleGetConst(targetMod.Path, n.Field), e.ctxVar), ct, nil
+			return "", nil, fmt.Errorf("codegen: enum unit variant `%s.%s` not found", ref.TypeName, ref.Name)
+		case sir.RefActorState:
+			if e.inActorExclusive && e.actorDecl != nil {
+				stateVar := e.actorWorkingVar
+				if e.inOld && e.actorOldStateVar != "" {
+					stateVar = e.actorOldStateVar
 				}
+				return stateVar + "." + MangleField(ref.Name), actualType, nil
 			}
+		case sir.RefStructField:
+			if e.exprDiverges(n.X) {
+				if _, err := e.emitExpr(n.X, nil); err != nil {
+					return "", nil, err
+				}
+				return "shrUnit{}", actualType, nil
+			}
+			xExpr, err := e.emitExpr(n.X, nil)
+			if err != nil {
+				return "", nil, err
+			}
+			return xExpr + "." + mangleStructField(ref.Module, ref.TypeName, ref.Name), actualType, nil
 		}
 	}
 
-	// 3. Actor `self.<state>` access inside `@exclusive`, state init, or invariant.
+	// Actor `self.<state>` access inside `@exclusive`, state init, or invariant.
 	if _, isSelf := unwrapParens(n.X).(*cst.SelfExpr); isSelf && e.inActorExclusive && e.actorDecl != nil {
 		if st := lookupActorStateField(e.actorDecl, n.Field); st != nil {
 			stateVar := e.actorWorkingVar
@@ -1574,7 +1566,7 @@ func (e *fnEmitter) emitFieldExpr(n *cst.FieldExpr, actualType sir.Type) (string
 		}
 	}
 
-	// 4. Value field access.
+	// Value field access.
 	if e.exprDiverges(n.X) {
 		if _, err := e.emitExpr(n.X, nil); err != nil {
 			return "", nil, err
@@ -4164,39 +4156,6 @@ func (e *fnEmitter) resolveEffectDeclByName(name string) *sir.TypeDeclInfo {
 	return nil
 }
 
-func (e *fnEmitter) resolveStaticTypePath(path []string) *sir.TypeDeclInfo {
-	if len(path) == 0 {
-		return nil
-	}
-	if e.lookupLocal(path[0]) != nil {
-		return nil
-	}
-	if e.mod != nil {
-		if _, isConst := e.mod.Consts[path[0]]; isConst {
-			return nil
-		}
-	}
-	if len(path) == 1 {
-		name := path[0]
-		if e.mod != nil {
-			if td, ok := e.mod.Types[name]; ok {
-				return td
-			}
-			if imp := lookupModuleImport(e.mod, name); imp != nil {
-				if td := LookupTypeDecl(e.pe.prog, imp.SourceModule, imp.SourceName); td != nil {
-					return td
-				}
-			}
-		}
-		if td, ok := sir.LookupBuiltinType(name); ok {
-			return td
-		}
-		return nil
-	}
-	modStr := strings.Join(path[:len(path)-1], ".")
-	return LookupTypeDecl(e.pe.prog, modStr, path[len(path)-1])
-}
-
 func lookupModuleImport(mod *sir.Module, localName string) *sir.ImportBinding {
 	if mod == nil {
 		return nil
@@ -4252,25 +4211,6 @@ func unwrapParens(e cst.Expr) cst.Expr {
 			return e
 		}
 		e = p.Inner
-	}
-}
-
-func extractStaticPath(e cst.Expr) ([]string, bool) {
-	e = unwrapParens(e)
-	switch n := e.(type) {
-	case *cst.IdentExpr:
-		return []string{n.Name}, true
-	case *cst.FieldExpr:
-		base, ok := extractStaticPath(n.X)
-		if !ok {
-			return nil, false
-		}
-		out := make([]string, len(base)+1)
-		copy(out, base)
-		out[len(base)] = n.Field
-		return out, true
-	default:
-		return nil, false
 	}
 }
 

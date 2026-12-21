@@ -1,7 +1,6 @@
 package codegen
 
 import (
-	"cmp"
 	"fmt"
 	"go/format"
 	"maps"
@@ -179,19 +178,16 @@ func generateProgram(prog *sir.Program, opts Options) (*Output, error) {
 		}
 	}
 
-	// Collect included non-builtin modules in canonical sorted mod.Path order.
-	for _, mod := range prog.Modules {
+	// Collect linked non-builtin modules in canonical sorted mod.Path order (P0-2: Verified Set = Linked Set).
+	linkedMods := sir.LinkedModules(prog, sir.LinkOptions{
+		IncludeTests: opts.Mode == ModeTest,
+	})
+	for _, mod := range linkedMods {
 		if mod == nil || mod.File == nil || isStdModule(mod.Path) {
-			continue
-		}
-		if opts.Mode == ModeMain && mod.IsTestFile {
 			continue
 		}
 		pe.includedMods = append(pe.includedMods, mod)
 	}
-	slices.SortFunc(pe.includedMods, func(a, b *sir.Module) int {
-		return cmp.Compare(a.Path, b.Path)
-	})
 
 	// Index CST declarations for all included modules.
 	for _, mod := range pe.includedMods {
@@ -646,9 +642,15 @@ func (pe *programEmitter) emitInitConsts(fb *fileBuilder) error {
 
 func (pe *programEmitter) selectMainEntrypoint() (*sir.Module, *sir.FnSig, error) {
 	if pe.opts.MainModule != "" {
-		mod := pe.prog.ModuleByPath[pe.opts.MainModule]
-		if mod == nil || mod.File == nil || isStdModule(mod.Path) || mod.IsTestFile {
+		mod := pe.prog.CanonicalModule(pe.opts.MainModule)
+		if mod == nil || mod.File == nil || isStdModule(mod.Path) {
 			return nil, nil, fmt.Errorf("codegen: main module %q not found", pe.opts.MainModule)
+		}
+		if mod.IsExternal {
+			return nil, nil, fmt.Errorf("SHR-RUN-DEP-MAIN: cannot run main() from external dependency module %q", pe.opts.MainModule)
+		}
+		if mod.IsTestFile {
+			return nil, nil, fmt.Errorf("codegen: cannot run main() from test file module %q", pe.opts.MainModule)
 		}
 		sig := mod.Fns["main"]
 		if sig == nil || !sig.Pub {
@@ -660,7 +662,7 @@ func (pe *programEmitter) selectMainEntrypoint() (*sir.Module, *sir.FnSig, error
 	var foundMods []*sir.Module
 	var foundSigs []*sir.FnSig
 	for _, mod := range pe.includedMods {
-		if mod.IsExternal || mod.IsTestFile {
+		if mod.IsExternal || mod.IsTestFile || mod.Package == "std" {
 			continue
 		}
 		if sig := mod.Fns["main"]; sig != nil && sig.Pub {

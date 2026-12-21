@@ -105,16 +105,18 @@ func TestLowerEvTypeAndSubstitutionIdentity(t *testing.T) {
 }
 
 func TestLowerGoTypeAndSigHelpers(t *testing.T) {
-	prog := sir.NewProgram(nil)
-	mod := sir.NewModule("app.core", "app", "core.sheer", sir.LayerDomain)
+	prog := sir.CheckFiles(
+		&sir.Manifest{PackageName: "app", Layers: sir.LayerConfig{Domain: []string{"**/*.sheer"}}},
+		[]*sir.FileInput{{RelPath: "core.sheer", Source: "module app.core\n", Layer: sir.LayerDomain}},
+		sir.CheckOptions{},
+	)
+	mod := prog.CanonicalModule("app.core")
 	mod.AddType(&sir.TypeDeclInfo{Module: "app.core", Name: "Box", Kind: sir.SymStruct})
 	mod.AddType(&sir.TypeDeclInfo{Module: "app.core", Name: "Color", Kind: sir.SymEnum})
 	mod.AddType(&sir.TypeDeclInfo{Module: "app.core", Name: "UserId", Kind: sir.SymTypeWrapper})
 	mod.AddType(&sir.TypeDeclInfo{Module: "app.core", Name: "Counter", Kind: sir.SymActor})
 	mod.AddType(&sir.TypeDeclInfo{Module: "app.core", Name: "Logger", Kind: sir.SymEffect})
 	mod.AddType(&sir.TypeDeclInfo{Module: "app.core", Name: "Show", Kind: sir.SymInterface})
-	prog.Modules = append(prog.Modules, mod)
-	prog.ModuleByPath[mod.Path] = mod
 
 	cases := []struct {
 		name string
@@ -416,8 +418,12 @@ func TestRepackEvOpusB2AndB3(t *testing.T) {
 func TestGeneratedAdaptAndTypeRepGoTypesAndExecution(t *testing.T) {
 	// Construct a realistic SIR program with recursive structs, mutually recursive structs,
 	// recursive enums, refined type wrappers, and effects.
-	prog := sir.NewProgram(nil)
-	mod := sir.NewModule("app", "app", "app.sheer", sir.LayerDomain)
+	prog := sir.CheckFiles(
+		&sir.Manifest{PackageName: "app", Layers: sir.LayerConfig{Domain: []string{"**/*.sheer"}}},
+		[]*sir.FileInput{{RelPath: "app.sheer", Source: "module app\n", Layer: sir.LayerDomain}},
+		sir.CheckOptions{},
+	)
+	mod := prog.CanonicalModule("app")
 
 	whoEff := &sir.TypeDeclInfo{
 		Module: "app",
@@ -514,8 +520,6 @@ func TestGeneratedAdaptAndTypeRepGoTypesAndExecution(t *testing.T) {
 	mod.AddType(treeDecl)
 	mod.AddType(posDecl)
 	mod.AddType(wrapDecl)
-	prog.Modules = append(prog.Modules, mod)
-	prog.ModuleByPath[mod.Path] = mod
 
 	// Types for adaptation scenarios:
 	whoAtom := sir.NamedEffectAtom("app", "Who")

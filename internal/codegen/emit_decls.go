@@ -866,7 +866,7 @@ func (pe *programEmitter) emitFnBodyCommon(
 
 		// For `@exclusive`, verify actor invariants in actor's defining module BEFORE ensures & commit.
 		if hasActorInv {
-			actorMod := pe.prog.ModuleByPath[actorTD.Module]
+			actorMod := pe.prog.CanonicalModule(actorTD.Module)
 			if actorMod == nil {
 				actorMod = mod
 			}

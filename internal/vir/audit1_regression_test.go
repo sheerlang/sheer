@@ -537,7 +537,7 @@ pub fn doubled(x: Int32) -> Int32
 
 	// P1-1: `diff X X` on `doubled` (which uses `dbl(x)` containing `let y = x + x`) MUST prove unsat!
 	dctx := vir.BuildDiffContext(prog, prog)
-	mod := prog.ModuleByPath["test.audit1.p06"]
+	mod := prog.CanonicalModule("test.audit1.p06")
 	sig := mod.Fns["doubled"]
 	reqRes := dctx.DiffFnRequiresVC("test.audit1.p06", "doubled", sig, "test.audit1.p06", "doubled", sig)
 	ensRes := dctx.DiffFnEnsuresVC("test.audit1.p06", "doubled", sig, "test.audit1.p06", "doubled", sig)
@@ -793,8 +793,8 @@ pub fn plainId<U>(x: U) -> U {
 	pBase := checkSingle(t, baseSrc)
 	pHead := checkSingle(t, headSrc)
 	dctx := vir.BuildDiffContext(pBase, pHead)
-	bMod := pBase.ModuleByPath["test.audit1.p12"]
-	hMod := pHead.ModuleByPath["test.audit1.p12"]
+	bMod := pBase.CanonicalModule("test.audit1.p12")
+	hMod := pHead.CanonicalModule("test.audit1.p12")
 
 	idReq := dctx.DiffFnRequiresVC("test.audit1.p12", "id", bMod.Fns["id"], "test.audit1.p12", "id", hMod.Fns["id"])
 	idEns := dctx.DiffFnEnsuresVC("test.audit1.p12", "id", bMod.Fns["id"], "test.audit1.p12", "id", hMod.Fns["id"])

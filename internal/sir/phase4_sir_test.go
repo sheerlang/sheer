@@ -334,7 +334,7 @@ fn loopE<effects E>(op: fn() -> Int32 effects { E }, n: Int32) -> Int32 effects 
 	assertNoErrors(t, prog)
 
 	var foundRecCall, foundWrapCall, foundLoopCall bool
-	mod := prog.ModuleByPath["app"]
+	mod := prog.moduleByPath["app"]
 	for _, fnName := range mod.FnOrder {
 		sig := mod.Fns[fnName]
 		if sig == nil || sig.Decl == nil || sig.Decl.Body == nil {
@@ -595,7 +595,7 @@ fn demo(b: Bool) -> Int32 {
 		prog := checkTestSrc(t, src)
 		assertNoErrors(t, prog)
 
-		mod := prog.ModuleByPath["app"]
+		mod := prog.moduleByPath["app"]
 
 		// Verify zero surviving InferVars, neverType, $row#, or undeclared AtomRowVars
 		// across all ExprTypes, LetTypes, CallTargets, FnRefTypeInsts, FnRefRowInsts.
@@ -847,7 +847,7 @@ fn runner() -> Result<Int32, String> {
 		prog := checkTestSrc(t, src)
 		assertNoErrors(t, prog)
 
-		mod := prog.ModuleByPath["app"]
+		mod := prog.moduleByPath["app"]
 
 		// 1. SelfReturnImpls: Form-B PgPool.beginTx populated; Form-A FormAPool.beginTx absent.
 		var foundFormB, checkedFormA bool
@@ -960,7 +960,7 @@ fn demo() -> Box<Int32> {
 		prog := checkTestSrc(t, src)
 		assertNoErrors(t, prog)
 
-		mod := prog.ModuleByPath["app"]
+		mod := prog.moduleByPath["app"]
 		var foundAssocRef bool
 		walkBlockAST(mod.Fns["demo"].Decl.Body, nil, func(e cst.Expr) {
 			if fe, ok := e.(*cst.FieldExpr); ok && fe.Field == "make" {

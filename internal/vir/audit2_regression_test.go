@@ -406,8 +406,8 @@ pub fn f(x: Int32) -> Int32
 	pBase := checkSingle(t, baseSrc)
 	pHead := checkSingle(t, headSrc)
 	dctx := vir.BuildDiffContext(pBase, pHead)
-	bMod := pBase.ModuleByPath["test.audit2.p0cdiff"]
-	hMod := pHead.ModuleByPath["test.audit2.p0cdiff"]
+	bMod := pBase.CanonicalModule("test.audit2.p0cdiff")
+	hMod := pHead.CanonicalModule("test.audit2.p0cdiff")
 	res := dctx.DiffFnRequiresVC("test.audit2.p0cdiff", "f", bMod.Fns["f"], "test.audit2.p0cdiff", "f", hMod.Fns["f"])
 	if res.Unbridgeable {
 		t.Fatalf("P0-C diff: unexpected unbridgeable: %s", res.Reason)
@@ -534,7 +534,7 @@ pub fn mapBad(x: Int32) -> Int32
 
 	// Self-diff (`diff X X`) on BOTH setGood and mapGood MUST return unsat with ZERO Z3 errors!
 	dctx := vir.BuildDiffContext(prog, prog)
-	mod := prog.ModuleByPath["test.audit2.p1a"]
+	mod := prog.CanonicalModule("test.audit2.p1a")
 	for _, fnName := range []string{"setGood", "mapGood"} {
 		sig := mod.Fns[fnName]
 		reqRes := dctx.DiffFnRequiresVC("test.audit2.p1a", fnName, sig, "test.audit2.p1a", fnName, sig)

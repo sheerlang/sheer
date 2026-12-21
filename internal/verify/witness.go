@@ -372,7 +372,7 @@ func ConfirmVacuityModel(
 	if prog == nil || rt == nil || vc == nil {
 		return false
 	}
-	mod := prog.ModuleByPath[vc.Module]
+	mod := prog.CanonicalModule(vc.Module)
 	if mod == nil {
 		return false
 	}
@@ -887,8 +887,8 @@ func confirmActorInvariantWitness(
 	decode sideDecoder,
 ) (WitnessStatus, string, string, string) {
 	actorName := strings.TrimSuffix(wctx.DeclName, ".invariant")
-	baseMod := baseProg.ModuleByPath[wctx.Module]
-	headMod := headProg.ModuleByPath[wctx.Module]
+	baseMod := baseProg.CanonicalModule(wctx.Module)
+	headMod := headProg.CanonicalModule(wctx.Module)
 	baseTD := baseProg.LookupType(wctx.Module, actorName)
 	headTD := headProg.LookupType(wctx.Module, actorName)
 	baseAD := findActorAST(baseMod, actorName)

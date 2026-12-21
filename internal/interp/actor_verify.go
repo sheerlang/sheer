@@ -49,7 +49,7 @@ func (r *Runtime) CheckActorCtorRequires(
 	ctorArgs []Value,
 ) (bool, *TrapError) {
 	ctx = r.resolveContext(ctx)
-	mod := r.prog.ModuleByPath[modPath]
+	mod := r.prog.CanonicalModule(modPath)
 	td := r.prog.LookupType(modPath, actorName)
 	decl := r.actorDeclIndex[declKey(modPath, actorName)]
 	if mod == nil || td == nil || decl == nil {
@@ -118,7 +118,7 @@ func (r *Runtime) InstantiateActor(
 	ctorArgs []Value,
 ) (*ActorHandle, *TrapError) {
 	ctx = r.resolveContext(ctx)
-	mod := r.prog.ModuleByPath[modPath]
+	mod := r.prog.CanonicalModule(modPath)
 	if mod == nil {
 		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("module %q not found", modPath))
 	}
@@ -188,7 +188,7 @@ func (r *Runtime) CheckActorActionRequires(
 	if sig == nil || sig.Decl == nil {
 		return false, NewTrap(TrapRuntime, cst.Span{}, "missing actor action declaration")
 	}
-	mod := r.prog.ModuleByPath[actionMod]
+	mod := r.prog.CanonicalModule(actionMod)
 	if mod == nil {
 		return false, NewTrap(TrapRuntime, sig.Decl.Span, fmt.Sprintf("module %q not found", actionMod))
 	}
@@ -255,7 +255,7 @@ func (r *Runtime) EvalActorExclusiveAction(
 	if sig == nil || sig.Decl == nil {
 		return nil, nil, nil, NewTrap(TrapRuntime, cst.Span{}, "missing `@exclusive` action declaration")
 	}
-	mod := r.prog.ModuleByPath[actionMod]
+	mod := r.prog.CanonicalModule(actionMod)
 	if mod == nil {
 		return nil, nil, nil, NewTrap(TrapRuntime, sig.Decl.Span, fmt.Sprintf("module %q not found", actionMod))
 	}
@@ -293,7 +293,7 @@ func (r *Runtime) EvalFunctionWithMut(
 	effEnv *EffectEnv,
 ) (ret Value, finalSelf Value, finalArgs []Value, trap *TrapError) {
 	ctx = r.resolveContext(ctx)
-	mod := r.prog.ModuleByPath[modPath]
+	mod := r.prog.CanonicalModule(modPath)
 	if mod == nil {
 		return nil, nil, nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("module %q not found", modPath))
 	}
@@ -374,7 +374,7 @@ func (r *Runtime) EvalContractClause(
 	if clause == nil || clause.Expr == nil {
 		return false, NewTrap(TrapRuntime, cst.Span{}, "nil contract clause")
 	}
-	mod := r.prog.ModuleByPath[modPath]
+	mod := r.prog.CanonicalModule(modPath)
 	if mod == nil {
 		return false, NewTrap(TrapRuntime, clause.Span, fmt.Sprintf("module %q not found", modPath))
 	}
@@ -439,7 +439,7 @@ func (r *Runtime) EvalTypeFrom(
 	innerVal Value,
 ) (Value, *TrapError) {
 	ctx = r.resolveContext(ctx)
-	mod := r.prog.ModuleByPath[modPath]
+	mod := r.prog.CanonicalModule(modPath)
 	if mod == nil {
 		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("module %q not found", modPath))
 	}

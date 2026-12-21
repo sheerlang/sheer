@@ -127,52 +127,29 @@ func TestSExprParserEdgeCases(t *testing.T) {
 }
 
 func makeDecodeTestProgram() *sir.Program {
-	mod := &sir.Module{
-		Path:  "app",
-		Types: make(map[string]*sir.TypeDeclInfo),
-	}
-	// struct Point { x: Int32, y: Float64 }
-	mod.Types["Point"] = &sir.TypeDeclInfo{
-		Module: "app",
-		Name:   "Point",
-		Kind:   sir.SymStruct,
-		Fields: []*sir.FieldInfo{
-			{Name: "x", Type: sir.TypeInt32},
-			{Name: "y", Type: sir.TypeFloat64},
-		},
-	}
-	// struct Box<T> { inner: T }
-	mod.Types["Box"] = &sir.TypeDeclInfo{
-		Module:     "app",
-		Name:       "Box",
-		Kind:       sir.SymStruct,
-		TypeParams: []*sir.TypeParamInfo{{Name: "T"}},
-		Fields: []*sir.FieldInfo{
-			{Name: "inner", Type: &sir.TypeParamType{Name: "T"}},
-		},
-	}
-	// enum Shape<T> { Empty, Tagged(String, T) }
-	mod.Types["Shape"] = &sir.TypeDeclInfo{
-		Module:     "app",
-		Name:       "Shape",
-		Kind:       sir.SymEnum,
-		TypeParams: []*sir.TypeParamInfo{{Name: "T"}},
-		Variants: []*sir.VariantInfo{
-			{Name: "Empty"},
-			{Name: "Tagged", Payload: []sir.Type{sir.TypeString, &sir.TypeParamType{Name: "T"}}},
-		},
-	}
-	// type DiscountPct(Int32)
-	mod.Types["DiscountPct"] = &sir.TypeDeclInfo{
-		Module:    "app",
-		Name:      "DiscountPct",
-		Kind:      sir.SymTypeWrapper,
-		InnerType: sir.TypeInt32,
-	}
-	return &sir.Program{
-		Modules:      []*sir.Module{mod},
-		ModuleByPath: map[string]*sir.Module{"app": mod},
-	}
+	src := `module app
+
+pub struct Point {
+    pub x: Int32,
+    pub y: Float64,
+}
+
+pub struct Box<T> {
+    pub inner: T,
+}
+
+pub enum Shape<T> {
+    Empty,
+    Tagged(String, T),
+}
+
+pub type DiscountPct(Int32)
+`
+	return sir.CheckFiles(nil, []*sir.FileInput{{
+		RelPath: "app.sheer",
+		Source:  src,
+		Layer:   sir.LayerDomain,
+	}}, sir.CheckOptions{})
 }
 
 func mustParseSExpr(t *testing.T, s string) *SExpr {

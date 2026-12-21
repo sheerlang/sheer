@@ -122,7 +122,7 @@ func TestResolveAllRepoExamplesZeroDiagnostics(t *testing.T) {
 	}
 
 	// Verify synthetic `DiscountPct.from` and `DiscountPct.value` on type wrapper.
-	mod01 := prog.ModuleByPath["examples.domain.types_and_methods"]
+	mod01 := prog.moduleByPath["examples.domain.types_and_methods"]
 	if mod01 == nil {
 		t.Fatalf("missing module examples.domain.types_and_methods")
 	}
@@ -162,7 +162,7 @@ func TestResolveAllRepoExamplesZeroDiagnostics(t *testing.T) {
 	}
 
 	// Verify LookupSymbol for local, imported, and Prelude symbols.
-	mod15 := prog.ModuleByPath["examples.service.http_order_service"]
+	mod15 := prog.moduleByPath["examples.service.http_order_service"]
 	if mod15 == nil {
 		t.Fatalf("missing module examples.service.http_order_service")
 	}
@@ -1031,8 +1031,8 @@ func TestWave1CheckModuleAccessAndQualifiedTypePaths(t *testing.T) {
 		t.Fatalf("unexpected setup diagnostics:\n%s", diagSummary(prog.Diagnostics))
 	}
 
-	domMod := prog.ModuleByPath["app.dom"]
-	wfMod := prog.ModuleByPath["app.wf"]
+	domMod := prog.moduleByPath["app.dom"]
+	wfMod := prog.moduleByPath["app.wf"]
 	span := cst.Span{Start: cst.Pos{Line: 1, Column: 1}, End: cst.Pos{Line: 1, Column: 1}}
 
 	if target, diags := prog.CheckModuleAccess(domMod, "app.wf", span); target == nil || !hasDiagCode(diags, "SHR-LAYER-VIOLATION") {
@@ -1109,8 +1109,8 @@ impl Num for Box<Bool> {
 		t.Fatalf("expected 0 diagnostics for distinct specialized impls, got:\n%s", diagSummary(prog.Diagnostics))
 	}
 
-	prodMod := prog.ModuleByPath["app.num"]
-	testMod := prog.ModuleByPath["app.mock_test"]
+	prodMod := prog.moduleByPath["app.num"]
+	testMod := prog.moduleByPath["app.mock_test"]
 
 	boxInt := &NamedType{Module: "app.num", Name: "Box", Kind: SymStruct, Args: []Type{TypeInt32}}
 	boxStr := &NamedType{Module: "app.num", Name: "Box", Kind: SymStruct, Args: []Type{TypeString}}
@@ -1335,13 +1335,13 @@ pub fn ignored(x: AlsoMissing) {}
 		t.Fatalf("CheckDir failed: %v", err)
 	}
 
-	if prog.ModuleByPath["app.domain.vendor.bad"] == nil {
+	if prog.moduleByPath["app.domain.vendor.bad"] == nil {
 		t.Errorf("expected src/domain/vendor/bad.sheer to be scanned")
 	}
-	if prog.ModuleByPath["app.service.packages.bad"] == nil {
+	if prog.moduleByPath["app.service.packages.bad"] == nil {
 		t.Errorf("expected src/service/packages/bad.sheer to be scanned")
 	}
-	if prog.ModuleByPath["vendor.ignored"] != nil {
+	if prog.moduleByPath["vendor.ignored"] != nil {
 		t.Errorf("expected top-level vendor/ignored.sheer to be skipped")
 	}
 	if !hasDiagCode(prog.Diagnostics, "SHR-LAYER-VIOLATION") {
@@ -1351,8 +1351,8 @@ pub fn ignored(x: AlsoMissing) {}
 		t.Errorf("expected SHR-RES-TYPE-001 from src/service/packages/bad.sheer, got:\n%s", diagSummary(prog.Diagnostics))
 	}
 
-	pgMod := prog.ModuleByPath["ext.postgres"]
-	otherMod := prog.ModuleByPath["other.foo"]
+	pgMod := prog.moduleByPath["ext.postgres"]
+	otherMod := prog.moduleByPath["other.foo"]
 	if pgMod == nil || pgMod.Package != "ext.postgres" {
 		t.Errorf("expected ext.postgres package == %q, got %+v", "ext.postgres", pgMod)
 	}
@@ -1388,7 +1388,7 @@ func TestPhase2ReAuditResolverFixes(t *testing.T) {
 		if !hasDiagCode(prog.Diagnostics, "SHR-RES-STD-RESERVED") {
 			t.Fatalf("expected SHR-RES-STD-RESERVED, got:\n%s", diagSummary(prog.Diagnostics))
 		}
-		if prog.ModuleByPath["std.evil"] != nil || prog.ModuleByPath["std"] != nil || prog.ModuleByPath["std.fake"] != nil {
+		if prog.moduleByPath["std.evil"] != nil || prog.moduleByPath["std"] != nil || prog.moduleByPath["std.fake"] != nil {
 			t.Fatalf("reserved std modules must not be registered in ModuleByPath")
 		}
 	})
@@ -1400,7 +1400,7 @@ func TestPhase2ReAuditResolverFixes(t *testing.T) {
 				Source:  "module app.dom\npub fn ok() -> Int32 { return 1 }\n",
 			},
 		})
-		domMod := prog.ModuleByPath["app.dom"]
+		domMod := prog.moduleByPath["app.dom"]
 		if domMod == nil {
 			t.Fatalf("missing app.dom")
 		}

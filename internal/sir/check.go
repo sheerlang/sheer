@@ -38,6 +38,8 @@ func CheckFiles(manifest *Manifest, inputs []*FileInput, opts CheckOptions) *Pro
 	checkPolymorphicRecursion(prog)
 	computeRowSCCBoxing(prog)
 	checkActorRepresentationAdapt(prog)
+	prog.Diagnostics = append(prog.Diagnostics, CheckSensitiveBoundaries(prog)...)
+	prog.sensitiveChecked = true
 	cst.SortDiagnostics(prog.Diagnostics)
 	return prog
 }

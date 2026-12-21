@@ -36,7 +36,7 @@ func ResolveProgram(manifest *Manifest, inputs []*FileInput) *Program {
 	// Seed built-in std.* modules and standard impls.
 	for _, stdMod := range BuiltinStdModules() {
 		stdMod.program = prog
-		prog.ModuleByPath[stdMod.Path] = stdMod
+		prog.moduleByPath[stdMod.Path] = stdMod
 	}
 	for _, implRec := range BuiltinImpls() {
 		prog.Impls = append(prog.Impls, implRec)
@@ -88,7 +88,7 @@ func (p *Program) LookupType(mod, name string) *TypeDeclInfo {
 		}
 		return nil
 	}
-	m, ok := p.ModuleByPath[mod]
+	m, ok := p.moduleByPath[mod]
 	if !ok || m == nil {
 		return nil
 	}
@@ -113,9 +113,9 @@ func CheckExternalModuleAccess(from *Module, targetModPath string, span cst.Span
 	return nil
 }
 
-// CheckModuleAccess looks up targetModPath in p.ModuleByPath and enforces
+// CheckModuleAccess looks up targetModPath in p.moduleByPath and enforces
 // Sheer's 3-layer dependency matrix and production/test-file isolation rules.
-// If targetModPath is not found in p.ModuleByPath, it returns (nil, nil).
+// If targetModPath is not found in p.moduleByPath, it returns (nil, nil).
 func (p *Program) CheckModuleAccess(from *Module, targetModPath string, span cst.Span) (*Module, []cst.Diagnostic) {
 	if p == nil || from == nil {
 		return nil, nil
@@ -132,7 +132,7 @@ func (p *Program) CheckModuleAccess(from *Module, targetModPath string, span cst
 				Message:  fmt.Sprintf("unknown standard library module %q", targetModPath),
 			}}
 		}
-		targetMod, ok := p.ModuleByPath[targetModPath]
+		targetMod, ok := p.moduleByPath[targetModPath]
 		if !ok || targetMod == nil {
 			return nil, nil
 		}
@@ -149,7 +149,7 @@ func (p *Program) CheckModuleAccess(from *Module, targetModPath string, span cst
 		return targetMod, diags
 	}
 
-	targetMod, ok := p.ModuleByPath[targetModPath]
+	targetMod, ok := p.moduleByPath[targetModPath]
 	if !ok || targetMod == nil {
 		return nil, nil
 	}
@@ -436,7 +436,7 @@ func (m *Module) LookupSymbol(name string) (symMod *Module, kind SymbolKind, fou
 		if m.program == nil {
 			return nil, 0, false
 		}
-		srcMod, ok := m.program.ModuleByPath[imp.SourceModule]
+		srcMod, ok := m.program.moduleByPath[imp.SourceModule]
 		if !ok || srcMod == nil {
 			return nil, 0, false
 		}
@@ -664,7 +664,7 @@ func (r *resolver) pass1RegisterModules(inputs []*FileInput) {
 
 		isTest := in.IsTestFile || IsTestFilePath(relPath)
 
-		if existing, dup := r.prog.ModuleByPath[modPath]; dup {
+		if existing, dup := r.prog.moduleByPath[modPath]; dup {
 			r.errorf(relPath, file.Module.Span, "SHR-RES-DUP-MOD",
 				"duplicate module path %q (already defined in %q)", modPath, existing.FilePath)
 			continue
@@ -676,7 +676,7 @@ func (r *resolver) pass1RegisterModules(inputs []*FileInput) {
 		mod.File = file
 		mod.program = r.prog
 
-		r.prog.ModuleByPath[modPath] = mod
+		r.prog.moduleByPath[modPath] = mod
 		r.prog.Modules = append(r.prog.Modules, mod)
 	}
 
@@ -1025,7 +1025,7 @@ func (r *resolver) propagateExternalModuleLayers() {
 					}
 				} else if IsExternalDriverPath(srcModPath) {
 					targetLayer = LayerService
-				} else if targetMod := r.prog.ModuleByPath[srcModPath]; targetMod != nil {
+				} else if targetMod := r.prog.moduleByPath[srcModPath]; targetMod != nil {
 					targetLayer = targetMod.Layer
 				}
 				if targetLayer > mod.Layer {
@@ -1912,7 +1912,7 @@ func (r *resolver) resolveNamedTypeExpr(mod *Module, tpMap map[string]*TypeParam
 			modPath = mod.Path
 		} else if imp := r.lookupImportBinding(mod, name); imp != nil {
 			// 3. Imported symbol.
-			srcMod := r.prog.ModuleByPath[imp.SourceModule]
+			srcMod := r.prog.moduleByPath[imp.SourceModule]
 			if srcMod != nil {
 				if impTD, ok := srcMod.Types[imp.SourceName]; ok {
 					td = impTD
@@ -2120,7 +2120,7 @@ func (r *resolver) resolveEffectClause(mod *Module, tpMap map[string]*TypeParamI
 					continue
 				}
 				if imp := r.lookupImportBinding(mod, name); imp != nil {
-					srcMod := r.prog.ModuleByPath[imp.SourceModule]
+					srcMod := r.prog.moduleByPath[imp.SourceModule]
 					if srcMod != nil {
 						if td, ok := srcMod.Types[imp.SourceName]; ok {
 							if td.Kind == SymEffect {
@@ -2775,7 +2775,7 @@ func (r *resolver) checkValueTypeCycles() {
 				if !reported[td] {
 					reported[td] = true
 					file := ""
-					if m := r.prog.ModuleByPath[td.Module]; m != nil {
+					if m := r.prog.moduleByPath[td.Module]; m != nil {
 						file = m.FilePath
 					}
 					span := dep.span
@@ -2913,18 +2913,16 @@ type constRef struct {
 }
 
 type constCycleChecker struct {
-	prog          *Program
-	constDecls    map[*Module]map[string]*cst.ConstDecl
-	typeDecls     map[*Module]map[string]*cst.TypeDecl
-	importByLocal map[*Module]map[string]*ImportBinding
+	prog       *Program
+	constDecls map[*Module]map[string]*cst.ConstDecl
+	typeDecls  map[*Module]map[string]*cst.TypeDecl
 }
 
 func newConstCycleChecker(prog *Program) *constCycleChecker {
 	c := &constCycleChecker{
-		prog:          prog,
-		constDecls:    make(map[*Module]map[string]*cst.ConstDecl, len(prog.Modules)),
-		typeDecls:     make(map[*Module]map[string]*cst.TypeDecl, len(prog.Modules)),
-		importByLocal: make(map[*Module]map[string]*ImportBinding, len(prog.Modules)),
+		prog:       prog,
+		constDecls: make(map[*Module]map[string]*cst.ConstDecl, len(prog.Modules)),
+		typeDecls:  make(map[*Module]map[string]*cst.TypeDecl, len(prog.Modules)),
 	}
 	for _, mod := range prog.Modules {
 		if mod == nil {
@@ -2932,12 +2930,6 @@ func newConstCycleChecker(prog *Program) *constCycleChecker {
 		}
 		consts := make(map[string]*cst.ConstDecl)
 		types := make(map[string]*cst.TypeDecl)
-		imps := make(map[string]*ImportBinding, len(mod.Imports))
-		for _, imp := range mod.Imports {
-			if imp != nil {
-				imps[imp.LocalName] = imp
-			}
-		}
 		if mod.File != nil {
 			for _, decl := range mod.File.Decls {
 				switch d := decl.(type) {
@@ -2958,7 +2950,6 @@ func newConstCycleChecker(prog *Program) *constCycleChecker {
 		}
 		c.constDecls[mod] = consts
 		c.typeDecls[mod] = types
-		c.importByLocal[mod] = imps
 	}
 	return c
 }
@@ -2973,18 +2964,6 @@ func (c *constCycleChecker) errorf(file string, span cst.Span, code, format stri
 	})
 }
 
-func (c *constCycleChecker) lookupImportBinding(mod *Module, localName string) *ImportBinding {
-	if byLocal := c.importByLocal[mod]; byLocal != nil {
-		return byLocal[localName]
-	}
-	for _, imp := range mod.Imports {
-		if imp != nil && imp.LocalName == localName {
-			return imp
-		}
-	}
-	return nil
-}
-
 func (c *constCycleChecker) lookupTypeDecl(mod *Module, name string) *cst.TypeDecl {
 	if byName := c.typeDecls[mod]; byName != nil {
 		return byName[name]
@@ -2993,8 +2972,8 @@ func (c *constCycleChecker) lookupTypeDecl(mod *Module, name string) *cst.TypeDe
 }
 
 // checkConstCycles detects cyclic constant definitions post-typecheck using
-// resolved CallTargets, type wrapper `where` refinements, function contracts,
-// and loop `invariant`/`decreases` clauses.
+// resolved ResolvedRefs, ResolvedInterps, CallTargets, type wrapper `where`
+// refinements, function contracts, and loop `invariant`/`decreases` clauses.
 func checkConstCycles(prog *Program) {
 	if prog == nil {
 		return
@@ -3020,7 +2999,7 @@ func checkConstCycles(prog *Program) {
 		var refs []constRef
 		visitedFns := make(map[*cst.FnDecl]bool)
 		visitedTypes := make(map[*cst.TypeDecl]bool)
-		c.collectConstRefsWithScope(node.mod, node.mod, cd.Value, nil, visitedFns, visitedTypes, nil, &refs)
+		c.collectConstRefs(node.mod, cd.Value, visitedFns, visitedTypes, nil, &refs)
 		for _, ref := range refs {
 			switch state[ref.target] {
 			case 1:
@@ -3053,177 +3032,73 @@ func checkConstCycles(prog *Program) {
 	}
 }
 
-func isShadowedName(scopes []string, name string) bool {
-	for _, s := range scopes {
-		if s == name {
-			return true
-		}
-	}
-	return false
-}
-
-func collectPatternBindingNames(pat cst.Pattern, dst *[]string) {
-	if pat == nil {
-		return
-	}
-	switch p := pat.(type) {
-	case *cst.IdentPattern:
-		if p.Name != "" && p.Name != "_" {
-			*dst = append(*dst, p.Name)
-		}
-	case *cst.VariantPattern:
-		for _, arg := range p.Args {
-			collectPatternBindingNames(arg, dst)
-		}
-	}
-}
-
-func flattenFieldPathExpr(e cst.Expr) ([]string, bool) {
-	switch v := e.(type) {
-	case *cst.IdentExpr:
-		return []string{v.Name}, true
-	case *cst.FieldExpr:
-		prefix, ok := flattenFieldPathExpr(v.X)
-		if !ok {
-			return nil, false
-		}
-		return append(prefix, v.Field), true
-	default:
-		return nil, false
-	}
-}
-
 func (c *constCycleChecker) collectConstRefsFromTypeWhere(
 	rootMod *Module,
-	typeMod *Module,
 	td *cst.TypeDecl,
 	callSpan cst.Span,
 	visitedFns map[*cst.FnDecl]bool,
 	visitedTypes map[*cst.TypeDecl]bool,
 	out *[]constRef,
 ) {
-	if typeMod == nil || td == nil || td.Where == nil || visitedTypes[td] {
+	if td == nil || td.Where == nil || visitedTypes[td] {
 		return
 	}
 	visitedTypes[td] = true
 	overrideSpan := &callSpan
-	c.collectConstRefsWithScope(rootMod, typeMod, td.Where, []string{"value"}, visitedFns, visitedTypes, overrideSpan, out)
+	c.collectConstRefs(rootMod, td.Where, visitedFns, visitedTypes, overrideSpan, out)
 }
 
 func (c *constCycleChecker) collectConstRefsFromFn(
 	rootMod *Module,
-	fnMod *Module,
 	sig *FnSig,
 	callSpan cst.Span,
 	visitedFns map[*cst.FnDecl]bool,
 	visitedTypes map[*cst.TypeDecl]bool,
 	out *[]constRef,
 ) {
-	if fnMod == nil || sig == nil || sig.IsBuiltin || sig.Decl == nil || visitedFns[sig.Decl] {
+	if sig == nil || sig.IsBuiltin || sig.Decl == nil || visitedFns[sig.Decl] {
 		return
 	}
 	visitedFns[sig.Decl] = true
-	var fnShadowed []string
-	for _, p := range sig.Decl.Params {
-		if p == nil {
-			continue
-		}
-		if p.IsSelf {
-			fnShadowed = append(fnShadowed, "self")
-		} else if p.Name != "" && p.Name != "_" {
-			fnShadowed = append(fnShadowed, p.Name)
-		}
-	}
 	overrideSpan := &callSpan
 	for _, cl := range sig.Decl.Contracts {
 		if cl == nil || cl.Expr == nil {
 			continue
 		}
-		contractScope := fnShadowed
-		if cl.Kind == cst.ClauseEnsures {
-			contractScope = append(append([]string(nil), fnShadowed...), "result")
-		}
-		c.collectConstRefsWithScope(rootMod, fnMod, cl.Expr, contractScope, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, cl.Expr, visitedFns, visitedTypes, overrideSpan, out)
 	}
 	if sig.Decl.Body != nil {
-		c.collectConstRefsWithScope(rootMod, fnMod, sig.Decl.Body, fnShadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, sig.Decl.Body, visitedFns, visitedTypes, overrideSpan, out)
 	}
 }
 
-func (c *constCycleChecker) collectConstRefsFromStringInterp(mod *Module, s *cst.StringLit, shadowed []string, overrideSpan *cst.Span, out *[]constRef) {
+func (c *constCycleChecker) collectConstRefsFromStringInterp(s *cst.StringLit, overrideSpan *cst.Span, out *[]constRef) {
 	if s == nil || s.Multiline {
 		return
 	}
-	raw := s.Raw
-	if strings.HasPrefix(raw, `"`) {
-		raw = raw[1:]
-	}
-	if strings.HasSuffix(raw, `"`) {
-		raw = raw[:len(raw)-1]
+	segs := c.prog.ResolvedInterps[s]
+	if len(segs) == 0 {
+		return
 	}
 	reportSpan := s.Span
 	if overrideSpan != nil {
 		reportSpan = *overrideSpan
 	}
-
-	for i := 0; i < len(raw); {
-		if raw[i] == '\\' {
-			i += 2
-			continue
-		}
-		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
-			i += 2
-			start := i
-			depth := 1
-			for i < len(raw) && depth > 0 {
-				if raw[i] == '\\' {
-					i += 2
-					continue
-				}
-				if raw[i] == '{' {
-					depth++
-				} else if raw[i] == '}' {
-					depth--
-					if depth == 0 {
-						pathText := strings.TrimSpace(raw[start:i])
-						segs := strings.Split(pathText, ".")
-						if len(segs) > 0 && segs[0] != "" && !isShadowedName(shadowed, segs[0]) {
-							root := segs[0]
-							if _, ok := mod.Consts[root]; ok {
-								*out = append(*out, constRef{target: constNode{mod: mod, name: root}, span: reportSpan})
-							} else if imp := c.lookupImportBinding(mod, root); imp != nil {
-								if srcMod := c.prog.ModuleByPath[imp.SourceModule]; srcMod != nil {
-									if _, ok := srcMod.Consts[imp.SourceName]; ok {
-										*out = append(*out, constRef{target: constNode{mod: srcMod, name: imp.SourceName}, span: reportSpan})
-									}
-								}
-							} else if len(segs) >= 2 {
-								for k := len(segs) - 1; k >= 1; k-- {
-									qualModPath := strings.Join(segs[:k], ".")
-									if targetMod := c.prog.ModuleByPath[qualModPath]; targetMod != nil {
-										if _, isConst := targetMod.Consts[segs[k]]; isConst {
-											*out = append(*out, constRef{target: constNode{mod: targetMod, name: segs[k]}, span: reportSpan})
-											break
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-				i++
+	for _, seg := range segs {
+		if seg.RootConst != nil && seg.RootConst.Kind == RefConst {
+			if targetMod := c.prog.CanonicalModule(seg.RootConst.Module); targetMod != nil {
+				*out = append(*out, constRef{
+					target: constNode{mod: targetMod, name: seg.RootConst.Name},
+					span:   reportSpan,
+				})
 			}
-			continue
 		}
-		i++
 	}
 }
 
-func (c *constCycleChecker) collectConstRefsWithScope(
+func (c *constCycleChecker) collectConstRefs(
 	rootMod *Module,
-	mod *Module,
 	expr cst.Expr,
-	shadowed []string,
 	visitedFns map[*cst.FnDecl]bool,
 	visitedTypes map[*cst.TypeDecl]bool,
 	overrideSpan *cst.Span,
@@ -3240,64 +3115,54 @@ func (c *constCycleChecker) collectConstRefsWithScope(
 	}
 	switch e := expr.(type) {
 	case *cst.StringLit:
-		c.collectConstRefsFromStringInterp(mod, e, shadowed, overrideSpan, out)
+		c.collectConstRefsFromStringInterp(e, overrideSpan, out)
 	case *cst.IdentExpr:
-		if isShadowedName(shadowed, e.Name) {
-			return
-		}
-		if _, ok := mod.Consts[e.Name]; ok {
-			*out = append(*out, constRef{target: constNode{mod: mod, name: e.Name}, span: spanFor(e.Span)})
-			return
-		}
-		if fnSig, ok := mod.Fns[e.Name]; ok {
-			c.collectConstRefsFromFn(rootMod, mod, fnSig, spanFor(e.Span), visitedFns, visitedTypes, out)
-			return
-		}
-		if imp := c.lookupImportBinding(mod, e.Name); imp != nil {
-			if srcMod := c.prog.ModuleByPath[imp.SourceModule]; srcMod != nil {
-				if _, ok := srcMod.Consts[imp.SourceName]; ok {
-					*out = append(*out, constRef{target: constNode{mod: srcMod, name: imp.SourceName}, span: spanFor(e.Span)})
-					return
+		if ref := c.prog.ResolvedRefs[e]; ref != nil {
+			switch ref.Kind {
+			case RefConst:
+				if targetMod := c.prog.CanonicalModule(ref.Module); targetMod != nil {
+					*out = append(*out, constRef{target: constNode{mod: targetMod, name: ref.Name}, span: spanFor(e.Span)})
 				}
-				if fnSig, ok := srcMod.Fns[imp.SourceName]; ok {
-					c.collectConstRefsFromFn(rootMod, srcMod, fnSig, spanFor(e.Span), visitedFns, visitedTypes, out)
+			case RefFnValue:
+				if ref.Sig != nil {
+					c.collectConstRefsFromFn(rootMod, ref.Sig, spanFor(e.Span), visitedFns, visitedTypes, out)
 				}
 			}
 		}
 	case *cst.FieldExpr:
-		if segs, ok := flattenFieldPathExpr(e); ok && len(segs) >= 2 && !isShadowedName(shadowed, segs[0]) {
-			qualModPath := strings.Join(segs[:len(segs)-1], ".")
-			symName := segs[len(segs)-1]
-			if targetMod := c.prog.ModuleByPath[qualModPath]; targetMod != nil {
-				if _, isConst := targetMod.Consts[symName]; isConst {
-					*out = append(*out, constRef{target: constNode{mod: targetMod, name: symName}, span: spanFor(e.Span)})
-					return
+		if ref := c.prog.ResolvedRefs[e]; ref != nil {
+			switch ref.Kind {
+			case RefConst:
+				if targetMod := c.prog.CanonicalModule(ref.Module); targetMod != nil {
+					*out = append(*out, constRef{target: constNode{mod: targetMod, name: ref.Name}, span: spanFor(e.Span)})
 				}
-				if fnSig, isFn := targetMod.Fns[symName]; isFn {
-					c.collectConstRefsFromFn(rootMod, targetMod, fnSig, spanFor(e.Span), visitedFns, visitedTypes, out)
-					return
+				return
+			case RefFnValue:
+				if ref.Sig != nil {
+					c.collectConstRefsFromFn(rootMod, ref.Sig, spanFor(e.Span), visitedFns, visitedTypes, out)
 				}
+				return
 			}
 		}
-		c.collectConstRefsWithScope(rootMod, mod, e.X, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.X, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.ParenExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.Inner, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Inner, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.UnaryExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.Operand, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Operand, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.BinaryExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.Left, shadowed, visitedFns, visitedTypes, overrideSpan, out)
-		c.collectConstRefsWithScope(rootMod, mod, e.Right, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Left, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Right, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.RangeExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.Start, shadowed, visitedFns, visitedTypes, overrideSpan, out)
-		c.collectConstRefsWithScope(rootMod, mod, e.End, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Start, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.End, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.ListLit:
 		for _, el := range e.Elements {
-			c.collectConstRefsWithScope(rootMod, mod, el, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+			c.collectConstRefs(rootMod, el, visitedFns, visitedTypes, overrideSpan, out)
 		}
 	case *cst.StructLit:
 		for _, f := range e.Fields {
 			if f != nil {
-				c.collectConstRefsWithScope(rootMod, mod, f.Value, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+				c.collectConstRefs(rootMod, f.Value, visitedFns, visitedTypes, overrideSpan, out)
 			}
 		}
 	case *cst.CallExpr:
@@ -3305,10 +3170,10 @@ func (c *constCycleChecker) collectConstRefsWithScope(
 		if res := c.prog.CallTargets[e]; res != nil {
 			switch res.Kind {
 			case CallClosure:
-				c.collectConstRefsWithScope(rootMod, mod, e.Callee, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+				c.collectConstRefs(rootMod, e.Callee, visitedFns, visitedTypes, overrideSpan, out)
 			case CallMethod, CallInterfaceMethod, CallEffectOp:
 				if fe, ok := unwrapParenExpr(e.Callee).(*cst.FieldExpr); ok && fe != nil {
-					c.collectConstRefsWithScope(rootMod, mod, fe.X, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+					c.collectConstRefs(rootMod, fe.X, visitedFns, visitedTypes, overrideSpan, out)
 				}
 			}
 
@@ -3316,43 +3181,33 @@ func (c *constCycleChecker) collectConstRefsWithScope(
 			case CallAssocFn:
 				if res.Name == "from" {
 					if td := c.prog.LookupType(res.Module, res.ReceiverType); td != nil && td.Kind == SymTypeWrapper {
-						if ownerMod := c.prog.ModuleByPath[res.Module]; ownerMod != nil {
+						if ownerMod := c.prog.CanonicalModule(res.Module); ownerMod != nil {
 							if typeDecl := c.lookupTypeDecl(ownerMod, res.ReceiverType); typeDecl != nil && typeDecl.Where != nil {
-								c.collectConstRefsFromTypeWhere(rootMod, ownerMod, typeDecl, callSpan, visitedFns, visitedTypes, out)
+								c.collectConstRefsFromTypeWhere(rootMod, typeDecl, callSpan, visitedFns, visitedTypes, out)
 							}
 						}
 					}
 				}
 				if res.Sig != nil && !res.Sig.IsBuiltin && res.Sig.Decl != nil {
-					if fnMod := c.prog.ModuleByPath[res.Sig.Module]; fnMod != nil {
-						c.collectConstRefsFromFn(rootMod, fnMod, res.Sig, callSpan, visitedFns, visitedTypes, out)
-					}
+					c.collectConstRefsFromFn(rootMod, res.Sig, callSpan, visitedFns, visitedTypes, out)
 				}
 			case CallFn, CallMethod:
 				if res.Sig != nil && !res.Sig.IsBuiltin && res.Sig.Decl != nil {
-					if fnMod := c.prog.ModuleByPath[res.Sig.Module]; fnMod != nil {
-						c.collectConstRefsFromFn(rootMod, fnMod, res.Sig, callSpan, visitedFns, visitedTypes, out)
-					}
+					c.collectConstRefsFromFn(rootMod, res.Sig, callSpan, visitedFns, visitedTypes, out)
 				}
 			case CallInterfaceMethod:
 				if res.Sig != nil && !res.Sig.IsBuiltin && res.Sig.Decl != nil && res.Sig.Decl.Body != nil {
-					if fnMod := c.prog.ModuleByPath[res.Sig.Module]; fnMod != nil {
-						c.collectConstRefsFromFn(rootMod, fnMod, res.Sig, callSpan, visitedFns, visitedTypes, out)
-					}
+					c.collectConstRefsFromFn(rootMod, res.Sig, callSpan, visitedFns, visitedTypes, out)
 					if ifaceDecl := c.prog.LookupType(res.Module, res.ReceiverType); ifaceDecl != nil {
-						if ifaceMod := c.prog.ModuleByPath[ifaceDecl.Module]; ifaceMod != nil {
-							for _, im := range ifaceDecl.Methods {
-								if im != nil && !im.IsBuiltin && im.Name == res.Name && im.Decl != nil {
-									c.collectConstRefsFromFn(rootMod, ifaceMod, im, callSpan, visitedFns, visitedTypes, out)
-								}
+						for _, im := range ifaceDecl.Methods {
+							if im != nil && !im.IsBuiltin && im.Name == res.Name && im.Decl != nil {
+								c.collectConstRefsFromFn(rootMod, im, callSpan, visitedFns, visitedTypes, out)
 							}
 						}
 					}
 				} else {
 					if res.Sig != nil && !res.Sig.IsBuiltin && res.Sig.Decl != nil {
-						if ifaceMod := c.prog.ModuleByPath[res.Sig.Module]; ifaceMod != nil {
-							c.collectConstRefsFromFn(rootMod, ifaceMod, res.Sig, callSpan, visitedFns, visitedTypes, out)
-						}
+						c.collectConstRefsFromFn(rootMod, res.Sig, callSpan, visitedFns, visitedTypes, out)
 					}
 					for _, rec := range c.prog.Impls {
 						if rec == nil || rec.Target == nil || rec.Target.Kind != SymInterface {
@@ -3364,112 +3219,94 @@ func (c *constCycleChecker) collectConstRefsWithScope(
 						if rec.Target.Module != res.Module || rec.Target.Name != res.ReceiverType {
 							continue
 						}
-						implMod := c.prog.ModuleByPath[rec.Module]
-						if implMod == nil {
-							continue
-						}
 						for _, meth := range rec.Methods {
 							if meth != nil && !meth.IsBuiltin && meth.Name == res.Name && meth.Decl != nil {
-								c.collectConstRefsFromFn(rootMod, implMod, meth, callSpan, visitedFns, visitedTypes, out)
+								c.collectConstRefsFromFn(rootMod, meth, callSpan, visitedFns, visitedTypes, out)
 							}
 						}
 					}
 				}
 			}
 		} else {
-			c.collectConstRefsWithScope(rootMod, mod, e.Callee, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+			c.collectConstRefs(rootMod, e.Callee, visitedFns, visitedTypes, overrideSpan, out)
 		}
 		for _, a := range e.Args {
 			if a != nil {
-				c.collectConstRefsWithScope(rootMod, mod, a.Value, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+				c.collectConstRefs(rootMod, a.Value, visitedFns, visitedTypes, overrideSpan, out)
 			}
 		}
 	case *cst.AwaitExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.X, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.X, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.TryExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.X, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.X, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.IndexExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.X, shadowed, visitedFns, visitedTypes, overrideSpan, out)
-		c.collectConstRefsWithScope(rootMod, mod, e.Index, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.X, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Index, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.BlockExpr:
-		local := append([]string(nil), shadowed...)
 		for _, st := range e.Stmts {
 			if st == nil {
 				continue
 			}
 			switch s := st.(type) {
 			case *cst.LetStmt:
-				c.collectConstRefsWithScope(rootMod, mod, s.Value, local, visitedFns, visitedTypes, overrideSpan, out)
-				collectPatternBindingNames(s.Pattern, &local)
+				c.collectConstRefs(rootMod, s.Value, visitedFns, visitedTypes, overrideSpan, out)
 			case *cst.AssignStmt:
-				c.collectConstRefsWithScope(rootMod, mod, s.Target, local, visitedFns, visitedTypes, overrideSpan, out)
-				c.collectConstRefsWithScope(rootMod, mod, s.Value, local, visitedFns, visitedTypes, overrideSpan, out)
+				c.collectConstRefs(rootMod, s.Target, visitedFns, visitedTypes, overrideSpan, out)
+				c.collectConstRefs(rootMod, s.Value, visitedFns, visitedTypes, overrideSpan, out)
 			case *cst.ReturnStmt:
-				c.collectConstRefsWithScope(rootMod, mod, s.Value, local, visitedFns, visitedTypes, overrideSpan, out)
+				c.collectConstRefs(rootMod, s.Value, visitedFns, visitedTypes, overrideSpan, out)
 			case *cst.WhileStmt:
-				c.collectConstRefsWithScope(rootMod, mod, s.Cond, local, visitedFns, visitedTypes, overrideSpan, out)
+				c.collectConstRefs(rootMod, s.Cond, visitedFns, visitedTypes, overrideSpan, out)
 				for _, cl := range s.Contracts {
 					if cl != nil && cl.Expr != nil {
-						c.collectConstRefsWithScope(rootMod, mod, cl.Expr, local, visitedFns, visitedTypes, overrideSpan, out)
+						c.collectConstRefs(rootMod, cl.Expr, visitedFns, visitedTypes, overrideSpan, out)
 					}
 				}
-				c.collectConstRefsWithScope(rootMod, mod, s.Body, local, visitedFns, visitedTypes, overrideSpan, out)
+				c.collectConstRefs(rootMod, s.Body, visitedFns, visitedTypes, overrideSpan, out)
 			case *cst.ForStmt:
-				c.collectConstRefsWithScope(rootMod, mod, s.Iter, local, visitedFns, visitedTypes, overrideSpan, out)
-				bodyScope := append(append([]string(nil), local...), s.Var)
+				c.collectConstRefs(rootMod, s.Iter, visitedFns, visitedTypes, overrideSpan, out)
 				for _, cl := range s.Contracts {
 					if cl != nil && cl.Expr != nil {
-						c.collectConstRefsWithScope(rootMod, mod, cl.Expr, bodyScope, visitedFns, visitedTypes, overrideSpan, out)
+						c.collectConstRefs(rootMod, cl.Expr, visitedFns, visitedTypes, overrideSpan, out)
 					}
 				}
-				c.collectConstRefsWithScope(rootMod, mod, s.Body, bodyScope, visitedFns, visitedTypes, overrideSpan, out)
+				c.collectConstRefs(rootMod, s.Body, visitedFns, visitedTypes, overrideSpan, out)
 			case *cst.AssertStmt:
-				c.collectConstRefsWithScope(rootMod, mod, s.Expr, local, visitedFns, visitedTypes, overrideSpan, out)
+				c.collectConstRefs(rootMod, s.Expr, visitedFns, visitedTypes, overrideSpan, out)
 			case *cst.ExprStmt:
-				c.collectConstRefsWithScope(rootMod, mod, s.Expr, local, visitedFns, visitedTypes, overrideSpan, out)
+				c.collectConstRefs(rootMod, s.Expr, visitedFns, visitedTypes, overrideSpan, out)
 			}
 		}
 	case *cst.IfExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.Cond, shadowed, visitedFns, visitedTypes, overrideSpan, out)
-		c.collectConstRefsWithScope(rootMod, mod, e.Then, shadowed, visitedFns, visitedTypes, overrideSpan, out)
-		c.collectConstRefsWithScope(rootMod, mod, e.Else, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Cond, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Then, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Else, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.MatchExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.Scrutinee, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Scrutinee, visitedFns, visitedTypes, overrideSpan, out)
 		for _, arm := range e.Arms {
 			if arm == nil {
 				continue
 			}
-			armScope := append([]string(nil), shadowed...)
-			for _, pat := range arm.Patterns {
-				collectPatternBindingNames(pat, &armScope)
-			}
-			c.collectConstRefsWithScope(rootMod, mod, arm.Body, armScope, visitedFns, visitedTypes, overrideSpan, out)
+			c.collectConstRefs(rootMod, arm.Body, visitedFns, visitedTypes, overrideSpan, out)
 		}
 	case *cst.WithExpr:
 		for _, b := range e.Bindings {
 			if b != nil {
-				c.collectConstRefsWithScope(rootMod, mod, b.Handler, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+				c.collectConstRefs(rootMod, b.Handler, visitedFns, visitedTypes, overrideSpan, out)
 			}
 		}
-		c.collectConstRefsWithScope(rootMod, mod, e.Body, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Body, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.TaskScopeExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.Body, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Body, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.SpawnExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.Body, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Body, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.ClosureExpr:
-		clScope := append([]string(nil), shadowed...)
-		for _, p := range e.Params {
-			if p != nil && p.Name != "" && p.Name != "_" {
-				clScope = append(clScope, p.Name)
-			}
-		}
-		c.collectConstRefsWithScope(rootMod, mod, e.Body, clScope, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Body, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.ReturnExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.Value, shadowed, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Value, visitedFns, visitedTypes, overrideSpan, out)
 	case *cst.QuantifierExpr:
-		c.collectConstRefsWithScope(rootMod, mod, e.Domain, shadowed, visitedFns, visitedTypes, overrideSpan, out)
-		qScope := append(append([]string(nil), shadowed...), e.Var)
-		c.collectConstRefsWithScope(rootMod, mod, e.Body, qScope, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Domain, visitedFns, visitedTypes, overrideSpan, out)
+		c.collectConstRefs(rootMod, e.Body, visitedFns, visitedTypes, overrideSpan, out)
 	}
 }
 

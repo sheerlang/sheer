@@ -224,10 +224,10 @@ func lowerUnboxedEvType(row *sir.EffectRow, env TypeEnv) string {
 
 // LookupTypeDecl resolves a nominal TypeDeclInfo from prog by (mod, name).
 func LookupTypeDecl(prog *sir.Program, mod, name string) *sir.TypeDeclInfo {
-	if prog == nil || prog.ModuleByPath == nil {
+	if prog == nil {
 		return nil
 	}
-	m := prog.ModuleByPath[mod]
+	m := prog.CanonicalModule(mod)
 	if m == nil {
 		return nil
 	}

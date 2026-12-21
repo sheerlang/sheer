@@ -423,8 +423,8 @@ pub fn fClean(x: Int32) -> Int32
 	}
 
 	dctx := vir.BuildDiffContext(baseProg, headProg)
-	baseMod := baseProg.ModuleByPath["test.audit3.p02diff"]
-	headMod := headProg.ModuleByPath["test.audit3.p02diff"]
+	baseMod := baseProg.CanonicalModule("test.audit3.p02diff")
+	headMod := headProg.CanonicalModule("test.audit3.p02diff")
 
 	reqRet := dctx.DiffFnRequiresVC("test.audit3.p02diff", "fReturn", baseMod.Fns["fReturn"], "test.audit3.p02diff", "fReturn", headMod.Fns["fReturn"])
 	reqTry := dctx.DiffFnRequiresVC("test.audit3.p02diff", "fTry", baseMod.Fns["fTry"], "test.audit3.p02diff", "fTry", headMod.Fns["fTry"])
@@ -704,7 +704,7 @@ pub fn directQuantLetBlock(n: Int32) -> Int32
 
 	// Self-diff in DiffContext MUST return unsat with ZERO solver_error!
 	dctx := vir.BuildDiffContext(prog, prog)
-	mod := prog.ModuleByPath["test.audit3.p1"]
+	mod := prog.CanonicalModule("test.audit3.p1")
 	for _, fnName := range []string{"useRangeHelper", "useCollHelper", "directQuantLetBlock"} {
 		sig := mod.Fns[fnName]
 		reqRes := dctx.DiffFnRequiresVC("test.audit3.p1", fnName, sig, "test.audit3.p1", fnName, sig)

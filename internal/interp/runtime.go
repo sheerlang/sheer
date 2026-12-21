@@ -52,6 +52,9 @@ type Runtime struct {
 	maxCallDepth int
 	baseCtx      context.Context
 
+	prodLinked []*sir.Module
+	testLinked []*sir.Module
+
 	// Declaration lookup indexes keyed by "modPath.Name" (point lookups only; never ranged over).
 	typeDeclIndex   map[string]*cst.TypeDecl
 	actorDeclIndex  map[string]*cst.ActorDecl
@@ -107,12 +110,17 @@ func New(prog *sir.Program, opts Options) (*Runtime, error) {
 		baseCtx = context.Background()
 	}
 
+	prodLinked := sir.LinkedModules(prog, sir.LinkOptions{IncludeTests: false})
+	testLinked := sir.LinkedModules(prog, sir.LinkOptions{IncludeTests: true})
+
 	r := &Runtime{
 		prog:            prog,
 		host:            opts.Host,
 		stepLimit:       opts.StepLimit,
 		maxCallDepth:    maxDepth,
 		baseCtx:         baseCtx,
+		prodLinked:      prodLinked,
+		testLinked:      testLinked,
 		typeDeclIndex:   make(map[string]*cst.TypeDecl),
 		actorDeclIndex:  make(map[string]*cst.ActorDecl),
 		constDeclIndex:  make(map[string]*cst.ConstDecl),
@@ -121,8 +129,9 @@ func New(prog *sir.Program, opts Options) (*Runtime, error) {
 		constInFlight:   make(map[string]*constEvalWaiter),
 	}
 
-	// Build AST declaration indexes in deterministic module & declaration order.
-	for _, mod := range prog.Modules {
+	// Build AST declaration indexes for all test-linked modules (prodLinked ⊆ testLinked)
+	// in deterministic module & declaration order.
+	for _, mod := range r.testLinked {
 		if mod == nil || mod.File == nil {
 			continue
 		}
@@ -143,14 +152,15 @@ func New(prog *sir.Program, opts Options) (*Runtime, error) {
 		}
 	}
 
-	// Eagerly evaluate all module-level constants in deterministic module & declaration order.
+	// Eagerly evaluate module-level constants ONLY for production-linked modules
+	// (P0-2: Verified Set = Linked Set; unreachable external modules and test-only
+	// modules are never initialized here).
 	// Constants are strictly pure (effects {}), so host and EffectEnv are nil.
 	initExec := r.newExecState(nil, false)
-	for _, mod := range prog.Modules {
+	for _, mod := range r.prodLinked {
 		if mod == nil || mod.File == nil {
 			continue
 		}
-		initExec.allowTestImpls = mod.IsTestFile
 		for _, constName := range mod.ConstOrder {
 			if _, trap := r.evalConst(initExec, baseCtx, mod.Path, constName, nil); trap != nil {
 				return nil, fmt.Errorf("failed to initialize const %s.%s: %s", mod.Path, constName, trap.Error())
@@ -222,7 +232,7 @@ func (r *Runtime) evalConst(exec *execState, ctx context.Context, modPath, const
 		r.constMu.Unlock()
 	}
 
-	mod := r.prog.ModuleByPath[modPath]
+	mod := r.prog.CanonicalModule(modPath)
 	cd := r.constDeclIndex[key]
 	if mod == nil || cd == nil {
 		finish(nil)
@@ -265,9 +275,17 @@ func (r *Runtime) RunMain(ctx context.Context, modPath string) (Value, *TrapErro
 	var mainSig *sir.FnSig
 
 	if modPath != "" {
-		mod := r.prog.ModuleByPath[modPath]
-		if mod == nil {
+		mod := r.prog.CanonicalModule(modPath)
+		if mod == nil || mod.File == nil || mod.Package == "std" {
 			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("module %q not found", modPath))
+		}
+		if mod.IsExternal {
+			return nil, NewTrap(TrapRuntime, cst.Span{},
+				fmt.Sprintf("SHR-RUN-DEP-MAIN: cannot run main() from external dependency module %q", modPath))
+		}
+		if mod.IsTestFile {
+			return nil, NewTrap(TrapRuntime, cst.Span{},
+				fmt.Sprintf("cannot run main() from test file module %q", modPath))
 		}
 		sig, ok := mod.Fns["main"]
 		if !ok || sig == nil || !sig.Pub {
@@ -278,8 +296,8 @@ func (r *Runtime) RunMain(ctx context.Context, modPath string) (Value, *TrapErro
 	} else {
 		var foundMods []*sir.Module
 		var foundSigs []*sir.FnSig
-		for _, mod := range r.prog.Modules {
-			if mod == nil || mod.File == nil || mod.IsExternal {
+		for _, mod := range r.prodLinked {
+			if mod == nil || mod.File == nil || mod.IsExternal || mod.IsTestFile || mod.Package == "std" {
 				continue
 			}
 			if sig, ok := mod.Fns["main"]; ok && sig != nil && sig.Pub {
@@ -355,8 +373,30 @@ func (r *Runtime) RunTests(ctx context.Context, filter string) TestSummary {
 	ctx = r.resolveContext(ctx)
 	var summary TestSummary
 
-	for _, mod := range r.prog.Modules {
-		if mod == nil || mod.File == nil || mod.IsExternal {
+	// Lazily initialize constants for any test-linked modules not already evaluated
+	// in interp.New (root *_test.sheer modules and test-only dependencies).
+	initExec := r.newExecState(nil, true)
+	for _, mod := range r.testLinked {
+		if mod == nil || mod.File == nil {
+			continue
+		}
+		for _, constName := range mod.ConstOrder {
+			if _, trap := r.evalConst(initExec, ctx, mod.Path, constName, nil); trap != nil {
+				summary.Results = append(summary.Results, TestResult{
+					Module: mod.Path,
+					Name:   "<const init: " + constName + ">",
+					File:   mod.FilePath,
+					Passed: false,
+					Trap:   trap,
+				})
+				summary.Failed++
+				return summary
+			}
+		}
+	}
+
+	for _, mod := range r.testLinked {
+		if mod == nil || mod.File == nil || mod.IsExternal || mod.Package == "std" {
 			continue
 		}
 		for _, fnName := range mod.FnOrder {
@@ -373,7 +413,7 @@ func (r *Runtime) RunTests(ctx context.Context, filter string) TestSummary {
 			// concurrent `spawn` tasks inside `@test` never race on lazy const init.
 			constCacheCopy := make(map[string]Value)
 			r.constMu.Lock()
-			for _, m := range r.prog.Modules {
+			for _, m := range r.testLinked {
 				if m == nil {
 					continue
 				}
@@ -393,6 +433,8 @@ func (r *Runtime) RunTests(ctx context.Context, filter string) TestSummary {
 				stepLimit:       r.stepLimit,
 				maxCallDepth:    r.maxCallDepth,
 				baseCtx:         ctx,
+				prodLinked:      r.prodLinked,
+				testLinked:      r.testLinked,
 				typeDeclIndex:   r.typeDeclIndex,
 				actorDeclIndex:  r.actorDeclIndex,
 				constDeclIndex:  r.constDeclIndex,
@@ -463,7 +505,7 @@ func (r *Runtime) RunTests(ctx context.Context, filter string) TestSummary {
 // and the provided scoped EffectEnv.
 func (r *Runtime) EvalFunction(ctx context.Context, modPath, fnName string, args []Value, effEnv *EffectEnv) (Value, *TrapError) {
 	ctx = r.resolveContext(ctx)
-	mod := r.prog.ModuleByPath[modPath]
+	mod := r.prog.CanonicalModule(modPath)
 	if mod == nil {
 		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("module %q not found", modPath))
 	}
@@ -520,7 +562,7 @@ func (r *Runtime) EvalFunction(ctx context.Context, modPath, fnName string, args
 // checking, and the provided scoped EffectEnv.
 func (r *Runtime) EvalMethod(ctx context.Context, recv Value, modPath, methodName string, args []Value, effEnv *EffectEnv) (Value, *TrapError) {
 	ctx = r.resolveContext(ctx)
-	mod := r.prog.ModuleByPath[modPath]
+	mod := r.prog.CanonicalModule(modPath)
 	if mod == nil {
 		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("module %q not found", modPath))
 	}

@@ -27,8 +27,19 @@ func Extract(prog *sir.Program, opts ExtractOptions) (*SpecGraph, []cst.Diagnost
 
 	graph.Package = extractPackageInfo(prog.Manifest)
 
-	// Run static @sensitive boundary checks on production modules.
-	diags := CheckSensitiveBoundaries(prog)
+	// Collect @sensitive boundary diagnostics already produced by sir.CheckFiles
+	// to avoid double-reporting; fall back to running CheckSensitiveBoundaries
+	// only if prog was not produced via CheckFiles.
+	var diags []cst.Diagnostic
+	if prog.HasSensitiveChecked() {
+		for _, d := range prog.Diagnostics {
+			if d.Code == DiagCodeSensitiveLeak {
+				diags = append(diags, d)
+			}
+		}
+	} else {
+		diags = CheckSensitiveBoundaries(prog)
+	}
 	graph.Diagnostics = diags
 
 	// Select and deterministically sort modules by module path.
@@ -100,7 +111,7 @@ func selectModules(prog *sir.Program, opts ExtractOptions) []*sir.Module {
 			if stdMod == nil || seen[stdMod.Path] {
 				continue
 			}
-			if existing, ok := prog.ModuleByPath[stdMod.Path]; ok && existing != nil {
+			if existing := prog.CanonicalModule(stdMod.Path); existing != nil {
 				seen[existing.Path] = true
 				out = append(out, existing)
 			}
@@ -721,12 +732,12 @@ func exprReferencesSensitive(prog *sir.Program, mod *sir.Module, expr cst.Expr, 
 		return exprReferencesSensitive(prog, mod, e.Start, selfType, paramTypes) ||
 			exprReferencesSensitive(prog, mod, e.End, selfType, paramTypes)
 	case *cst.FieldExpr:
-		if isSensitiveFieldAccess(prog, e, selfType, paramTypes) {
+		if sir.IsSensitiveFieldAccess(prog, e, selfType, paramTypes) {
 			return true
 		}
 		return exprReferencesSensitive(prog, mod, e.X, selfType, paramTypes)
 	case *cst.CallExpr:
-		if isSensitiveValueCall(prog, e, selfType, paramTypes) {
+		if sir.IsSensitiveValueCall(prog, e, selfType, paramTypes) {
 			return true
 		}
 		if exprReferencesSensitive(prog, mod, e.Callee, selfType, paramTypes) {
@@ -742,9 +753,9 @@ func exprReferencesSensitive(prog *sir.Program, mod *sir.Module, expr cst.Expr, 
 		if e.Multiline {
 			return false
 		}
-		for _, path := range extractInterpPaths(e.Raw) {
+		for _, path := range sir.ExtractInterpPaths(e.Raw) {
 			segs := strings.Split(path, ".")
-			if interpPathReferencesSensitive(prog, mod, segs, selfType, paramTypes) {
+			if sir.InterpPathReferencesSensitive(prog, mod, segs, selfType, paramTypes) {
 				return true
 			}
 		}
