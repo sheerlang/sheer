@@ -6,7 +6,7 @@ import "github.com/sheerlang/sheer/internal/cst"
 
 const (
 	// SchemaVersion is the versioned schema identifier for SpecGraph JSON.
-	SchemaVersion = "sheer.specgraph/v1"
+	SchemaVersion = "sheer.specgraph/v2"
 
 	// RedactedSensitiveExpr is the canonical replacement string for redacted
 	// @sensitive expressions and internals in SpecGraph JSON and Markdown.
@@ -31,35 +31,59 @@ type SpecGraph struct {
 	Diagnostics []cst.Diagnostic `json:"diagnostics,omitempty"`
 }
 
-// PackageInfo summarizes sheer.toml package metadata and layer mappings.
+// PackageInfo summarizes sheer.toml package metadata, layer rules, and dependencies.
 type PackageInfo struct {
-	Name    string          `json:"name"`
-	Version string          `json:"version"`
-	Edition string          `json:"edition"`
-	Layers  LayerConfigSpec `json:"layers"`
+	Name          string           `json:"name"`
+	CanonicalName string           `json:"canonicalName"`
+	Version       string           `json:"version"`
+	Edition       string           `json:"edition"`
+	Layered       bool             `json:"layered"`
+	Layers        []LayerSpec      `json:"layers,omitempty"`
+	Dependencies  []DependencySpec `json:"dependencies,omitempty"`
 }
 
-// LayerConfigSpec holds the configured [layers] glob patterns from sheer.toml.
-type LayerConfigSpec struct {
-	Domain   []string `json:"domain"`
-	Workflow []string `json:"workflow"`
-	Service  []string `json:"service"`
+// LayerSpec holds a single [layers.<name>] definition from sheer.toml in
+// canonical topological order.
+type LayerSpec struct {
+	Name             string   `json:"name"`
+	Paths            []string `json:"paths"`
+	DependsOn        []string `json:"dependsOn,omitempty"`
+	AllowStd         []string `json:"allowStd,omitempty"`
+	AllowDeps        []string `json:"allowDeps,omitempty"`
+	AllowEffects     []string `json:"allowEffects,omitempty"`
+	AllowEffectDecls bool     `json:"allowEffectDecls"`
+	AllowActors      bool     `json:"allowActors"`
+	AllowMain        bool     `json:"allowMain"`
+	PublicBoundary   bool     `json:"publicBoundary"`
+}
+
+// DependencySpec summarizes a declared package dependency from sheer.toml.
+type DependencySpec struct {
+	Alias         string `json:"alias"`
+	CanonicalName string `json:"canonicalName"`
+	Source        string `json:"source"`
+	Target        string `json:"target"`
+	Subdir        string `json:"subdir,omitempty"`
+	Rev           string `json:"rev,omitempty"`
+	ContentHash   string `json:"contentHash,omitempty"`
 }
 
 // ModuleSpec represents the extracted public specification of a single Sheer module.
 type ModuleSpec struct {
-	Path       string          `json:"path"`
-	Layer      string          `json:"layer"`
-	File       string          `json:"file"`
-	Doc        string          `json:"doc,omitempty"`
-	Why        string          `json:"why,omitempty"`
-	Types      []TypeSpec      `json:"types,omitempty"`
-	Consts     []ConstSpec     `json:"consts,omitempty"`
-	Interfaces []InterfaceSpec `json:"interfaces,omitempty"`
-	Effects    []EffectSpec    `json:"effects,omitempty"`
-	Actors     []ActorSpec     `json:"actors,omitempty"`
-	Functions  []FunctionSpec  `json:"functions,omitempty"`
-	Impls      []ImplSpec      `json:"impls,omitempty"`
+	Path           string          `json:"path"`
+	Package        string          `json:"package"`
+	Layer          string          `json:"layer,omitempty"`
+	PublicBoundary bool            `json:"publicBoundary,omitempty"`
+	File           string          `json:"file"`
+	Doc            string          `json:"doc,omitempty"`
+	Why            string          `json:"why,omitempty"`
+	Types          []TypeSpec      `json:"types,omitempty"`
+	Consts         []ConstSpec     `json:"consts,omitempty"`
+	Interfaces     []InterfaceSpec `json:"interfaces,omitempty"`
+	Effects        []EffectSpec    `json:"effects,omitempty"`
+	Actors         []ActorSpec     `json:"actors,omitempty"`
+	Functions      []FunctionSpec  `json:"functions,omitempty"`
+	Impls          []ImplSpec      `json:"impls,omitempty"`
 }
 
 // TypeParamSpec represents a generic type parameter or effect row parameter.

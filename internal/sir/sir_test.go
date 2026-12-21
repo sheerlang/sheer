@@ -130,6 +130,7 @@ func TestSIRDeterminismAndFullRepo(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestSIRThreeLayerArchitecture(t *testing.T) {
+	m := newTestManifest()
 	extPg := &FileInput{
 		RelPath:    "packages/ext/postgres.sheer",
 		Package:    "ext",
@@ -141,23 +142,28 @@ pub struct PgPool {}
 
 	singleCases := []struct {
 		name     string
-		layer    Layer
+		layer    string
 		src      string
 		wantCode string
 	}{
 		{
 			name:  "domain_with_expr_forbidden",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.with_expr
-pub fn bad() -> Int32 {
-    return with {} { 1 }
+import std.time.clock.{Clock}
+struct FakeClock {}
+impl Clock for FakeClock {
+    fn nowMillis(self) -> Int64 { return 0 }
+}
+pub fn bad() -> Int64 {
+    return with { Clock: FakeClock {} } { Clock.nowMillis() }
 }
 `,
 			wantCode: "SHR-LAYER-VIOLATION",
 		},
 		{
 			name:  "domain_task_scope_forbidden",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.task_scope
 pub fn bad() -> Int32 {
     return task scope { 1 }
@@ -167,7 +173,7 @@ pub fn bad() -> Int32 {
 		},
 		{
 			name:  "domain_spawn_forbidden",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.spawn_expr
 pub fn bad() {
     let _ = spawn { 1 }
@@ -177,20 +183,20 @@ pub fn bad() {
 		},
 		{
 			name:  "domain_await_forbidden",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.await_expr
-fn pureVal() -> Int32 {
-    return 1
+fn susp() -> Int32 effects { suspends } {
+    return task scope { 1 }
 }
-pub fn bad() -> Int32 {
-    return pureVal().await
+pub fn bad() -> Int32 effects { suspends } {
+    return susp().await
 }
 `,
 			wantCode: "SHR-LAYER-VIOLATION",
 		},
 		{
 			name:  "domain_effect_decl_forbidden",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.eff_decl
 pub effect Store {
     fn get() -> Int32
@@ -200,7 +206,7 @@ pub effect Store {
 		},
 		{
 			name:  "domain_actor_decl_forbidden",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.actor_decl
 pub actor Counter() {
     state n: Int32 = 0
@@ -210,7 +216,7 @@ pub actor Counter() {
 		},
 		{
 			name:  "domain_import_std_time_clock",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.imp_clock
 import std.time.clock.{Clock}
 pub fn f() -> Int32 { return 1 }
@@ -219,7 +225,7 @@ pub fn f() -> Int32 { return 1 }
 		},
 		{
 			name:  "domain_import_std_random",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.imp_random
 import std.random.{Random}
 pub fn f() -> Int32 { return 1 }
@@ -228,7 +234,7 @@ pub fn f() -> Int32 { return 1 }
 		},
 		{
 			name:  "domain_import_std_os_env",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.imp_env
 import std.os.env.{Env}
 pub fn f() -> Int32 { return 1 }
@@ -237,7 +243,7 @@ pub fn f() -> Int32 { return 1 }
 		},
 		{
 			name:  "domain_import_std_os_io",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.imp_io
 import std.os.io.{Stdio}
 pub fn f() -> Int32 { return 1 }
@@ -246,7 +252,7 @@ pub fn f() -> Int32 { return 1 }
 		},
 		{
 			name:  "domain_import_std_os_fs",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.imp_fs
 import std.os.fs.{Fs}
 pub fn f() -> Int32 { return 1 }
@@ -255,7 +261,7 @@ pub fn f() -> Int32 { return 1 }
 		},
 		{
 			name:  "domain_import_std_os_net",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.imp_net
 import std.os.net.{Net}
 pub fn f() -> Int32 { return 1 }
@@ -264,7 +270,7 @@ pub fn f() -> Int32 { return 1 }
 		},
 		{
 			name:  "domain_import_ext_postgres",
-			layer: LayerDomain,
+			layer: "domain",
 			src: `module test.dom.imp_ext
 import ext.postgres.{PgPool}
 pub fn f() -> Int32 { return 1 }
@@ -273,7 +279,7 @@ pub fn f() -> Int32 { return 1 }
 		},
 		{
 			name:  "workflow_import_std_os_env",
-			layer: LayerWorkflow,
+			layer: "workflow",
 			src: `module test.wf.imp_env
 import std.os.env.{Env}
 pub fn f() -> Int32 { return 1 }
@@ -282,7 +288,7 @@ pub fn f() -> Int32 { return 1 }
 		},
 		{
 			name:  "workflow_import_std_os_fs",
-			layer: LayerWorkflow,
+			layer: "workflow",
 			src: `module test.wf.imp_fs
 import std.os.fs.{Fs}
 pub fn f() -> Int32 { return 1 }
@@ -291,7 +297,7 @@ pub fn f() -> Int32 { return 1 }
 		},
 		{
 			name:  "workflow_import_std_os_net",
-			layer: LayerWorkflow,
+			layer: "workflow",
 			src: `module test.wf.imp_net
 import std.os.net.{Net}
 pub fn f() -> Int32 { return 1 }
@@ -300,7 +306,7 @@ pub fn f() -> Int32 { return 1 }
 		},
 		{
 			name:  "workflow_import_std_net_http",
-			layer: LayerWorkflow,
+			layer: "workflow",
 			src: `module test.wf.imp_http
 import std.net.http.{Http}
 pub fn f() -> Int32 { return 1 }
@@ -309,7 +315,7 @@ pub fn f() -> Int32 { return 1 }
 		},
 		{
 			name:  "workflow_import_ext_postgres",
-			layer: LayerWorkflow,
+			layer: "workflow",
 			src: `module test.wf.imp_ext
 import ext.postgres.{PgPool}
 pub fn f() -> Int32 { return 1 }
@@ -318,7 +324,7 @@ pub fn f() -> Int32 { return 1 }
 		},
 		{
 			name:  "workflow_pub_fn_main_forbidden",
-			layer: LayerWorkflow,
+			layer: "workflow",
 			src: `module test.wf.main_fn
 pub fn main() {
 }
@@ -329,7 +335,10 @@ pub fn main() {
 
 	for _, tc := range singleCases {
 		t.Run(tc.name, func(t *testing.T) {
-			prog := CheckSingleSource(tc.name+".sheer", tc.src, tc.layer, false, CheckOptions{
+			prog := CheckFiles(m, []*FileInput{{
+				RelPath: "src/" + tc.layer + "/" + tc.name + ".sheer",
+				Source:  tc.src,
+			}}, CheckOptions{
 				ExternalInputs: []*FileInput{extPg},
 			})
 			assertHasDiagCode(t, prog, tc.wantCode)
@@ -340,21 +349,19 @@ pub fn main() {
 		inputs := []*FileInput{
 			{
 				RelPath: "src/workflow/wf.sheer",
-				Layer:   LayerWorkflow,
 				Source: `module app.workflow.wf
 pub fn helper() -> Int32 { return 1 }
 `,
 			},
 			{
 				RelPath: "src/domain/dom.sheer",
-				Layer:   LayerDomain,
 				Source: `module app.domain.dom
 import app.workflow.wf.{helper}
 pub fn bad() -> Int32 { return helper() }
 `,
 			},
 		}
-		prog := CheckFiles(nil, inputs, CheckOptions{})
+		prog := CheckFiles(m, inputs, CheckOptions{})
 		assertHasDiagCode(t, prog, "SHR-LAYER-VIOLATION")
 	})
 
@@ -362,21 +369,19 @@ pub fn bad() -> Int32 { return helper() }
 		inputs := []*FileInput{
 			{
 				RelPath: "src/service/svc.sheer",
-				Layer:   LayerService,
 				Source: `module app.service.svc
 pub fn helper() -> Int32 { return 1 }
 `,
 			},
 			{
 				RelPath: "src/workflow/wf.sheer",
-				Layer:   LayerWorkflow,
 				Source: `module app.workflow.wf
 import app.service.svc.{helper}
 pub fn bad() -> Int32 { return helper() }
 `,
 			},
 		}
-		prog := CheckFiles(nil, inputs, CheckOptions{})
+		prog := CheckFiles(m, inputs, CheckOptions{})
 		assertHasDiagCode(t, prog, "SHR-LAYER-VIOLATION")
 	})
 
@@ -384,7 +389,6 @@ pub fn bad() -> Int32 { return helper() }
 		inputs := []*FileInput{
 			{
 				RelPath:    "src/workflow/mock_test.sheer",
-				Layer:      LayerWorkflow,
 				IsTestFile: true,
 				Source: `module app.workflow.mock_test
 pub fn fakeValue() -> Int32 { return 42 }
@@ -392,26 +396,17 @@ pub fn fakeValue() -> Int32 { return 42 }
 			},
 			{
 				RelPath: "src/workflow/prod.sheer",
-				Layer:   LayerWorkflow,
 				Source: `module app.workflow.prod
 import app.workflow.mock_test.{fakeValue}
 pub fn bad() -> Int32 { return fakeValue() }
 `,
 			},
 		}
-		prog := CheckFiles(nil, inputs, CheckOptions{})
+		prog := CheckFiles(m, inputs, CheckOptions{})
 		assertHasDiagCode(t, prog, "SHR-LAYER-TEST-IMPORT")
 	})
 
 	t.Run("manifest_unclassified_file", func(t *testing.T) {
-		manifest := &Manifest{
-			PackageName: "demo",
-			Layers: LayerConfig{
-				Domain:   []string{"src/domain/**"},
-				Workflow: []string{"src/workflow/**"},
-				Service:  []string{"src/service/**"},
-			},
-		}
 		inputs := []*FileInput{
 			{
 				RelPath: "orphan/stray.sheer",
@@ -420,18 +415,27 @@ pub fn f() -> Int32 { return 1 }
 `,
 			},
 		}
-		prog := CheckFiles(manifest, inputs, CheckOptions{})
+		prog := CheckFiles(m, inputs, CheckOptions{})
 		assertHasDiagCode(t, prog, "SHR-MANIFEST-LAYER")
 	})
 
 	t.Run("manifest_overlapping_layer_globs", func(t *testing.T) {
-		manifest := &Manifest{
-			PackageName: "demo",
-			Layers: LayerConfig{
-				Domain:   []string{"src/domain/**", "src/shared/**"},
-				Workflow: []string{"src/workflow/**", "src/shared/**"},
-				Service:  []string{"src/service/**"},
-			},
+		manifest, mDiags := ParseManifest("sheer.toml", `[package]
+name = "demo"
+
+[layers.domain]
+paths = ["src/domain/**", "src/shared/**"]
+
+[layers.workflow]
+paths = ["src/workflow/**", "src/shared/**"]
+depends_on = ["domain"]
+
+[layers.service]
+paths = ["src/service/**"]
+depends_on = ["domain", "workflow"]
+`)
+		if len(mDiags) > 0 {
+			t.Fatalf("ParseManifest failed: %v", mDiags)
 		}
 		inputs := []*FileInput{
 			{
@@ -453,13 +457,13 @@ pub fn f() -> Int32 { return 1 }
 func TestSIRMVSDisjointMutAndCapture(t *testing.T) {
 	negCases := []struct {
 		name     string
-		layer    Layer
+		layer    string
 		src      string
 		wantCode string
 	}{
 		{
 			name:  "swap_same_var_mut_alias",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs.swap_same
 pub struct Acc {
     pub bal: Int32,
@@ -478,7 +482,7 @@ pub fn bad() {
 		},
 		{
 			name:  "mut_parent_and_child_field_alias",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs.parent_child
 pub struct Inner {
     pub n: Int32,
@@ -499,7 +503,7 @@ pub fn bad() -> Int32 {
 		},
 		{
 			name:  "mut_child_field_and_parent_alias",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs.child_parent
 pub struct Inner {
     pub n: Int32,
@@ -520,7 +524,7 @@ pub fn bad() -> Int32 {
 		},
 		{
 			name:  "mut_self_receiver_aliases_arg",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs.recv_alias
 pub struct Bag {
     pub count: Int32,
@@ -537,7 +541,7 @@ pub fn bad() {
 		},
 		{
 			name:  "pass_immutable_let_to_mut_param",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs.imm_param
 fn inc(mut x: Int32) {
     x += 1
@@ -551,7 +555,7 @@ pub fn bad() {
 		},
 		{
 			name:  "call_mut_self_on_immutable_list",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs.imm_list_push
 pub fn bad() {
     let items: List<Int32> = [1, 2]
@@ -562,7 +566,7 @@ pub fn bad() {
 		},
 		{
 			name:  "mutate_immutable_let_binding",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs.imm_assign
 pub fn bad() -> Int32 {
     let x = 1
@@ -574,7 +578,7 @@ pub fn bad() -> Int32 {
 		},
 		{
 			name:  "call_mut_arg_for_non_mut_param",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs.extra_mut_arg
 fn f(a: Int32, b: Int32) -> Int32 {
     return a + b
@@ -588,7 +592,7 @@ pub fn bad() -> Int32 {
 		},
 		{
 			name:  "call_non_mut_arg_for_mut_param",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs.missing_mut_arg
 fn f(mut a: Int32, b: Int32) -> Int32 {
     a += b
@@ -603,7 +607,7 @@ pub fn bad() -> Int32 {
 		},
 		{
 			name:  "capture_let_mut_in_closure",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs.cap_closure
 fn run(f: fn() -> Int32) -> Int32 {
     return f()
@@ -617,7 +621,7 @@ pub fn bad() -> Int32 {
 		},
 		{
 			name:  "capture_let_mut_in_spawn",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.mvs.cap_spawn
 pub fn bad() -> Int32
     effects { suspends }
@@ -633,7 +637,7 @@ pub fn bad() -> Int32
 		},
 		{
 			name:  "capture_mut_param_in_closure",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs.cap_mut_param_closure
 fn run(f: fn() -> Int32) -> Int32 {
     return f()
@@ -646,7 +650,7 @@ pub fn bad(mut count: Int32) -> Int32 {
 		},
 		{
 			name:  "capture_mut_param_in_spawn",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.mvs.cap_mut_param_spawn
 pub fn bad(mut count: Int32) -> Int32
     effects { suspends }
@@ -685,7 +689,7 @@ pub fn ok() -> Int32 {
     return x.a + x.b
 }
 `
-		prog := CheckSingleSource("sibling_ok.sheer", src, LayerDomain, false, CheckOptions{})
+		prog := CheckSingleSource("sibling_ok.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 
@@ -709,7 +713,7 @@ pub fn ok() -> Int32
     return a + b
 }
 `
-		prog := CheckSingleSource("snap_ok.sheer", src, LayerWorkflow, false, CheckOptions{})
+		prog := CheckSingleSource("snap_ok.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 }
@@ -846,7 +850,7 @@ pub fn bad() -> Int32
 
 	for _, tc := range negCases {
 		t.Run(tc.name, func(t *testing.T) {
-			prog := CheckSingleSource(tc.name+".sheer", tc.src, LayerWorkflow, false, CheckOptions{})
+			prog := CheckSingleSource(tc.name+".sheer", tc.src, "", false, CheckOptions{})
 			assertHasDiagCode(t, prog, "SHR-TASK-ESCAPE")
 		})
 	}
@@ -868,7 +872,7 @@ pub fn sumTwo() -> Int32
     }
 }
 `
-		prog := CheckSingleSource("scoped_ok.sheer", src, LayerWorkflow, false, CheckOptions{})
+		prog := CheckSingleSource("scoped_ok.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 }
@@ -880,14 +884,14 @@ pub fn sumTwo() -> Int32
 func TestSIREffectsWithUsesDerivedShadowSealed(t *testing.T) {
 	negCases := []struct {
 		name     string
-		layer    Layer
+		layer    string
 		isTest   bool
 		src      string
 		wantCode string
 	}{
 		{
 			name:  "missing_await_on_suspending_call",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.await_missing
 pub effect Gateway {
     fn fetch() -> Int32
@@ -903,7 +907,7 @@ pub fn bad() -> Int32
 		},
 		{
 			name:  "extra_await_on_pure_call",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.await_extra_call
 fn pureFn() -> Int32 { return 7 }
 pub fn bad() -> Int32
@@ -916,7 +920,7 @@ pub fn bad() -> Int32
 		},
 		{
 			name:  "extra_await_on_pure_call_with_awaited_arg",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.await_extra_wrapped_arg
 pub effect Gateway {
     fn fetch() -> Int32
@@ -933,7 +937,7 @@ pub fn bad() -> Int32
 		},
 		{
 			name:  "extra_await_on_non_task_value",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.await_extra_val
 pub fn bad(x: Int32) -> Int32
     effects { suspends }
@@ -945,7 +949,7 @@ pub fn bad(x: Int32) -> Int32
 		},
 		{
 			name:  "with_non_impl_handler",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.no_impl
 pub effect Db {
     fn ping() -> Bool
@@ -961,7 +965,7 @@ pub fn bad() -> Bool {
 		},
 		{
 			name:  "blind_shadow_active_fn_effect_without_why",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.shadow_fn
 import std.time.clock.{Clock}
 struct FakeClock {}
@@ -980,7 +984,7 @@ pub fn bad() -> Int64
 		},
 		{
 			name:  "blind_shadow_nested_with_without_why",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.shadow_nested
 import std.time.clock.{Clock}
 struct ClockA {}
@@ -1003,7 +1007,7 @@ pub fn bad() -> Int64 {
 		},
 		{
 			name:  "inner_with_does_not_erase_uses_tx",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.uses_tx_not_erased
 pub effect Db {
     fn commit() -> Result<Unit, String>
@@ -1027,7 +1031,7 @@ pub fn bad(tx: Db) -> Result<Unit, String>
 		},
 		{
 			name:  "inner_with_does_not_erase_uses_src_direct",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.uses_src_not_erased
 pub effect Db {
     fn load() -> Result<Int32, String>
@@ -1051,7 +1055,7 @@ pub fn bad(src: Db) -> Result<Int32, String>
 		},
 		{
 			name:  "inner_with_does_not_erase_uses_src_rebound",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.uses_src_rebound
 pub effect Db {
     fn load() -> Result<Int32, String>
@@ -1077,7 +1081,7 @@ pub fn bad(src: Db) -> Result<Int32, String>
 		},
 		{
 			name:  "derived_handle_let_mut_forbidden",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.derived_mut
 pub effect Db {
     fn beginTx() -> Result<Db, String>
@@ -1096,7 +1100,7 @@ pub fn bad() -> Result<Unit, String>
 		},
 		{
 			name:  "derived_handle_escape_return",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.derived_escape_ret
 pub effect Db {
     fn beginTx() -> Result<Db, String>
@@ -1113,7 +1117,7 @@ pub fn bad() -> Result<Db, String>
 		},
 		{
 			name:  "derived_handle_escape_closure_capture",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.derived_escape_closure
 pub effect Db {
     fn beginTx() -> Result<Db, String>
@@ -1133,7 +1137,7 @@ pub fn bad() -> Result<Unit, String>
 		},
 		{
 			name:  "sealed_shadow_prod_even_with_why",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.sealed_shadow
 @sealed
 pub effect Auth {
@@ -1155,7 +1159,7 @@ pub fn bad() -> Bool
 		},
 		{
 			name:  "row_poly_suspends_closure_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.row_suspends
 pub effect Gateway {
     fn checkHealth() -> Bool
@@ -1176,7 +1180,7 @@ pub fn bad() -> Bool
 		},
 		{
 			name:  "main_unhandled_db",
-			layer: LayerService,
+			layer: "",
 			src: `module test.eff.main_db
 pub effect Db {
     fn ping() -> Bool
@@ -1191,7 +1195,7 @@ pub fn main()
 		},
 		{
 			name:  "main_unhandled_http",
-			layer: LayerService,
+			layer: "",
 			src: `module test.eff.main_http
 import std.net.http.{Http, HttpResponse}
 pub fn main() -> Result<Unit, String>
@@ -1207,7 +1211,7 @@ pub fn main() -> Result<Unit, String>
 		},
 		{
 			name:  "non_test_undeclared_clock",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.eff.undeclared_clock
 import std.time.clock.{Clock}
 pub fn bad() -> Int64 {
@@ -1218,7 +1222,7 @@ pub fn bad() -> Int64 {
 		},
 		{
 			name:   "test_fn_unmocked_clock_rejected",
-			layer:  LayerWorkflow,
+			layer:  "",
 			isTest: true,
 			src: `module test.eff.test_unmocked_clock
 import std.time.clock.{Clock}
@@ -1232,7 +1236,7 @@ fn bad() {
 		},
 		{
 			name:   "test_fn_declared_env_effect_rejected",
-			layer:  LayerService,
+			layer:  "",
 			isTest: true,
 			src: `module test.eff.test_declared_env
 import std.os.env.{Env}
@@ -1258,7 +1262,7 @@ fn bad2()
 		inputs := []*FileInput{
 			{
 				RelPath: "src/workflow/auth.sheer",
-				Layer:   LayerWorkflow,
+				Layer:   "",
 				Source: `module app.workflow.auth
 @sealed
 pub effect Auth {
@@ -1268,7 +1272,7 @@ pub effect Auth {
 			},
 			{
 				RelPath: "src/workflow/forge.sheer",
-				Layer:   LayerWorkflow,
+				Layer:   "",
 				Source: `module app.workflow.forge
 import app.workflow.auth.{Auth}
 struct Fake {}
@@ -1286,7 +1290,7 @@ impl Auth for Fake {
 		inputs := []*FileInput{
 			{
 				RelPath: "src/workflow/auth.sheer",
-				Layer:   LayerWorkflow,
+				Layer:   "",
 				Source: `module app.workflow.auth
 @sealed
 pub effect Auth {
@@ -1301,7 +1305,7 @@ pub fn requireAuth() -> Bool
 			},
 			{
 				RelPath:    "src/workflow/auth_test.sheer",
-				Layer:      LayerWorkflow,
+				Layer:      "",
 				IsTestFile: true,
 				Source: `module app.workflow.auth_test
 import app.workflow.auth.{Auth, requireAuth}
@@ -1340,7 +1344,7 @@ pub fn ok() -> Int64
     }
 }
 `
-		prog := CheckSingleSource("shadow_why_ok.sheer", src, LayerWorkflow, false, CheckOptions{})
+		prog := CheckSingleSource("shadow_why_ok.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 
@@ -1367,7 +1371,7 @@ pub fn ok() -> Bool
     }
 }
 `
-		prog := CheckSingleSource("decorator_ok.sheer", src, LayerWorkflow, false, CheckOptions{})
+		prog := CheckSingleSource("decorator_ok.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 
@@ -1391,7 +1395,7 @@ pub fn ok() -> Result<Unit, String>
     return tx.commit().await
 }
 `
-		prog := CheckSingleSource("derived_rebind_ok.sheer", src, LayerWorkflow, false, CheckOptions{})
+		prog := CheckSingleSource("derived_rebind_ok.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 
@@ -1409,7 +1413,7 @@ pub fn ok() -> Int64
     return measureSync(() => Clock.nowMillis())
 }
 `
-		prog := CheckSingleSource("row_sync_ok.sheer", src, LayerWorkflow, false, CheckOptions{})
+		prog := CheckSingleSource("row_sync_ok.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 
@@ -1426,7 +1430,7 @@ pub fn ok() -> Int32
     return pureWrap(Gateway.fetch().await)
 }
 `
-		prog := CheckSingleSource("pure_call_awaited_arg_ok.sheer", src, LayerWorkflow, false, CheckOptions{})
+		prog := CheckSingleSource("pure_call_awaited_arg_ok.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 
@@ -1447,7 +1451,7 @@ pub fn main()
     Stdio.println("ok")
 }
 `
-		prog := CheckSingleSource("main_roots_ok.sheer", src, LayerService, false, CheckOptions{})
+		prog := CheckSingleSource("main_roots_ok.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 }
@@ -1611,7 +1615,7 @@ pub fn bad(c: Counter) -> Int32
 
 	for _, tc := range negCases {
 		t.Run(tc.name, func(t *testing.T) {
-			prog := CheckSingleSource(tc.name+".sheer", tc.src, LayerWorkflow, false, CheckOptions{})
+			prog := CheckSingleSource(tc.name+".sheer", tc.src, "", false, CheckOptions{})
 			assertHasDiagCode(t, prog, tc.wantCode)
 		})
 	}
@@ -1652,7 +1656,7 @@ pub fn run(s: Stock) -> Bool
     return s.tryTakeTwice()
 }
 `
-		prog := CheckSingleSource("actor_valid.sheer", src, LayerWorkflow, false, CheckOptions{})
+		prog := CheckSingleSource("actor_valid.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 }
@@ -1664,13 +1668,13 @@ pub fn run(s: Stock) -> Bool
 func TestSIRTypesGenericsVisibilityContractsMatchReturns(t *testing.T) {
 	negCases := []struct {
 		name     string
-		layer    Layer
+		layer    string
 		src      string
 		wantCode string
 	}{
 		{
 			name:  "eq_annotated_map_float64_key",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.map_f64
 pub fn bad() {
     let m: Map<Float64, Int32> = Map.new()
@@ -1681,7 +1685,7 @@ pub fn bad() {
 		},
 		{
 			name:  "eq_annotated_set_float64",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.set_f64
 pub fn bad() {
     let s: Set<Float64> = Set.new()
@@ -1692,7 +1696,7 @@ pub fn bad() {
 		},
 		{
 			name:  "eq_annotated_map_struct_with_float",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.map_struct_f64
 pub struct Metric {
     pub score: Float64,
@@ -1706,7 +1710,7 @@ pub fn bad() {
 		},
 		{
 			name:  "eq_inferred_map_float64_key",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.infer_map_f64
 pub fn bad() {
     let mut m = Map.new()
@@ -1717,7 +1721,7 @@ pub fn bad() {
 		},
 		{
 			name:  "eq_inferred_set_float64",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.infer_set_f64
 pub fn bad() {
     let mut s = Set.new()
@@ -1728,7 +1732,7 @@ pub fn bad() {
 		},
 		{
 			name:  "eq_inferred_map_struct_with_float",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.infer_map_struct_f64
 pub struct Point {
     pub x: Float64,
@@ -1743,7 +1747,7 @@ pub fn bad() {
 		},
 		{
 			name:  "generic_bound_violation",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.bound
 pub interface Codec {
     fn encode(self) -> String
@@ -1761,7 +1765,7 @@ pub fn bad() -> String {
 		},
 		{
 			name:  "call_label_wrong_name",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.label_name
 fn transfer(mut from: Int32, mut to: Int32, amount: Int32) {
     from -= amount
@@ -1777,7 +1781,7 @@ pub fn bad() {
 		},
 		{
 			name:  "call_label_wrong_order",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.label_order
 fn transfer(mut from: Int32, mut to: Int32, amount: Int32) {
     from -= amount
@@ -1793,7 +1797,7 @@ pub fn bad() {
 		},
 		{
 			name:  "match_non_exhaustive_enum",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.match_enum
 pub enum Light {
     Red,
@@ -1811,7 +1815,7 @@ pub fn bad(l: Light) -> Int32 {
 		},
 		{
 			name:  "match_non_exhaustive_option",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.match_opt
 pub fn bad(o: Option<Int32>) -> Int32 {
     return match o {
@@ -1823,7 +1827,7 @@ pub fn bad(o: Option<Int32>) -> Int32 {
 		},
 		{
 			name:  "match_non_exhaustive_result",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.match_res
 pub fn bad(r: Result<Int32, String>) -> Int32 {
     return match r {
@@ -1835,7 +1839,7 @@ pub fn bad(r: Result<Int32, String>) -> Int32 {
 		},
 		{
 			name:  "match_non_exhaustive_bool",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.match_bool
 pub fn bad(b: Bool) -> Int32 {
     return match b {
@@ -1847,7 +1851,7 @@ pub fn bad(b: Bool) -> Int32 {
 		},
 		{
 			name:  "match_non_exhaustive_int32",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.match_int
 pub fn bad(n: Int32) -> Int32 {
     return match n {
@@ -1860,7 +1864,7 @@ pub fn bad(n: Int32) -> Int32 {
 		},
 		{
 			name:  "missing_return_non_unit_fn",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.missing_ret
 pub fn bad(flag: Bool) -> Int32 {
     if flag {
@@ -1872,7 +1876,7 @@ pub fn bad(flag: Bool) -> Int32 {
 		},
 		{
 			name:  "old_in_requires",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.old_req
 pub fn bad(mut x: Int32)
     requires old(x) >= 0
@@ -1884,7 +1888,7 @@ pub fn bad(mut x: Int32)
 		},
 		{
 			name:  "old_in_fn_body",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.old_body
 pub fn bad(x: Int32) -> Int32 {
     return old(x)
@@ -1894,7 +1898,7 @@ pub fn bad(x: Int32) -> Int32 {
 		},
 		{
 			name:  "impure_requires",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.t.impure_req
 import std.time.clock.{Clock}
 pub fn bad(x: Int64) -> Int64
@@ -1908,7 +1912,7 @@ pub fn bad(x: Int64) -> Int64
 		},
 		{
 			name:  "impure_ensures",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.t.impure_ens
 import std.time.clock.{Clock}
 pub fn bad(x: Int64) -> Int64
@@ -1922,7 +1926,7 @@ pub fn bad(x: Int64) -> Int64
 		},
 		{
 			name:  "impure_actor_invariant",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.t.impure_actor_inv
 import std.time.clock.{Clock}
 pub actor Watch() {
@@ -1934,7 +1938,7 @@ pub actor Watch() {
 		},
 		{
 			name:  "impure_loop_invariant",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.t.impure_loop_inv
 import std.time.clock.{Clock}
 pub fn bad()
@@ -1953,7 +1957,7 @@ pub fn bad()
 		},
 		{
 			name:  "impure_where_refinement",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.t.impure_where
 import std.time.clock.{Clock}
 pub type PastTime(Int64) where value <= Clock.nowMillis()
@@ -1962,7 +1966,7 @@ pub type PastTime(Int64) where value <= Clock.nowMillis()
 		},
 		{
 			name:  "impure_assert",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.t.impure_assert
 import std.time.clock.{Clock}
 pub fn bad()
@@ -1975,7 +1979,7 @@ pub fn bad()
 		},
 		{
 			name:  "non_bool_requires",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.non_bool_req
 pub fn bad(x: Int32) -> Int32
     requires x + 1
@@ -1987,7 +1991,7 @@ pub fn bad(x: Int32) -> Int32
 		},
 		{
 			name:  "non_bool_assert",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.non_bool_assert
 pub fn bad(x: Int32) {
     assert x
@@ -1997,7 +2001,7 @@ pub fn bad(x: Int32) {
 		},
 		{
 			name:  "non_bool_if_condition",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.non_bool_if
 pub fn bad(x: Int32) -> Int32 {
     if x {
@@ -2010,7 +2014,7 @@ pub fn bad(x: Int32) -> Int32 {
 		},
 		{
 			name:  "non_integer_decreases",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.non_int_dec
 pub fn bad() {
     let mut i = 0
@@ -2026,7 +2030,7 @@ pub fn bad() {
 		},
 		{
 			name:  "undefined_var_in_string_interpolation",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.t.interp_undef
 pub fn bad() -> String {
     return "hello ${missing}"
@@ -2047,7 +2051,7 @@ pub fn bad() -> String {
 		inputs := []*FileInput{
 			{
 				RelPath: "src/domain/secret.sheer",
-				Layer:   LayerDomain,
+				Layer:   "",
 				Source: `module app.domain.secret
 pub struct SecretBox {
     pub label: String,
@@ -2060,7 +2064,7 @@ pub fn makeBox() -> SecretBox {
 			},
 			{
 				RelPath: "src/domain/caller.sheer",
-				Layer:   LayerDomain,
+				Layer:   "",
 				Source: `module app.domain.caller
 import app.domain.secret.{SecretBox, makeBox}
 pub fn bad() -> Int32 {
@@ -2078,7 +2082,7 @@ pub fn bad() -> Int32 {
 		inputs := []*FileInput{
 			{
 				RelPath: "src/domain/secret.sheer",
-				Layer:   LayerDomain,
+				Layer:   "",
 				Source: `module app.domain.secret
 pub struct SecretBox {
     pub label: String,
@@ -2088,7 +2092,7 @@ pub struct SecretBox {
 			},
 			{
 				RelPath: "src/domain/caller.sheer",
-				Layer:   LayerDomain,
+				Layer:   "",
 				Source: `module app.domain.caller
 import app.domain.secret.{SecretBox}
 pub fn bad() -> SecretBox {
@@ -2130,7 +2134,7 @@ pub fn ok(o: Option<Int32>, b: Bool) -> String {
     return renderTagged(prefix: "${n}-${suffix}", item: Tag { text: "ok" })
 }
 `
-		prog := CheckSingleSource("pos_ok.sheer", src, LayerDomain, false, CheckOptions{})
+		prog := CheckSingleSource("pos_ok.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 }
@@ -2142,14 +2146,14 @@ pub fn ok(o: Option<Int32>, b: Bool) -> String {
 func TestSIRPhase2AuditWave2Regressions(t *testing.T) {
 	singleNeg := []struct {
 		name     string
-		layer    Layer
+		layer    string
 		src      string
 		wantCode string
 	}{
 		// --- P0-1: Directional Function-Type Effect Subtyping, Joins & Nested Row Vars ---
 		{
 			name:  "p0_1_let_effectful_closure_to_pure_fn_type",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p0_1_let
 import std.os.io.{Stdio}
 pub fn bad() {
@@ -2161,7 +2165,7 @@ pub fn bad() {
 		},
 		{
 			name:  "p0_1_struct_field_effectful_closure",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p0_1_struct
 import std.os.io.{Stdio}
 pub struct Cb {
@@ -2176,7 +2180,7 @@ pub fn bad() {
 		},
 		{
 			name:  "p0_1_return_effectful_closure",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p0_1_ret
 import std.os.io.{Stdio}
 pub fn mk() -> fn() -> Unit {
@@ -2187,7 +2191,7 @@ pub fn mk() -> fn() -> Unit {
 		},
 		{
 			name:  "p0_1_return_mode_b_closure",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_1_ret_mode_b
 pub effect Db {
     fn q() -> Int32
@@ -2200,7 +2204,7 @@ pub fn mk2(src: Db) -> fn() -> Int32 {
 		},
 		{
 			name:  "p0_1_assign_effectful_closure",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p0_1_assign
 import std.os.io.{Stdio}
 pub fn bad() {
@@ -2213,7 +2217,7 @@ pub fn bad() {
 		},
 		{
 			name:  "p0_1_closure_value_call_effectful_arg",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p0_1_closure_call
 import std.os.io.{Stdio}
 pub fn bad() {
@@ -2225,7 +2229,7 @@ pub fn bad() {
 		},
 		{
 			name:  "p0_1_variant_ok_effectful_closure",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p0_1_variant
 import std.os.io.{Stdio}
 pub fn bad() -> Result<fn() -> Unit, String> {
@@ -2236,7 +2240,7 @@ pub fn bad() -> Result<fn() -> Unit, String> {
 		},
 		{
 			name:  "p0_1_list_lit_effectful_closure",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p0_1_list
 import std.os.io.{Stdio}
 pub fn bad() {
@@ -2249,7 +2253,7 @@ pub fn bad() {
 		},
 		{
 			name:  "p0_1_if_join_effectful_closure",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p0_1_if_join
 import std.os.io.{Stdio}
 pub fn bad(c: Bool) {
@@ -2261,7 +2265,7 @@ pub fn bad(c: Bool) {
 		},
 		{
 			name:  "p0_1_match_join_effectful_closure",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p0_1_match_join
 import std.os.io.{Stdio}
 pub fn bad(c: Bool) {
@@ -2276,7 +2280,7 @@ pub fn bad(c: Bool) {
 		},
 		{
 			name:  "p0_1_nested_row_var_list_binds_stdio",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p0_1_nested_rv
 import std.os.io.{Stdio}
 fn runAll<effects E>(fs: List<fn() -> Unit effects { E }>)
@@ -2294,7 +2298,7 @@ pub fn pure() {
 		},
 		{
 			name:  "p0_1_contravariant_param_rejects_narrower_callback",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p0_1_contra
 import std.os.io.{Stdio}
 pub fn bad() {
@@ -2306,7 +2310,7 @@ pub fn bad() {
 		},
 		{
 			name:  "p0_1_unbound_row_var_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_1_unbound_rv
 fn phantom<effects E>()
     effects { E }
@@ -2322,7 +2326,7 @@ pub fn bad() {
 		// --- P0-3, P0-4, P0-5: Provenance, Binding IDs & Complete Derived-Handle Tracking ---
 		{
 			name:  "p0_3_mode_b_if_join_requires_both_uses",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_3_if_join
 pub effect Db {
     fn q() -> Int32
@@ -2340,7 +2344,7 @@ pub fn bad(c: Bool, a: Db, b: Db) -> Int32 {
 		},
 		{
 			name:  "p0_3_generic_id_on_mode_b_handle",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_3_id
 pub effect Db {
     fn q() -> Int32
@@ -2359,7 +2363,7 @@ pub fn bad(a: Db) -> Int32
 		},
 		{
 			name:  "p0_3_struct_and_list_holding_mode_b_handle",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_3_comp
 pub effect Db {
     fn q() -> Int32
@@ -2376,7 +2380,7 @@ pub fn bad(a: Db) {
 		},
 		{
 			name:  "p0_4_shadow_mode_b_param_a_with_b",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_4_shadow
 pub effect Db {
     fn q() -> Int32
@@ -2392,7 +2396,7 @@ pub fn bad(a: Db, b: Db) -> Int32
 		},
 		{
 			name:  "p0_4_use_param_tx_before_local_derived_tx",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_4_derived_shadow
 pub effect Db {
     fn begin() -> Db
@@ -2410,7 +2414,7 @@ pub fn bad(tx: Db) -> Int32
 		},
 		{
 			name:  "p0_5_derived_result_let_mut",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_5_res_mut
 pub effect Db {
     fn begin() -> Result<Db, String>
@@ -2430,7 +2434,7 @@ pub fn bad() -> Int32
 		},
 		{
 			name:  "p0_5_derived_result_capture_in_closure",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_5_res_cap
 pub effect Db {
     fn begin() -> Result<Db, String>
@@ -2451,7 +2455,7 @@ pub fn bad() -> Int32
 		},
 		{
 			name:  "p0_5_derived_escape_from_with",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_5_with_escape
 pub effect Db {
     fn begin() -> Result<Db, String>
@@ -2484,7 +2488,7 @@ pub fn bad() -> Int32 {
 		// --- P0-6: @sealed & Blind Shadowing via Mode B Param ---
 		{
 			name:  "p0_6_mode_b_param_cannot_shadow_sealed_auth",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_6_sealed_mode_b
 @sealed
 pub effect Auth {
@@ -2502,7 +2506,7 @@ pub fn bad(other: Auth) -> Bool
 		},
 		{
 			name:  "p0_6_mode_b_param_cannot_blind_shadow_active_effect",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_6_shadow_mode_b
 pub effect Db {
     fn q() -> Int32
@@ -2521,7 +2525,7 @@ pub fn bad(other: Db) -> Int32
 		// --- P0-8 & P1-6: Task<T> Non-Escape ---
 		{
 			name:  "p0_8_unannotated_list_mutated_with_task_outside_scope",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_8_list_infer
 pub fn bad()
     effects { suspends }
@@ -2537,7 +2541,7 @@ pub fn bad()
 		},
 		{
 			name:  "p0_8_unannotated_option_assigned_task_across_scope",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_8_opt_assign
 pub fn bad()
     effects { suspends }
@@ -2553,7 +2557,7 @@ pub fn bad()
 		},
 		{
 			name:  "p0_8_nested_task_scope_mutation_escape",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_8_nested_scope
 pub fn bad()
     effects { suspends }
@@ -2571,7 +2575,7 @@ pub fn bad()
 		},
 		{
 			name:  "p1_6_task_passed_to_closure_value",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p1_6_closure_task
 pub fn bad()
     effects { suspends }
@@ -2587,7 +2591,7 @@ pub fn bad()
 		},
 		{
 			name:  "p1_6_task_passed_to_actor_ctor",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p1_6_actor_ctor_task
 pub actor Holder<T>(v: T) {
     state n: Int32 = 0
@@ -2607,7 +2611,7 @@ pub fn bad()
 		// --- P0-9: Generic Receiver Unification & Specialized impl ---
 		{
 			name:  "p0_9_specialized_receiver_rejects_wrong_type_arg",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p0_9_spec_recv
 pub struct Box<T> {
     pub v: T,
@@ -2624,7 +2628,7 @@ pub fn bad() -> Int32 {
 		},
 		{
 			name:  "p0_9_specialized_interface_impl_rejects_wrong_type_arg",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p0_9_spec_impl
 pub interface Show {
     fn show(self) -> String
@@ -2648,7 +2652,7 @@ pub fn bad() -> String {
 		// --- P0-10 & P1-7: Recursive Nested match Exhaustiveness + Bare Uppercase Variant ---
 		{
 			name:  "p0_10_nested_result_bool_incomplete",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p0_10_res_bool
 pub fn bad(r: Result<Bool, String>) -> Int32 {
     return match r {
@@ -2661,7 +2665,7 @@ pub fn bad(r: Result<Bool, String>) -> Int32 {
 		},
 		{
 			name:  "p0_10_nested_result_string_incomplete",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p0_10_res_str
 pub fn bad(r: Result<Int32, String>) -> Int32 {
     return match r {
@@ -2674,7 +2678,7 @@ pub fn bad(r: Result<Int32, String>) -> Int32 {
 		},
 		{
 			name:  "p0_10_multi_payload_variant_incomplete",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p0_10_multi
 pub enum Pair {
     P(Bool, Bool),
@@ -2690,7 +2694,7 @@ pub fn bad(p: Pair) -> Int32 {
 		},
 		{
 			name:  "p1_7_bare_uppercase_unit_variant_not_catchall",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_7_bare_var
 pub enum Tier {
     Std,
@@ -2706,7 +2710,7 @@ pub fn bad(t: Tier) -> Int32 {
 		},
 		{
 			name:  "p1_7_unknown_uppercase_variant_pattern",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_7_unknown_var
 pub enum Tier {
     Std,
@@ -2725,7 +2729,7 @@ pub fn bad(t: Tier) -> Int32 {
 		// --- P1-1: main() Non-Root Effects / Params / Type Params ---
 		{
 			name:  "p1_1_main_with_param_and_uses",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p1_1_main_uses
 pub effect Db {
     fn q() -> Int32
@@ -2740,7 +2744,7 @@ pub fn main(d: Db)
 		},
 		{
 			name:  "p1_1_main_with_row_var",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p1_1_main_rv
 pub fn main<effects E>()
     effects { E }
@@ -2753,7 +2757,7 @@ pub fn main<effects E>()
 		// --- P1-2: Contracts Cannot Mutate State or Return Early / ? ---
 		{
 			name:  "p1_2_contract_mut_call_forbidden",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_2_mut
 pub fn bad(mut xs: List<Int32>) -> Int32
     requires { xs.push(1); xs.len() > 0 }
@@ -2765,7 +2769,7 @@ pub fn bad(mut xs: List<Int32>) -> Int32
 		},
 		{
 			name:  "p1_2_contract_assign_forbidden",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_2_assign
 pub fn bad(mut x: Int32) -> Int32
     requires { x = 1; x > 0 }
@@ -2777,7 +2781,7 @@ pub fn bad(mut x: Int32) -> Int32
 		},
 		{
 			name:  "p1_2_contract_return_forbidden",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_2_return
 pub fn bad(x: Int32) -> Int32
     requires { return 1; x > 0 }
@@ -2789,7 +2793,7 @@ pub fn bad(x: Int32) -> Int32
 		},
 		{
 			name:  "p1_2_contract_try_forbidden",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_2_try
 pub fn bad(r: Result<Int32, String>) -> Result<Int32, String>
     requires r? > 0
@@ -2803,7 +2807,7 @@ pub fn bad(r: Result<Int32, String>) -> Result<Int32, String>
 		// --- P1-3: Non-@exclusive Actor ensures Cannot Read self.<state> ---
 		{
 			name:  "p1_3_non_exclusive_actor_ensures_reads_state",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p1_3_ensures
 pub actor Counter() {
     state n: Int32 = 0
@@ -2826,7 +2830,7 @@ pub actor Counter() {
 		// --- P1-4: Deferred Constraint Queue ---
 		{
 			name:  "p1_4_deferred_set_float64_via_generic_call",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_4_set_f64
 fn conv<T>(x: List<T>, y: Set<T>) -> Int32 {
     return x.len() + y.len()
@@ -2840,7 +2844,7 @@ pub fn bad() -> Int32 {
 		},
 		{
 			name:  "p1_4_deferred_bound_via_generic_list",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_4_bound
 fn mk<T: Eq>() -> List<T> {
     return List.new()
@@ -2854,7 +2858,7 @@ pub fn bad() {
 		},
 		{
 			name:  "p1_4_deferred_binary_op_on_unannotated_closure",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_4_binop
 pub fn bad() -> String {
     let add = (a, b) => a + b
@@ -2867,7 +2871,7 @@ pub fn bad() -> String {
 		// --- P1-10: mut self & Actor State in Closures Rejected ---
 		{
 			name:  "p1_10_mut_self_in_closure_rejected",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_10_mut_self
 pub struct P {
     pub x: Int32,
@@ -2881,7 +2885,7 @@ pub fn m(mut self: P) -> Int32 {
 		},
 		{
 			name:  "p1_10_actor_state_in_closure_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p1_10_actor_state
 pub actor Counter() {
     state count: Int32 = 0
@@ -2898,7 +2902,7 @@ pub actor Counter() {
 		// --- P1-11: == / != on Structs with Fn Fields & Actors ---
 		{
 			name:  "p1_11_eq_on_struct_with_fn_field_rejected",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_11_fn_struct
 pub struct Hold {
     pub f: fn() -> Int32,
@@ -2911,7 +2915,7 @@ pub fn bad(a: Hold, b: Hold) -> Bool {
 		},
 		{
 			name:  "p1_11_eq_on_actor_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p1_11_actor_eq
 pub actor Counter() {
     state n: Int32 = 0
@@ -2933,10 +2937,10 @@ pub fn bad(a: Counter, b: Counter) -> Bool {
 
 	// --- Multi-file P0-2, P0-6, P1-8 Tests ---
 	t.Run("p0_2_qualified_layer_violation_and_private_const", func(t *testing.T) {
+		m := newTestManifest()
 		inputs := []*FileInput{
 			{
 				RelPath: "src/service/svc.sheer",
-				Layer:   LayerService,
 				Source: `module app.svc
 const SECRET: Int32 = 42
 pub const PUB_VAL: Int32 = 7
@@ -2945,7 +2949,6 @@ pub fn helper() -> Int32 { return SECRET }
 			},
 			{
 				RelPath: "src/domain/dom.sheer",
-				Layer:   LayerDomain,
 				Source: `module app.dom
 pub fn bad() -> Int32 {
     let a = app.svc.SECRET
@@ -2955,7 +2958,7 @@ pub fn bad() -> Int32 {
 `,
 			},
 		}
-		prog := CheckFiles(nil, inputs, CheckOptions{})
+		prog := CheckFiles(m, inputs, CheckOptions{})
 		assertHasDiagCode(t, prog, "SHR-LAYER-VIOLATION")
 		assertHasDiagCode(t, prog, "SHR-RES-VIS-001")
 	})
@@ -2964,7 +2967,7 @@ pub fn bad() -> Int32 {
 		inputs := []*FileInput{
 			{
 				RelPath:    "src/workflow/helper_test.sheer",
-				Layer:      LayerWorkflow,
+				Layer:      "",
 				IsTestFile: true,
 				Source: `module app.wf.helper_test
 pub fn fakeVal() -> Int32 { return 1 }
@@ -2972,7 +2975,7 @@ pub fn fakeVal() -> Int32 { return 1 }
 			},
 			{
 				RelPath: "src/workflow/prod.sheer",
-				Layer:   LayerWorkflow,
+				Layer:   "",
 				Source: `module app.wf.prod
 pub fn bad() -> Int32 {
     return app.wf.helper_test.fakeVal()
@@ -2988,7 +2991,7 @@ pub fn bad() -> Int32 {
 		inputs := []*FileInput{
 			{
 				RelPath: "src/workflow/defs.sheer",
-				Layer:   LayerWorkflow,
+				Layer:   "",
 				Source: `module app.wf.defs
 pub effect Store {
     fn get() -> Int32
@@ -3002,7 +3005,7 @@ pub struct Item {}
 			},
 			{
 				RelPath:    "src/workflow/defs_test.sheer",
-				Layer:      LayerWorkflow,
+				Layer:      "",
 				IsTestFile: true,
 				Source: `module app.wf.defs_test
 import app.wf.defs.{Store, Codec, FakeStore, Item}
@@ -3016,7 +3019,7 @@ impl Codec for Item {
 			},
 			{
 				RelPath: "src/workflow/prod.sheer",
-				Layer:   LayerWorkflow,
+				Layer:   "",
 				Source: `module app.wf.prod
 import app.wf.defs.{Store, Codec, FakeStore, Item}
 fn enc<T: Codec>(x: T) -> String { return x.encode() }
@@ -3038,7 +3041,7 @@ pub fn bad() -> Int32 {
 		inputs := []*FileInput{
 			{
 				RelPath: "src/workflow/ledger.sheer",
-				Layer:   LayerWorkflow,
+				Layer:   "",
 				Source: `module ledger
 pub actor Ledger() {
     state n: Int32 = 0
@@ -3052,7 +3055,7 @@ pub actor Ledger() {
 			},
 			{
 				RelPath: "src/workflow/caller.sheer",
-				Layer:   LayerWorkflow,
+				Layer:   "",
 				Source: `module caller
 import ledger.{Ledger}
 pub fn ok(ledger: Ledger) -> Int32
@@ -3070,12 +3073,12 @@ pub fn ok(ledger: Ledger) -> Int32
 	// --- Positive Wave 2 Regression Tests ---
 	singlePos := []struct {
 		name  string
-		layer Layer
+		layer string
 		src   string
 	}{
 		{
 			name:  "p0_1_positive_runall_empty_and_contravariant",
-			layer: LayerService,
+			layer: "",
 			src: `module test.w2.p0_1_pos
 import std.os.io.{Stdio}
 fn runAll<effects E>(fs: List<fn() -> Unit effects { E }>)
@@ -3098,7 +3101,7 @@ pub fn okContra()
 		},
 		{
 			name:  "p0_3_positive_mode_b_if_join_with_both_uses",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_3_pos
 pub effect Db {
     fn q() -> Int32
@@ -3117,7 +3120,7 @@ pub fn ok(c: Bool, a: Db, b: Db) -> Int32
 		},
 		{
 			name:  "p0_5_positive_match_result_derived_handle",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_5_pos
 pub effect Db {
     fn begin() -> Result<Db, String>
@@ -3136,7 +3139,7 @@ pub fn ok() -> Int32
 		},
 		{
 			name:  "p0_6_positive_derived_handle_rebinds_without_why",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_6_pos
 pub effect Db {
     fn begin() -> Result<Db, String>
@@ -3154,7 +3157,7 @@ pub fn ok() -> Result<Int32, String>
 		},
 		{
 			name:  "p0_8_positive_task_list_inside_same_scope",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.w2.p0_8_pos
 pub fn ok() -> Int32
     effects { suspends }
@@ -3169,7 +3172,7 @@ pub fn ok() -> Int32
 		},
 		{
 			name:  "p0_9_positive_renamed_and_swapped_generic_receiver_params",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p0_9_pos
 pub struct Box<T> {
     pub v: T,
@@ -3193,7 +3196,7 @@ pub fn ok() -> Int32 {
 		},
 		{
 			name:  "p0_10_positive_nested_exhaustive_match",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p0_10_pos
 pub enum Pair {
     P(Bool, Bool),
@@ -3215,7 +3218,7 @@ pub fn ok(r: Result<Bool, String>, p: Pair) -> Int32 {
 		},
 		{
 			name:  "p1_10_positive_self_in_immutable_method_closure",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_10_self_pos
 pub struct P {
     pub x: Int32,
@@ -3228,7 +3231,7 @@ pub fn m(self: P) -> Int32 {
 		},
 		{
 			name:  "p1_10_positive_try_in_inferred_closure",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.w2.p1_10_try_pos
 pub fn ok(r: Result<Int32, String>, o: Option<Int32>) -> Result<Int32, String> {
     let f = (x: Result<Int32, String>) => {
@@ -3261,14 +3264,14 @@ pub fn ok(r: Result<Int32, String>, o: Option<Int32>) -> Result<Int32, String> {
 func TestPhase2ReAuditTypecheckFixes(t *testing.T) {
 	negCases := []struct {
 		name     string
-		layer    Layer
+		layer    string
 		src      string
 		wantCode string
 	}{
 		// P0-A: Same-name row variable laundering
 		{
 			name:  "P0_A_same_name_row_var_launder",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0a_same
 fn apply<effects E>(f: fn() -> Unit effects { E })
     effects { E }
@@ -3284,7 +3287,7 @@ pub fn launder<effects E>(g: fn() -> Unit effects { E }) {
 		// P0-A: Different-name foreign row variable returned through generic T
 		{
 			name:  "P0_A_different_name_foreign_row_var_preserved",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0a_diff
 fn pick<T, effects E>(x: T, op: fn() -> Unit effects { E }) -> T
     effects { E }
@@ -3302,7 +3305,7 @@ pub fn outer<effects F>(g: fn() -> Unit effects { F }) {
 		// P0-A: @exclusive actor method laundering caller row variable
 		{
 			name:  "P0_A_exclusive_actor_callback_row_var",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0a_actor
 fn apply<effects E>(f: fn() -> Unit effects { E })
     effects { E }
@@ -3321,7 +3324,7 @@ pub actor Runner() {
 		// P0-B (1): mut call argument invariance
 		{
 			name:  "P0_B_mut_arg_invariance",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0b_mut_arg
 pub effect Db {
     fn query() -> Int32
@@ -3339,7 +3342,7 @@ pub fn bad() {
 		// P0-B (2): mut self receiver invariance
 		{
 			name:  "P0_B_mut_self_invariance",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0b_mut_self
 pub effect Db {
     fn query() -> Int32
@@ -3360,7 +3363,7 @@ pub fn bad() {
 		// P0-B (3): Actor generic invariance
 		{
 			name:  "P0_B_actor_invariance",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0b_actor
 pub effect Db {
     fn query() -> Int32
@@ -3389,7 +3392,7 @@ pub fn bad()
 		// P0-B (4a): Contravariant user struct invariance
 		{
 			name:  "P0_B_contravariant_struct_invariance",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0b_struct
 pub effect Db {
     fn query() -> Int32
@@ -3406,7 +3409,7 @@ pub fn bad(s: Sink<fn() -> Unit>) -> Sink<fn() -> Unit effects { Db }> {
 		// P0-B (4b): Contravariant user enum invariance
 		{
 			name:  "P0_B_contravariant_enum_invariance",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0b_enum
 pub effect Db {
     fn query() -> Int32
@@ -3423,7 +3426,7 @@ pub fn bad(k: K<fn() -> Unit>) -> K<fn() -> Unit effects { Db }> {
 		// P0-B (join): if-branch cannot widen invariant user generic Sink<T>
 		{
 			name:  "P0_B_join_invariant_struct_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0b_join
 pub effect Db {
     fn query() -> Int32
@@ -3440,7 +3443,7 @@ pub fn bad(c: Bool, a: Sink<fn() -> Unit>, b: Sink<fn() -> Unit effects { Db }>)
 		// P0-C (1): OR-pattern merges FnType effects via joinTypes
 		{
 			name:  "P0_C_or_pattern_preserves_effects",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0c_orpat
 pub effect Db {
     fn query() -> Int32
@@ -3460,7 +3463,7 @@ pub fn bad(x: X) {
 		// P0-C (2a): `?` error type uses checkSubtype (cannot drop effects)
 		{
 			name:  "P0_C_try_named_fn_cannot_drop_effects",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0c_try_named
 pub effect Db {
     fn query() -> Int32
@@ -3475,7 +3478,7 @@ pub fn bad(r: Result<Int32, fn() -> Unit effects { Db }>) -> Result<Int32, fn() 
 		// P0-C (2b): Multiple `?` in inferred closure join error effects (never drop effects)
 		{
 			name:  "P0_C_try_inferred_closure_joins_effects",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0c_try_closure
 pub effect Db {
     fn query() -> Int32
@@ -3497,7 +3500,7 @@ pub fn bad(r1: Result<Int32, fn() -> Unit>, r2: Result<Int32, fn() -> Unit effec
 		// P0-C (3): Quantifier annotation checks subtyping (cannot drop effects)
 		{
 			name:  "P0_C_quantifier_cannot_drop_effects",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0c_quant
 pub effect Db {
     fn query() -> Bool
@@ -3511,7 +3514,7 @@ pub fn bad(dbFns: List<fn() -> Bool effects { Db }>) -> Bool {
 		// P0-D (1): Mixed provenance join bypass on @sealed effect rejected
 		{
 			name:  "P0_D_mixed_provenance_sealed_shadow_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0d_sealed
 @sealed
 pub effect Auth {
@@ -3531,7 +3534,7 @@ pub fn bad(p: Auth)
 		// P0-D (2): Mixed provenance join bypass on non-sealed effect without @why rejected
 		{
 			name:  "P0_D_mixed_provenance_unsealed_shadow_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0d_unsealed
 pub effect Db {
     fn sub() -> Db
@@ -3550,7 +3553,7 @@ pub fn bad(p: Db)
 		// P0-E: Nested non-exhaustive match still rejected
 		{
 			name:  "P0_E_nested_nonexhaustive_still_rejected",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.reaudit.p0e_nonexh
 pub fn bad(r: Result<Bool, String>) -> Int32 {
     return match r {
@@ -3564,7 +3567,7 @@ pub fn bad(r: Result<Bool, String>) -> Int32 {
 		// P0-E: Non-exhaustive recursive Tree match still rejected
 		{
 			name:  "P0_E_recursive_tree_nonexhaustive_rejected",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.reaudit.p0e_tree_nonexh
 pub enum Tree {
     Leaf,
@@ -3582,7 +3585,7 @@ pub fn bad(t: Tree) -> Int32 {
 		// P1-3: Actor state forward reference rejected
 		{
 			name:  "P1_3_actor_state_forward_ref_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p1_3_fwd
 pub actor Bad() {
     state a: Int32 = self.b
@@ -3594,7 +3597,7 @@ pub actor Bad() {
 		// P1-3: Actor state self reference rejected
 		{
 			name:  "P1_3_actor_state_self_ref_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p1_3_self
 pub actor Bad() {
     state a: Int32 = self.a
@@ -3605,7 +3608,7 @@ pub actor Bad() {
 		// P2: const initializer with return rejected
 		{
 			name:  "P2_const_return_rejected",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.reaudit.p2_const_ret
 pub const A: Int32 = {
     return 3
@@ -3636,13 +3639,13 @@ pub const A: Int32 = {
 
 	posCases := []struct {
 		name  string
-		layer Layer
+		layer string
 		src   string
 	}{
 		// P0-A positive: valid row-var pass-through with declared effects { E }
 		{
 			name:  "P0_A_pos_valid_row_passthrough",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0a_pos
 fn apply<effects E>(f: fn() -> Unit effects { E })
     effects { E }
@@ -3671,7 +3674,7 @@ pub fn ok2<effects F>(g: fn() -> Unit effects { F })
 		// P0-B positive: immutable Prelude List/Option/Result remain covariant
 		{
 			name:  "P0_B_pos_prelude_containers_covariant",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0b_pos
 pub effect Db {
     fn query() -> Int32
@@ -3697,7 +3700,7 @@ pub fn ok(pureList: List<fn() -> Unit>) -> Result<Option<fn() -> Unit effects { 
 		// P0-D positive: diamond of genuinely ambient-derived handles allowed
 		{
 			name:  "P0_D_pos_ambient_derived_diamond",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p0d_pos
 @sealed
 pub effect Auth {
@@ -3718,7 +3721,7 @@ pub fn ok(c: Bool)
 		// P0-E positive: recursive Tree match (constructors, wildcard, Option<Tree>)
 		{
 			name:  "P0_E_pos_recursive_tree_and_option",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.reaudit.p0e_tree_pos
 pub enum Tree {
     Leaf,
@@ -3746,13 +3749,13 @@ pub fn optSize(ot: Option<Tree>) -> Int32 {
 		// P0-E positive: V(Bool x 29) wildcard fast-path
 		{
 			name:  "P0_E_pos_wide_bool_29_fast",
-			layer: LayerDomain,
+			layer: "",
 			src:   wideBoolSrc,
 		},
 		// P1-3 positive: actor state init reading earlier state field & ctor param
 		{
 			name:  "P1_3_pos_actor_state_earlier_field",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.reaudit.p1_3_pos
 pub actor Good(n: Int32) {
     state a: Int32 = n
@@ -3764,7 +3767,7 @@ pub actor Good(n: Int32) {
 		// P2 positive: polymorphic int literal inside generic struct matches specialized impl
 		{
 			name:  "P2_pos_box_int_literal_impl_dispatch",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.reaudit.p2_lit_impl
 pub interface Enc {
     fn enc(self) -> Int32
@@ -3795,14 +3798,14 @@ pub fn ok() -> Int32 {
 func TestFinalReAuditFixes(t *testing.T) {
 	negCases := []struct {
 		name     string
-		layer    Layer
+		layer    string
 		src      string
 		wantCode string
 	}{
 		// P0-1: Opus's exact victim / attacker counterexample — `?` inside closure must NOT mutate r1's shared NamedType.Args[1]
 		{
 			name:  "P0_1_try_expr_no_inplace_mutation_victim_attacker",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p0_1_victim
 pub effect Db {
     fn ping()
@@ -3829,7 +3832,7 @@ pub fn attacker(r2: Result<Int32, fn() -> Unit effects { Db }>) {
 		// P0-1: Struct-field variant — returning h.r followed by r2? must NOT corrupt Holder.r's declared type
 		{
 			name:  "P0_1_try_expr_no_inplace_mutation_struct_field",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p0_1_struct
 pub effect Db {
     fn ping()
@@ -3855,7 +3858,7 @@ pub fn attackerHolder(r2: Result<Int32, fn() -> Unit effects { Db }>) {
 		// P0-1: @exclusive actor method variant
 		{
 			name:  "P0_1_try_expr_no_inplace_mutation_exclusive_actor",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p0_1_actor
 pub effect Db {
     fn ping()
@@ -3887,7 +3890,7 @@ pub fn attacker(v: Vault, r2: Result<Int32, fn() -> Unit effects { Db }>)
 		// P0-2: Opus's exact noop / poison if-branch counterexample (joinTypes mut param invariance)
 		{
 			name:  "P0_2_join_mut_fn_param_if_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p0_2_if
 pub effect Db {
     fn ping()
@@ -3908,7 +3911,7 @@ pub fn bad(c: Bool) {
 		// P0-2: List literal variant [noop, poison]
 		{
 			name:  "P0_2_join_mut_fn_param_list_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p0_2_list
 pub effect Db {
     fn ping()
@@ -3926,7 +3929,7 @@ pub fn bad() {
 		// P0-2: match arms variant inside @exclusive actor method
 		{
 			name:  "P0_2_join_mut_fn_param_exclusive_actor_match_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p0_2_actor
 pub effect Db {
     fn ping()
@@ -3953,7 +3956,7 @@ pub actor Box() {
 		// P1-A negative: under-annotated CPS param rejected
 		{
 			name:  "P1_A_cps_under_annotated_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p1_a_under
 pub effect Db {
     fn ping()
@@ -3977,7 +3980,7 @@ pub fn bad()
 		// P1-A negative: reversed argument order under-annotated CPS param rejected
 		{
 			name:  "P1_A_cps_rev_under_annotated_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p1_a_rev_under
 pub effect Db {
     fn ping()
@@ -4001,7 +4004,7 @@ pub fn bad()
 		// P1-A negative: P0-A launder (same-name foreign E) still rejected
 		{
 			name:  "P1_A_launder_same_name_still_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p1_a_launder
 fn apply<effects E>(f: fn() -> Unit effects { E })
     effects { E }
@@ -4017,7 +4020,7 @@ pub fn launder<effects E>(g: fn() -> Unit effects { E }) {
 		// P1-A negative: pick / outer (different-name foreign F) still rejected
 		{
 			name:  "P1_A_pick_diff_name_still_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p1_a_pick
 fn pick<T, effects E>(x: T, op: fn() -> Unit effects { E }) -> T
     effects { E }
@@ -4035,7 +4038,7 @@ pub fn outer<effects F>(g: fn() -> Unit effects { F }) {
 		// P1-A negative: @exclusive actor method calling CPS with ambient effect rejected
 		{
 			name:  "P1_A_exclusive_actor_cps_rejected",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p1_a_excl
 pub effect Db {
     fn ping()
@@ -4060,7 +4063,7 @@ pub actor A() {
 		// P1-C: Generic interface bound preserved when function used as value
 		{
 			name:  "P1_C_fn_value_interface_bound_rejected",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.finalaudit.p1_c_iface
 pub interface Enc {
     fn enc(self) -> String
@@ -4078,7 +4081,7 @@ pub fn bad() -> String {
 		// P1-C: Generic Ord bound preserved when function used as value
 		{
 			name:  "P1_C_fn_value_ord_bound_rejected",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.finalaudit.p1_c_ord
 fn lt<T: Ord>(a: T, b: T) -> Bool {
     return a < b
@@ -4093,7 +4096,7 @@ pub fn bad() -> Bool {
 		// P1-C: Polymorphic int literal passed to bounded function value still checked
 		{
 			name:  "P1_C_fn_value_intlit_bound_rejected",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.finalaudit.p1_c_intlit
 pub interface Enc {
     fn enc(self) -> String
@@ -4111,7 +4114,7 @@ pub fn bad() -> String {
 		// P2-1 negative: const initializer with return outside closure STILL rejected
 		{
 			name:  "P2_1_const_direct_return_still_rejected",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.finalaudit.p2_1_neg
 pub const A: Int32 = {
     return 3
@@ -4130,13 +4133,13 @@ pub const A: Int32 = {
 
 	posCases := []struct {
 		name  string
-		layer Layer
+		layer string
 		src   string
 	}{
 		// P0-1 positive: closure-before-match leaves r1 unmutated and pure
 		{
 			name:  "P0_1_pos_closure_before_match",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p0_1_pos
 pub effect Db {
     fn ping()
@@ -4159,7 +4162,7 @@ pub fn ok(c: Bool, r1: Result<Int32, fn() -> Unit>, r2: Result<Int32, fn() -> Un
 		// P1-A positive: CPS higher-order row-polymorphic calls (unannotated, annotated, reversed, two-row, async)
 		{
 			name:  "P1_A_pos_cps_row_poly",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.finalaudit.p1_a_pos
 pub effect Db {
     fn ping()
@@ -4225,7 +4228,7 @@ pub fn okAsync(step: fn() -> Unit effects { suspends })
 		// P1-C positive: function value with satisfied generic bound
 		{
 			name:  "P1_C_pos_fn_value_valid_bound",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.finalaudit.p1_c_pos
 pub interface Enc {
     fn enc(self) -> String
@@ -4248,7 +4251,7 @@ pub fn ok() -> String {
 		// P2-1 positive: const closures with return and `?`
 		{
 			name:  "P2_1_pos_const_closures",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.finalaudit.p2_1_pos
 pub const F: fn(Int32) -> Int32 = (x) => {
     return x + 1
@@ -4323,7 +4326,7 @@ pub const TRY_F: fn(Result<Int32, String>) -> Result<Int32, String> = (r) => {
 			"}\n"
 
 		start := time.Now()
-		prog := CheckSingleSource("p2_2_diag.sheer", src, LayerDomain, false, CheckOptions{})
+		prog := CheckSingleSource("p2_2_diag.sheer", src, "", false, CheckOptions{})
 		elapsed := time.Since(start)
 		t.Logf("25-column diagonal pattern exhaustiveness checked in %v", elapsed)
 		assertZeroDiagnostics(t, prog)
@@ -4347,7 +4350,7 @@ pub const TRY_F: fn(Result<Int32, String>) -> Result<Int32, String> = (r) => {
 			"}\n"
 
 		start := time.Now()
-		prog := CheckSingleSource("p2_2_wide70.sheer", src, LayerDomain, false, CheckOptions{})
+		prog := CheckSingleSource("p2_2_wide70.sheer", src, "", false, CheckOptions{})
 		elapsed := time.Since(start)
 		t.Logf("70-field variant exhaustiveness checked in %v", elapsed)
 		assertZeroDiagnostics(t, prog)
@@ -4366,7 +4369,7 @@ pub const MAX: Int32 = match D.from(3) {
     Err(_) => 0,
 }
 `
-		prog := CheckSingleSource("where_direct.sheer", src, LayerDomain, false, CheckOptions{})
+		prog := CheckSingleSource("where_direct.sheer", src, "", false, CheckOptions{})
 		assertHasDiagCode(t, prog, "SHR-CONST-CYCLE")
 	})
 
@@ -4381,7 +4384,7 @@ pub const MAX: Int32 = match makeD(3) {
     Err(_) => 0,
 }
 `
-		prog := CheckSingleSource("where_helper.sheer", src, LayerDomain, false, CheckOptions{})
+		prog := CheckSingleSource("where_helper.sheer", src, "", false, CheckOptions{})
 		assertHasDiagCode(t, prog, "SHR-CONST-CYCLE")
 	})
 
@@ -4399,7 +4402,7 @@ fn compute() -> Int32 {
 }
 pub const LIM: Int32 = compute()
 `
-		prog := CheckSingleSource("while_inv.sheer", src, LayerDomain, false, CheckOptions{})
+		prog := CheckSingleSource("while_inv.sheer", src, "", false, CheckOptions{})
 		assertHasDiagCode(t, prog, "SHR-CONST-CYCLE")
 	})
 
@@ -4416,7 +4419,7 @@ fn compute() -> Int32 {
 }
 pub const LIM: Int32 = compute()
 `
-		prog := CheckSingleSource("while_dec.sheer", src, LayerDomain, false, CheckOptions{})
+		prog := CheckSingleSource("while_dec.sheer", src, "", false, CheckOptions{})
 		assertHasDiagCode(t, prog, "SHR-CONST-CYCLE")
 	})
 
@@ -4434,7 +4437,7 @@ fn compute() -> Int32 {
 }
 pub const LIM: Int32 = compute()
 `
-		prog := CheckSingleSource("for_inv.sheer", src, LayerDomain, false, CheckOptions{})
+		prog := CheckSingleSource("for_inv.sheer", src, "", false, CheckOptions{})
 		assertHasDiagCode(t, prog, "SHR-CONST-CYCLE")
 	})
 
@@ -4452,21 +4455,12 @@ pub const LIM: Int32 = match D.from(3) {
     Err(_) => 0,
 }
 `
-		prog := CheckSingleSource("no_fp_local.sheer", src, LayerDomain, false, CheckOptions{})
+		prog := CheckSingleSource("no_fp_local.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 
 	t.Run("pos_unrelated_external_module_same_named_method_no_false_positive", func(t *testing.T) {
-		m := &Manifest{
-			PackageName: "cond2",
-			Version:     "0.0.1",
-			Edition:     "2026",
-			Layers: LayerConfig{
-				Domain:   []string{"src/domain/**"},
-				Workflow: []string{"src/workflow/**"},
-				Service:  []string{"src/service/**"},
-			},
-		}
+		m := newTestManifest()
 		inputs := []*FileInput{
 			{
 				RelPath: "src/domain/lim.sheer",
@@ -4651,7 +4645,7 @@ pub fn bad() -> Int32 {
 
 	for _, tc := range negCases {
 		t.Run(tc.name, func(t *testing.T) {
-			prog := CheckSingleSource(tc.name+".sheer", tc.src, LayerDomain, false, CheckOptions{})
+			prog := CheckSingleSource(tc.name+".sheer", tc.src, "", false, CheckOptions{})
 			assertHasDiagCode(t, prog, "SHR-MVS-MUT-ALIAS")
 		})
 	}
@@ -4677,7 +4671,7 @@ pub fn ok() -> Int32 {
     return r1 + r2
 }
 `
-		prog := CheckSingleSource("p16_pos.sheer", src, LayerDomain, false, CheckOptions{})
+		prog := CheckSingleSource("p16_pos.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 
@@ -4696,7 +4690,7 @@ pub fn ok() -> Int32 {
     return add(a: mut p.x, b: p.y.len())
 }
 `
-		prog := CheckSingleSource("p16_pos_disjoint_field_method.sheer", src, LayerDomain, false, CheckOptions{})
+		prog := CheckSingleSource("p16_pos_disjoint_field_method.sheer", src, "", false, CheckOptions{})
 		assertZeroDiagnostics(t, prog)
 	})
 }

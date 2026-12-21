@@ -38,6 +38,7 @@ func CheckFiles(manifest *Manifest, inputs []*FileInput, opts CheckOptions) *Pro
 	checkPolymorphicRecursion(prog)
 	computeRowSCCBoxing(prog)
 	checkActorRepresentationAdapt(prog)
+	checkProgramLayers(prog)
 	prog.Diagnostics = append(prog.Diagnostics, CheckSensitiveBoundaries(prog)...)
 	prog.sensitiveChecked = true
 	cst.SortDiagnostics(prog.Diagnostics)
@@ -80,6 +81,10 @@ func CheckDir(root string, opts CheckOptions) (*Program, error) {
 					if normDir == "vendor" || normDir == "testdata" || normDir == "packages" {
 						return filepath.SkipDir
 					}
+				}
+				// Skip nested packages that contain their own sheer.toml so they do not bleed into root.
+				if _, statErr := os.Stat(filepath.Join(path, "sheer.toml")); statErr == nil {
+					return filepath.SkipDir
 				}
 			}
 			return nil
@@ -200,10 +205,8 @@ func externalPackageName(rel string) string {
 }
 
 // CheckSingleSource is a convenience helper for isolated unit tests without a sheer.toml.
-func CheckSingleSource(filename, src string, layer Layer, isTest bool, opts CheckOptions) *Program {
-	if layer == LayerUnknown {
-		layer = LayerService
-	}
+// An empty layer ("") indicates unlayered mode (with PublicBoundary = false).
+func CheckSingleSource(filename, src string, layer string, isTest bool, opts CheckOptions) *Program {
 	in := &FileInput{
 		RelPath:    normalizeGlobPath(filename),
 		Source:     src,

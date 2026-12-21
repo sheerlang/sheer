@@ -17,10 +17,27 @@ name = "gate-phase5-test"
 version = "0.0.1"
 edition = "2026"
 
-[layers]
-domain = ["examples/domain/**"]
-workflow = ["examples/workflow/**"]
-service = ["examples/service/**"]
+[layers.domain]
+paths = ["examples/domain/**"]
+allow_std = ["std.text.*", "std.collections.*", "std.encoding.*"]
+allow_effects = []
+
+[layers.workflow]
+paths = ["examples/workflow/**"]
+depends_on = ["domain"]
+allow_std = ["std.text.*", "std.collections.*", "std.encoding.*", "std.time.clock.*", "std.random.*"]
+allow_effects = ["suspends", "stateful", "self.*", "std.time.clock.*", "std.random.*"]
+allow_actors = true
+
+[layers.service]
+paths = ["examples/service/**"]
+depends_on = ["domain", "workflow"]
+allow_std = ["*"]
+allow_deps = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true
 `
 
 func writePhase5TestWorkspace(t *testing.T, relPath, src string) string {
@@ -377,6 +394,112 @@ func TestPhase5DeterminismHelperEdgeCases(t *testing.T) {
 		tmp := t.TempDir()
 		if vs := CheckPhase5Determinism(tmp); len(vs) != 0 {
 			t.Fatalf("expected CheckPhase5Determinism to return nil on dir without sheer.toml, got: %v", vs)
+		}
+	})
+}
+
+func TestRetiredLayerIdentifiersGate(t *testing.T) {
+	t.Run("catches retired 3-layer identifiers in internal/ and cmd/", func(t *testing.T) {
+		cases := []struct {
+			name string
+			dir  string
+			src  string
+			line int
+		}{
+			{
+				name: "LayerDomain in internal/spec",
+				dir:  filepath.Join("internal", "spec"),
+				src:  "package spec\n\nvar x = LayerDomain\n",
+				line: 3,
+			},
+			{
+				name: "LayerWorkflow selector in internal/sir",
+				dir:  filepath.Join("internal", "sir"),
+				src:  "package sir\n\nconst LayerWorkflow = 1\n",
+				line: 3,
+			},
+			{
+				name: "LayerService in cmd/sheer",
+				dir:  filepath.Join("cmd", "sheer"),
+				src:  "package main\n\nfunc f(x any) { _ = LayerService }\n",
+				line: 3,
+			},
+			{
+				name: "StdModuleMinLayer in internal/sir",
+				dir:  filepath.Join("internal", "sir"),
+				src:  "package sir\n\nfunc StdModuleMinLayer(s string) int { return 0 }\n",
+				line: 3,
+			},
+			{
+				name: "IsExternalDriverPath in internal/pkg",
+				dir:  filepath.Join("internal", "pkg"),
+				src:  "package pkg\n\nfunc IsExternalDriverPath(p string) bool { return false }\n",
+				line: 3,
+			},
+			{
+				name: "DefaultLayerConfig in internal/sir",
+				dir:  filepath.Join("internal", "sir"),
+				src:  "package sir\n\nfunc DefaultLayerConfig() {}\n",
+				line: 3,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tmp := t.TempDir()
+				targetDir := filepath.Join(tmp, tc.dir)
+				if err := os.MkdirAll(targetDir, 0o755); err != nil {
+					t.Fatalf("mkdir: %v", err)
+				}
+				badPath := filepath.Join(targetDir, "bad.go")
+				if err := os.WriteFile(badPath, []byte(tc.src), 0o644); err != nil {
+					t.Fatalf("write bad.go: %v", err)
+				}
+				// Ensure *_test.go and internal/gate/ are excluded.
+				testPath := filepath.Join(targetDir, "ok_test.go")
+				testSrc := "package testpkg\n\nvar _ = LayerDomain\nvar _ = StdModuleMinLayer\nvar _ = IsExternalDriverPath\n"
+				if err := os.WriteFile(testPath, []byte(testSrc), 0o644); err != nil {
+					t.Fatalf("write ok_test.go: %v", err)
+				}
+				gateDir := filepath.Join(tmp, "internal", "gate")
+				if err := os.MkdirAll(gateDir, 0o755); err != nil {
+					t.Fatalf("mkdir gate: %v", err)
+				}
+				gateSrc := "package gate\n\nvar _ = LayerDomain\nvar _ = DefaultLayerConfig\n"
+				if err := os.WriteFile(filepath.Join(gateDir, "self.go"), []byte(gateSrc), 0o644); err != nil {
+					t.Fatalf("write self.go: %v", err)
+				}
+
+				vs := CheckRetiredLayerIdentifiers(tmp)
+				if len(vs) != 1 {
+					t.Fatalf("expected exactly 1 SHR-GATE-LAYER-001 violation, got %d: %v", len(vs), vs)
+				}
+				if vs[0].Code != "SHR-GATE-LAYER-001" || vs[0].Check != "retired-layers" {
+					t.Fatalf("unexpected violation metadata: %+v", vs[0])
+				}
+				if vs[0].Line != tc.line {
+					t.Fatalf("expected line %d, got %d", tc.line, vs[0].Line)
+				}
+			})
+		}
+	})
+
+	t.Run("enforces internal/pkg for go-purity and protocol-neutrality", func(t *testing.T) {
+		pkgMapSrc := "package pkg\n\nfunc bad(m map[string]int) {\n\tfor k := range m {\n\t\t_ = k\n\t}\n}\n"
+		if vs := CheckGoFile("internal/pkg/bad.go", []byte(pkgMapSrc)); !hasCode(vs, "SHR-GATE-GO-002") {
+			t.Fatalf("expected SHR-GATE-GO-002 for raw map range in internal/pkg/, got: %v", vs)
+		}
+
+		tmp := t.TempDir()
+		pkgDir := filepath.Join(tmp, "internal", "pkg")
+		if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+			t.Fatalf("mkdir internal/pkg: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(pkgDir, "proto.go"), []byte("package pkg\n\nconst bad = \"openapi\"\n"), 0o644); err != nil {
+			t.Fatalf("write proto.go: %v", err)
+		}
+		if vs := CheckProtocolNeutrality(tmp); !hasCode(vs, "SHR-GATE-PROTO-001") {
+			t.Fatalf("expected SHR-GATE-PROTO-001 for openapi in internal/pkg/, got: %v", vs)
 		}
 	})
 }

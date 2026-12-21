@@ -19,7 +19,7 @@ import (
 
 func checkSingleTestSource(t *testing.T, src string) *sir.Program {
 	t.Helper()
-	prog := sir.CheckSingleSource("test.sheer", src, sir.LayerService, false, sir.CheckOptions{})
+	prog := sir.CheckSingleSource("test.sheer", src, "", false, sir.CheckOptions{})
 	if cst.HasErrors(prog.Diagnostics) {
 		var msgs []string
 		for _, d := range prog.Diagnostics {
@@ -602,10 +602,24 @@ name = "sealed-ext-test"
 version = "0.0.1"
 edition = "2026"
 
-[layers]
-domain = ["src/domain/**"]
-workflow = ["src/workflow/**"]
-service = ["src/service/**"]
+[layers.domain]
+paths = ["src/domain/**"]
+
+[layers.workflow]
+paths = ["src/workflow/**"]
+depends_on = ["domain"]
+allow_effects = ["suspends", "stateful", "self.*"]
+allow_actors = true
+
+[layers.service]
+paths = ["src/service/**"]
+depends_on = ["domain", "workflow"]
+allow_std = ["*"]
+allow_deps = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true
 `
 		writeF := func(rel, body string) {
 			p := filepath.Join(dir, filepath.FromSlash(rel))
@@ -704,7 +718,6 @@ name = "p1-test"
 version = "0.0.1"
 edition = "2026"
 
-[layers]
 ` + layersBlock + "\n"
 		if err := os.MkdirAll(filepath.Join(dir, "src", "service"), 0o755); err != nil {
 			t.Fatalf("mkdir: %v", err)
@@ -809,12 +822,36 @@ pub fn newEffectful(msg: String) -> Int32
     return Mail.send(msg)
 }
 `
-	baseLayers := `domain = ["src/domain/**"]
-workflow = ["src/workflow/**"]
-service = ["src/service/**"]`
-	headLayers := `domain = ["src/domain/**"]
-workflow = ["src/workflow/**"]
-service = ["src/service/**", "src/extra/**"]`
+	baseLayers := `[layers.domain]
+paths = ["src/domain/**"]
+
+[layers.workflow]
+paths = ["src/workflow/**"]
+depends_on = ["domain"]
+
+[layers.service]
+paths = ["src/service/**"]
+depends_on = ["domain", "workflow"]
+allow_std = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true`
+	headLayers := `[layers.domain]
+paths = ["src/domain/**"]
+
+[layers.workflow]
+paths = ["src/workflow/**"]
+depends_on = ["domain"]
+
+[layers.service]
+paths = ["src/service/**", "src/extra/**"]
+depends_on = ["domain", "workflow"]
+allow_std = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true`
 
 	oldDir := makeDir(baseLayers, baseSvc)
 	newDir := makeDir(headLayers, headSvc)
@@ -870,10 +907,21 @@ name = "git-diff-test"
 version = "0.0.1"
 edition = "2026"
 
-[layers]
-domain = ["src/domain/**"]
-workflow = ["src/workflow/**"]
-service = ["src/service/**"]
+[layers.domain]
+paths = ["src/domain/**"]
+
+[layers.workflow]
+paths = ["src/workflow/**"]
+depends_on = ["domain"]
+
+[layers.service]
+paths = ["src/service/**"]
+depends_on = ["domain", "workflow"]
+allow_std = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true
 `
 	if err := os.MkdirAll(filepath.Join(repoDir, "src", "domain"), 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)

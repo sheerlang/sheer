@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,6 +12,74 @@ import (
 	"github.com/sheerlang/sheer/internal/spec"
 	"github.com/sheerlang/sheer/internal/verify"
 )
+
+func initHermeticRepoCopy(t *testing.T, repoRoot string) string {
+	t.Helper()
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git binary not in PATH; skipping --git-base test")
+	}
+	dst := t.TempDir()
+
+	// Copy sheer.toml, examples/, and packages/ from repoRoot so --git-base HEAD
+	// tests are hermetic and independent of uncommitted manifest schema changes.
+	copyFile := func(srcPath, dstPath string) {
+		data, readErr := os.ReadFile(srcPath)
+		if readErr != nil {
+			t.Fatalf("read %s: %v", srcPath, readErr)
+		}
+		if mkErr := os.MkdirAll(filepath.Dir(dstPath), 0o755); mkErr != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(dstPath), mkErr)
+		}
+		if writeErr := os.WriteFile(dstPath, data, 0o644); writeErr != nil {
+			t.Fatalf("write %s: %v", dstPath, writeErr)
+		}
+	}
+	copyFile(filepath.Join(repoRoot, "sheer.toml"), filepath.Join(dst, "sheer.toml"))
+	for _, sub := range []string{"examples", "packages"} {
+		srcSub := filepath.Join(repoRoot, sub)
+		walkErr := filepath.WalkDir(srcSub, func(path string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), ".sheer") {
+				return nil
+			}
+			rel, relErr := filepath.Rel(repoRoot, path)
+			if relErr != nil {
+				return relErr
+			}
+			copyFile(path, filepath.Join(dst, rel))
+			return nil
+		})
+		if walkErr != nil {
+			t.Fatalf("copy %s: %v", sub, walkErr)
+		}
+	}
+
+	runGit := func(args ...string) {
+		cmd := exec.Command(gitBin, args...)
+		cmd.Dir = dst
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Sheer Test",
+			"GIT_AUTHOR_EMAIL=test@sheerlang.invalid",
+			"GIT_COMMITTER_NAME=Sheer Test",
+			"GIT_COMMITTER_EMAIL=test@sheerlang.invalid",
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+		)
+		if out, runErr := cmd.CombinedOutput(); runErr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, runErr, string(out))
+		}
+	}
+	runGit("init")
+	runGit("add", "-A")
+	runGit("-c", "commit.gpgsign=false", "commit", "-m", "base snapshot")
+	return dst
+}
 
 func TestPhase5HelpAndUsageErrors(t *testing.T) {
 	code, out, errOut := execCLI([]string{"help"}, "")
@@ -320,9 +390,10 @@ pub fn computeFee(x: Int32) -> Int32
 	})
 
 	t.Run("--git-base HEAD on repoRoot exits 0", func(t *testing.T) {
-		code, out, errOut := execCLI([]string{"diff", "--fail-on-weaken", "--git-base", "HEAD", repoRoot}, "")
+		gitRoot := initHermeticRepoCopy(t, repoRoot)
+		code, out, errOut := execCLI([]string{"diff", "--fail-on-weaken", "--git-base", "HEAD", gitRoot}, "")
 		if code != 0 {
-			t.Fatalf("sheer diff --git-base HEAD %s expected exit 0, got %d:\nstdout:\n%s\nstderr:\n%s", repoRoot, code, out, errOut)
+			t.Fatalf("sheer diff --git-base HEAD %s expected exit 0, got %d:\nstdout:\n%s\nstderr:\n%s", gitRoot, code, out, errOut)
 		}
 		if !strings.Contains(out, "P0: 0") {
 			t.Fatalf("expected P0: 0 in git-base diff output:\n%s", out)
@@ -330,10 +401,11 @@ pub fn computeFee(x: Int32) -> Int32
 	})
 
 	t.Run("P1-6 --git-base HEAD on single file produces zero false deleted-module findings", func(t *testing.T) {
+		gitRoot := initHermeticRepoCopy(t, repoRoot)
 		targets := []string{
-			filepath.Join(repoRoot, "examples", "domain", "01_types_and_methods.sheer"),
-			filepath.Join(repoRoot, "examples", "workflow", "10_row_polymorphism_retry.sheer"),
-			filepath.Join(repoRoot, "examples", "service", "15_http_order_service.sheer"),
+			filepath.Join(gitRoot, "examples", "domain", "01_types_and_methods.sheer"),
+			filepath.Join(gitRoot, "examples", "workflow", "10_row_polymorphism_retry.sheer"),
+			filepath.Join(gitRoot, "examples", "service", "15_http_order_service.sheer"),
 		}
 		for _, target := range targets {
 			code, out, errOut := execCLI([]string{"diff", "--fail-on-weaken", "--json", "--git-base", "HEAD", target}, "")
@@ -399,6 +471,9 @@ func TestPhase5DocAndSpecCLI(t *testing.T) {
 		var g spec.SpecGraph
 		if err := json.Unmarshal([]byte(jsonOut), &g); err != nil {
 			t.Fatalf("invalid JSON from sheer spec: %v\nraw:\n%s", err, jsonOut)
+		}
+		if g.Schema != "sheer.specgraph/v2" {
+			t.Fatalf("expected schemaVersion %q, got %q", "sheer.specgraph/v2", g.Schema)
 		}
 		if g.Schema != spec.SchemaVersion {
 			t.Fatalf("expected schemaVersion %q, got %q", spec.SchemaVersion, g.Schema)

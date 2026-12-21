@@ -57,7 +57,7 @@ pub fn badUnused(x: Int32) -> Int32
 }
 `
 		prog := sir.CheckFiles(nil, []*sir.FileInput{
-			{RelPath: "src/service/main.sheer", Source: rootSrc, Layer: sir.LayerService},
+			{RelPath: "src/service/main.sheer", Source: rootSrc, Layer: ""},
 		}, sir.CheckOptions{
 			ExternalInputs: []*sir.FileInput{
 				{RelPath: "packages/ext/used.sheer", Source: usedExtSrc, Package: "ext.used", IsExternal: true},
@@ -160,8 +160,8 @@ pub fn bounded(x: Int32) -> Int32
 }
 `
 	prog := sir.CheckFiles(nil, []*sir.FileInput{
-		{RelPath: "lib/limits.sheer", Source: libSrc, Layer: sir.LayerDomain},
-		{RelPath: "app/check.sheer", Source: appSrc, Layer: sir.LayerDomain},
+		{RelPath: "lib/limits.sheer", Source: libSrc, Layer: ""},
+		{RelPath: "app/check.sheer", Source: appSrc, Layer: ""},
 	}, sir.CheckOptions{})
 	if cst.HasErrors(prog.Diagnostics) {
 		t.Fatalf("unexpected SIR errors: %v", prog.Diagnostics)

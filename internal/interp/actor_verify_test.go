@@ -14,7 +14,7 @@ import (
 func mustCompileSingle(t *testing.T, src string) (*sir.Program, *interp.Runtime) {
 	t.Helper()
 	dir := t.TempDir()
-	manifest := "[package]\nname = \"test\"\nversion = \"0.0.1\"\n\n[layers]\nworkflow = [\"src/**\"]\n"
+	manifest := "[package]\nname = \"test\"\nversion = \"0.0.1\"\n\n[layers.workflow]\npaths = [\"src/**\"]\nallow_effects = [\"*\"]\nallow_actors = true\n"
 	if err := os.WriteFile(filepath.Join(dir, "sheer.toml"), []byte(manifest), 0o644); err != nil {
 		t.Fatalf("write sheer.toml: %v", err)
 	}

@@ -1390,7 +1390,7 @@ type Module struct {
 	Path           string
 	Package        string
 	FilePath       string
-	Layer          Layer
+	Layer          string
 	PublicBoundary bool
 	IsTestFile     bool
 	IsExternal     bool
@@ -1408,13 +1408,13 @@ type Module struct {
 }
 
 // NewModule initializes an empty Module with allocated symbol maps.
-func NewModule(path, pkg, filePath string, layer Layer) *Module {
+func NewModule(path, pkg, filePath, layer string) *Module {
 	return &Module{
 		Path:           path,
 		Package:        pkg,
 		FilePath:       filePath,
 		Layer:          layer,
-		PublicBoundary: layer == LayerService,
+		PublicBoundary: false,
 		Types:          make(map[string]*TypeDeclInfo),
 		Fns:            make(map[string]*FnSig),
 		Consts:         make(map[string]Type),

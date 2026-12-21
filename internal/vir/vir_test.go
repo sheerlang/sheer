@@ -103,7 +103,7 @@ func runZ3Batch(t *testing.T, z3Bin string, preamble []string, scripts []string)
 
 func checkSingle(t *testing.T, src string) *sir.Program {
 	t.Helper()
-	prog := sir.CheckSingleSource("test.sheer", src, sir.LayerService, false, sir.CheckOptions{})
+	prog := sir.CheckSingleSource("test.sheer", src, "", false, sir.CheckOptions{})
 	if cst.HasErrors(prog.Diagnostics) {
 		var msgs []string
 		for _, d := range prog.Diagnostics {

@@ -1489,10 +1489,13 @@ name = "audit4-test"
 version = "0.0.1"
 edition = "2026"
 
-[layers]
-domain = ["domain/**"]
-workflow = ["workflow/**"]
-service = ["service/**"]
+[layers.service]
+paths = ["service/**"]
+allow_std = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true
 `
 	if err := os.WriteFile(filepath.Join(dir, "sheer.toml"), []byte(manifest), 0o600); err != nil {
 		t.Fatalf("write sheer.toml: %v", err)

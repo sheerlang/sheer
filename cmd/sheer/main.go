@@ -72,7 +72,7 @@ Commands:
   verify  Run L2 SMT proof verification and L3 Pure-Go actor model checking
   diff    Run semantic contract, effect, and handler-wiring diff audit
   doc     Generate deterministic protocol-neutral Markdown specification docs
-  spec    Emit deterministic SpecGraph JSON (sheer.specgraph/v1)
+  spec    Emit deterministic SpecGraph JSON (sheer.specgraph/v2)
   build   Compile a Sheer package or file into a standalone Go 1.24+ binary or Go source dir
   run     Execute a Sheer package or file entrypoint (pub fn main())
   test    Run isolated Sheer @test functions
@@ -526,7 +526,7 @@ func checkSingleFile(path string) (*sir.Program, error) {
 
 	manifestRoot := findManifestRoot(filepath.Dir(absTarget))
 	if manifestRoot == "" {
-		return sir.CheckSingleSource(path, string(data), sir.LayerService, sir.IsTestFilePath(path), sir.CheckOptions{}), nil
+		return sir.CheckSingleSource(path, string(data), "", sir.IsTestFilePath(path), sir.CheckOptions{}), nil
 	}
 
 	manifest, manifestDiags := sir.LoadManifest(manifestRoot)
@@ -548,8 +548,22 @@ func checkSingleFile(path string) (*sir.Program, error) {
 	}
 	rel = filepath.ToSlash(rel)
 
-	layer, _ := manifest.ClassifyFile(rel)
-	return sir.CheckSingleSource(rel, string(data), layer, sir.IsTestFilePath(rel), sir.CheckOptions{
+	isTest := sir.IsTestFilePath(rel)
+	layer := ""
+	if manifest.Layered {
+		if isTest {
+			layer, _ = manifest.ClassifyTestFile(rel)
+		} else {
+			layer, _ = manifest.ClassifyFile(rel)
+		}
+	}
+	in := &sir.FileInput{
+		RelPath:    rel,
+		Source:     string(data),
+		Layer:      layer,
+		IsTestFile: isTest,
+	}
+	return sir.CheckFiles(manifest, []*sir.FileInput{in}, sir.CheckOptions{
 		ExternalInputs: extInputs,
 	}), nil
 }

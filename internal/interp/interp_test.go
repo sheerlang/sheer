@@ -57,7 +57,7 @@ func newRepoRuntime(t *testing.T, opts Options) *Runtime {
 	return rt
 }
 
-func checkInlineRuntime(t *testing.T, filename, src string, layer sir.Layer, isTest bool, opts Options) *Runtime {
+func checkInlineRuntime(t *testing.T, filename, src string, layer string, isTest bool, opts Options) *Runtime {
 	t.Helper()
 	prog := sir.CheckSingleSource(filename, src, layer, isTest, sir.CheckOptions{})
 	if cst.HasErrors(prog.Diagnostics) {
@@ -998,7 +998,7 @@ pub fn minusAssign64(a: Int64, b: Int64) -> Int64 {
     return x
 }
 `
-	rt := checkInlineRuntime(t, "arith_all_traps.sheer", src, sir.LayerDomain, false, Options{})
+	rt := checkInlineRuntime(t, "arith_all_traps.sheer", src, "", false, Options{})
 	ctx := context.Background()
 	mod := "test.arith_all_traps"
 
@@ -1070,7 +1070,7 @@ pub fn bytesSlice(bs: Bytes, s: Int32, e: Int32) -> Bytes {
     return bs.slice(s..<e)
 }
 `
-	rt := checkInlineRuntime(t, "bounds_traps.sheer", src, sir.LayerDomain, false, Options{})
+	rt := checkInlineRuntime(t, "bounds_traps.sheer", src, "", false, Options{})
 	ctx := context.Background()
 	mod := "test.bounds_traps"
 
@@ -1220,7 +1220,7 @@ pub fn assertFalseFn() -> Int32 {
     return 1
 }
 `
-	rt := checkInlineRuntime(t, "contract_traps.sheer", src, sir.LayerWorkflow, false, Options{})
+	rt := checkInlineRuntime(t, "contract_traps.sheer", src, "", false, Options{})
 	ctx := context.Background()
 	mod := "test.contract_traps"
 
@@ -1292,13 +1292,13 @@ pub fn infiniteRecursion(n: Int32) -> Int32 {
 	mod := "test.limit_traps"
 
 	t.Run("step_limit_infinite_while", func(t *testing.T) {
-		rt := checkInlineRuntime(t, "limit_traps.sheer", src, sir.LayerDomain, false, Options{StepLimit: 1000})
+		rt := checkInlineRuntime(t, "limit_traps.sheer", src, "", false, Options{StepLimit: 1000})
 		_, trap := rt.EvalFunction(ctx, mod, "infiniteLoop", nil, nil)
 		assertTrapCode(t, trap, TrapStepLimit)
 	})
 
 	t.Run("max_call_depth_infinite_recursion", func(t *testing.T) {
-		rt := checkInlineRuntime(t, "limit_traps.sheer", src, sir.LayerDomain, false, Options{MaxCallDepth: 64})
+		rt := checkInlineRuntime(t, "limit_traps.sheer", src, "", false, Options{MaxCallDepth: 64})
 		_, trap := rt.EvalFunction(ctx, mod, "infiniteRecursion", []Value{Int32Val(0)}, nil)
 		assertTrapCode(t, trap, TrapStackOverflow)
 	})
@@ -1370,7 +1370,7 @@ pub fn testClosureImmutableSnapshot() -> Bool {
     return reader() == 48 && box.mid.leaf.count == 999 && box.mid.items.len() == 3
 }
 `
-		rt := checkInlineRuntime(t, "mvs_copyout.sheer", src, sir.LayerDomain, false, Options{})
+		rt := checkInlineRuntime(t, "mvs_copyout.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.mvs_copyout", "testNestedCopyOut", nil, nil)
 		if trap != nil || !EqualValues(got, TrueValue) {
 			t.Fatalf("testNestedCopyOut() = (%v, %v), want true", got, trap)
@@ -1436,7 +1436,7 @@ pub fn checkSiblingInvisibility() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "with_sibling.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "with_sibling.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.with_sibling", "checkSiblingInvisibility", nil, nil)
 		if trap != nil {
 			t.Fatalf("checkSiblingInvisibility trap: %v", trap)
@@ -1489,7 +1489,7 @@ pub fn runStackedDecorators() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "decorator_stack.sheer", src, sir.LayerWorkflow, false, Options{MaxCallDepth: 32})
+		rt := checkInlineRuntime(t, "decorator_stack.sheer", src, "", false, Options{MaxCallDepth: 32})
 		got, trap := rt.EvalFunction(ctx, "test.decorator_stack", "runStackedDecorators", nil, nil)
 		if trap != nil {
 			t.Fatalf("runStackedDecorators trap: %v", trap)
@@ -1589,7 +1589,7 @@ pub fn checkTxImmunity() -> Result<String, String>
     }
 }
 `
-		rt := checkInlineRuntime(t, "tx_immunity.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "tx_immunity.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.tx_immunity", "checkTxImmunity", nil, nil)
 		if trap != nil {
 			t.Fatalf("checkTxImmunity trap: %v", trap)
@@ -1683,7 +1683,7 @@ pub fn runConcurrent16() -> RaceSummary
     }
 }
 `
-		rt := checkInlineRuntime(t, "actor_concurrent_reserve.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "actor_concurrent_reserve.sheer", src, "", false, Options{})
 		want := &StructVal{
 			Module: "test.actor_concurrent_reserve",
 			Name:   "RaceSummary",
@@ -1755,7 +1755,7 @@ pub fn doBreakEnsures(l: SafeLedger) -> Int32 effects { stateful } { return l.mu
 pub fn doReserveOne(l: SafeLedger) -> Int32 effects { stateful } { return l.reserveOne() }
 pub fn doAvailable(l: SafeLedger) -> Int32 effects { stateful } { return l.availableQty() }
 `
-		rt := checkInlineRuntime(t, "actor_zero_poison.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "actor_zero_poison.sheer", src, "", false, Options{})
 		mod := "test.actor_zero_poison"
 		ledger, trap := rt.EvalFunction(ctx, mod, "makeLedger", nil, nil)
 		if trap != nil {
@@ -1833,7 +1833,7 @@ pub fn runChildTrap() -> Int32
     }
 }
 `
-		rt := checkInlineRuntime(t, "scope_child_trap.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "scope_child_trap.sheer", src, "", false, Options{})
 		mod := "test.scope_child_trap"
 
 		slowStarted := make(chan struct{})
@@ -1903,7 +1903,7 @@ pub fn runBodyTrap() -> Int32
     }
 }
 `
-		rt := checkInlineRuntime(t, "scope_body_trap.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "scope_body_trap.sheer", src, "", false, Options{})
 		mod := "test.scope_body_trap"
 
 		childStarted := make(chan struct{})
@@ -1994,7 +1994,7 @@ pub fn nestedChildTrap() -> Int32
     }
 }
 `
-		rt := checkInlineRuntime(t, "nested_scope.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "nested_scope.sheer", src, "", false, Options{})
 		mod := "test.nested_scope"
 
 		got, trap := rt.EvalFunction(ctx, mod, "computeNested", nil, nil)
@@ -2151,7 +2151,7 @@ pub fn runNested() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0_1a.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0_1a.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.audit.p0_1a", "runDirect", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("OUTER")) {
 			t.Fatalf("runDirect() = (%v, %v), want \"OUTER\"", got, trap)
@@ -2246,7 +2246,7 @@ pub fn runLocalAndForward() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0_1b.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0_1b.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.audit.p0_1b", "runForward", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("OUTER")) {
 			t.Fatalf("runForward() = (%v, %v), want \"OUTER\"", got, trap)
@@ -2315,7 +2315,7 @@ pub fn runWithoutCallerWho() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0_1c.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0_1c.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.audit.p0_1c", "runWithCallerWhoAndAudit", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("IMPL|OUTER_AUDIT")) {
 			t.Fatalf("runWithCallerWhoAndAudit() = (%v, %v), want \"IMPL|OUTER_AUDIT\"", got, trap)
@@ -2365,7 +2365,7 @@ pub fn runList() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0_1d.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0_1d.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.audit.p0_1d", "runList", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("OUTER")) {
 			t.Fatalf("runList() = (%v, %v), want \"OUTER\"", got, trap)
@@ -2428,7 +2428,7 @@ pub fn runAll() -> String {
     return "${a}|${b}|${c}|${d}|${e}|${f}"
 }
 `
-		rt := checkInlineRuntime(t, "p0_2.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0_2.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.audit.p0_2", "runAll", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("str|int|show-str|show-int|str|show-str")) {
 			t.Fatalf("runAll() = (%v, %v), want \"str|int|show-str|show-int|str|show-str\"", got, trap)
@@ -2462,7 +2462,7 @@ fn concurrentConstRead()
     assert total == 440
 }
 `
-		rt := checkInlineRuntime(t, "p0_3_test.sheer", src, sir.LayerWorkflow, true, Options{})
+		rt := checkInlineRuntime(t, "p0_3_test.sheer", src, "", true, Options{})
 		for round := 0; round < 5; round++ {
 			summary := rt.RunTests(ctx, "")
 			if summary.Passed != 1 || summary.Failed != 0 {
@@ -2498,7 +2498,7 @@ fn unitDiscardsErr() {
     boom()
 }
 `
-		rt := checkInlineRuntime(t, "p0_4_test.sheer", src, sir.LayerDomain, true, Options{})
+		rt := checkInlineRuntime(t, "p0_4_test.sheer", src, "", true, Options{})
 		summary := rt.RunTests(ctx, "")
 		if summary.Passed != 2 || summary.Failed != 1 {
 			t.Fatalf("RunTests summary = (passed=%d, failed=%d), want (2, 1)", summary.Passed, summary.Failed)
@@ -2576,7 +2576,7 @@ pub fn runRemoveTest() -> Bool {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p1_1_2.sheer", src, sir.LayerDomain, false, Options{})
+		rt := checkInlineRuntime(t, "p1_1_2.sheer", src, "", false, Options{})
 		mod := "test.audit.p1_1_2"
 
 		got, trap := rt.EvalFunction(ctx, mod, "safeAvg", []Value{Int32Val(10), Int32Val(0)}, nil)
@@ -2626,7 +2626,7 @@ pub fn unboundedHugeRange() -> Int64 {
     return c
 }
 `
-		rt := checkInlineRuntime(t, "p1_3.sheer", src, sir.LayerDomain, false, Options{StepLimit: 500})
+		rt := checkInlineRuntime(t, "p1_3.sheer", src, "", false, Options{StepLimit: 500})
 		mod := "test.audit.p1_3"
 
 		start := time.Now()
@@ -2652,7 +2652,7 @@ pub fn unboundedHugeRange() -> Int64 {
 		inputs := []*sir.FileInput{
 			{
 				RelPath: "src/domain/prod.sheer",
-				Layer:   sir.LayerDomain,
+				Layer:   "",
 				Source: `module app.prod
 
 pub interface Show {
@@ -2666,7 +2666,7 @@ pub fn render<T: Show>(x: T) -> String {
 			},
 			{
 				RelPath:    "src/domain/prod_test.sheer",
-				Layer:      sir.LayerDomain,
+				Layer:      "",
 				IsTestFile: true,
 				Source: `module app.prod_test
 
@@ -2713,7 +2713,7 @@ fn callProdGenericWithTestImpl() {
 		inputs := []*sir.FileInput{
 			{
 				RelPath: "src/domain/ab.sheer",
-				Layer:   sir.LayerDomain,
+				Layer:   "",
 				Source: `module a.b
 
 pub const c: Int32 = 999
@@ -2721,7 +2721,7 @@ pub const c: Int32 = 999
 			},
 			{
 				RelPath: "src/domain/caller.sheer",
-				Layer:   sir.LayerDomain,
+				Layer:   "",
 				Source: `module app.caller
 
 pub struct Inner {
@@ -2804,7 +2804,7 @@ pub fn checkOrd() -> Result<Bool, String> {
     return Ok(okBool && okStruct && okEnum && okRefined && okList && okOpt && okNan)
 }
 `
-		rt := checkInlineRuntime(t, "p1_7.sheer", src, sir.LayerDomain, false, Options{})
+		rt := checkInlineRuntime(t, "p1_7.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.audit.p1_7", "checkOrd", nil, nil)
 		if trap != nil || !EqualValues(got, NewOk(TrueValue)) {
 			t.Fatalf("checkOrd() = (%v, %v), want Ok(true)", got, trap)
@@ -2827,7 +2827,7 @@ pub fn sumPositive(items: List<Int32>) -> Int32 {
     return total
 }
 `
-		rt := checkInlineRuntime(t, "p1_8.sheer", src, sir.LayerDomain, false, Options{})
+		rt := checkInlineRuntime(t, "p1_8.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.audit.p1_8", "sumPositive", []Value{&ListVal{Elems: []Value{Int32Val(3), Int32Val(4)}}}, nil)
 		if trap != nil || !EqualValues(got, Int32Val(7)) {
 			t.Fatalf("sumPositive([3,4]) = (%v, %v), want 7", got, trap)
@@ -2872,7 +2872,7 @@ pub fn hugeCap() -> List<Int32> {
     return List.withCapacity(20000000)
 }
 `
-		rt := checkInlineRuntime(t, "p2_4_7.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p2_4_7.sheer", src, "", false, Options{})
 		mod := "test.audit.p2_4_7"
 
 		c, trap := rt.EvalFunction(ctx, mod, "makeCounter", []Value{Int32Val(10)}, nil)
@@ -2935,7 +2935,7 @@ pub fn run() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0_a_direct.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0_a_direct.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.reaudit.p0_a_direct", "run", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("CALL")) {
 			t.Fatalf("run() = (%v, %v), want \"CALL\"", got, trap)
@@ -3004,7 +3004,7 @@ pub fn runBoth() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0_a_containers.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0_a_containers.sheer", src, "", false, Options{})
 		for _, tc := range []struct {
 			fn   string
 			want string
@@ -3055,7 +3055,7 @@ pub fn run() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0_a_apply.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0_a_apply.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.reaudit.p0_a_apply", "run", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("CALL")) {
 			t.Fatalf("run() = (%v, %v), want \"CALL\"", got, trap)
@@ -3114,7 +3114,7 @@ pub fn runHoNoOuterWho() -> String {
     )
 }
 `
-		rt := checkInlineRuntime(t, "p0_a_ho.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0_a_ho.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.reaudit.p0_a_ho", "runHo", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("K")) {
 			t.Fatalf("runHo() = (%v, %v), want \"K\"", got, trap)
@@ -3180,7 +3180,7 @@ pub fn runHijack() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0_a_guard.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0_a_guard.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.reaudit.p0_a_guard", "runGOuter", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("G1|OUTER")) {
 			t.Fatalf("runGOuter() = (%v, %v), want \"G1|OUTER\"", got, trap)
@@ -3240,7 +3240,7 @@ pub fn runAll() -> String {
     return "${direct}|${generic}|${eff}"
 }
 `
-		rt := checkInlineRuntime(t, "p1_b_result.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p1_b_result.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.reaudit.p1_b_result", "runAll", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("res-bool|res-bool|eff-bool")) {
 			t.Fatalf("runAll() = (%v, %v), want \"res-bool|res-bool|eff-bool\"", got, trap)
@@ -3282,7 +3282,7 @@ pub fn runAll() -> String {
     return "${direct}|${generic}"
 }
 `
-		rt := checkInlineRuntime(t, "p1_b_option.sheer", src, sir.LayerDomain, false, Options{})
+		rt := checkInlineRuntime(t, "p1_b_option.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.reaudit.p1_b_option", "runAll", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("opt-bool|opt-bool")) {
 			t.Fatalf("runAll() = (%v, %v), want \"opt-bool|opt-bool\"", got, trap)
@@ -3320,7 +3320,7 @@ pub fn runAll() -> String {
     return "${direct}|${generic}"
 }
 `
-		rt := checkInlineRuntime(t, "p1_b_fnval.sheer", src, sir.LayerDomain, false, Options{})
+		rt := checkInlineRuntime(t, "p1_b_fnval.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.reaudit.p1_b_fnval", "runAll", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("opt-i32|opt-i32")) {
 			t.Fatalf("runAll() = (%v, %v), want \"opt-i32|opt-i32\"", got, trap)
@@ -3354,7 +3354,7 @@ pub fn sumChecked() -> Int32 {
     return acc
 }
 `
-		rt := checkInlineRuntime(t, "p2_for_with.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p2_for_with.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.reaudit.p2_for_with", "sumChecked", nil, nil)
 		if trap != nil || !EqualValues(got, Int32Val(6)) {
 			t.Fatalf("sumChecked() = (%v, %v), want 6", got, trap)
@@ -3406,7 +3406,7 @@ pub fn run() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0ap_logged_quiet.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0ap_logged_quiet.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.p0aprime.logged_quiet", "run", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("silent:audit")) {
 			t.Fatalf("run() = (%v, %v), want \"silent:audit\"", got, trap)
@@ -3449,7 +3449,7 @@ pub fn run() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0ap_wrap_both_direct.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0ap_wrap_both_direct.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.p0aprime.wrap_both_direct", "run", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("INNER|OUTER")) {
 			t.Fatalf("run() = (%v, %v), want \"INNER|OUTER\"", got, trap)
@@ -3498,7 +3498,7 @@ pub fn run() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0ap_wrap_both_apply.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0ap_wrap_both_apply.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.p0aprime.wrap_both_apply", "run", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("INNER|OUTER")) {
 			t.Fatalf("run() = (%v, %v), want \"INNER|OUTER\"", got, trap)
@@ -3541,7 +3541,7 @@ pub fn run() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0ap_fnval_apply_both.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0ap_fnval_apply_both.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.p0aprime.fnval_apply_both", "run", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("INNER|OUTER")) {
 			t.Fatalf("run() = (%v, %v), want \"INNER|OUTER\"", got, trap)
@@ -3587,7 +3587,7 @@ pub fn run() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0ap_compose_two_rows.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0ap_compose_two_rows.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.p0aprime.compose_two_rows", "run", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("OUTER|INNER")) {
 			t.Fatalf("run() = (%v, %v), want \"OUTER|INNER\"", got, trap)
@@ -3627,7 +3627,7 @@ pub fn run() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0ap_mk_effects_e.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0ap_mk_effects_e.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.p0aprime.mk_effects_e", "run", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("CALL|CALL")) {
 			t.Fatalf("run() = (%v, %v), want \"CALL|CALL\"", got, trap)
@@ -3691,7 +3691,7 @@ pub fn runLocalBoth() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0ap_double_wrap.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0ap_double_wrap.sheer", src, "", false, Options{})
 		for _, tc := range []struct {
 			fn   string
 			want string
@@ -3777,7 +3777,7 @@ pub fn runMk2() -> String {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p0ap_dual_use.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p0ap_dual_use.sheer", src, "", false, Options{})
 		got, trap := rt.EvalFunction(ctx, "test.p0aprime.dual_use", "runQuiet2", nil, nil)
 		if trap != nil || !EqualValues(got, StringVal("silent:audit/CALL:CALL")) {
 			t.Fatalf("runQuiet2() = (%v, %v), want \"silent:audit/CALL:CALL\"", got, trap)
@@ -4863,7 +4863,7 @@ pub fn run() -> String {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rt := checkInlineRuntime(t, tc.name+".sheer", "module test.symrow."+tc.name+"\n"+commonPrelude+tc.src, sir.LayerWorkflow, false, Options{})
+			rt := checkInlineRuntime(t, tc.name+".sheer", "module test.symrow."+tc.name+"\n"+commonPrelude+tc.src, "", false, Options{})
 			got, trap := rt.EvalFunction(ctx, "test.symrow."+tc.name, "run", nil, nil)
 			if trap != nil || !EqualValues(got, StringVal(tc.want)) {
 				t.Errorf("%s: got (%v, %v), want %q", tc.name, got, trap, tc.want)
@@ -4904,7 +4904,7 @@ pub fn runSameFrameMissingWho() -> String effects { Who } {
     return host(op: () => Who.name(), k: idWho)
 }
 `
-		rt := checkInlineRuntime(t, "i4_trap.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "i4_trap.sheer", src, "", false, Options{})
 		_, trap1 := rt.EvalFunction(ctx, "test.symrow.i4_trap", "runDirect", nil, nil)
 		assertTrapCode(t, trap1, TrapUnhandledEffect)
 		_, trap2 := rt.EvalFunction(ctx, "test.symrow.i4_trap", "runSameFrameMissingWho", nil, nil)
@@ -5006,7 +5006,7 @@ pub fn testAssocFnValues() -> Int32 {
     return b.val + z().value() + ls.len()
 }
 `
-		rt := checkInlineRuntime(t, "p1_3_fnref.sheer", src, sir.LayerDomain, false, Options{})
+		rt := checkInlineRuntime(t, "p1_3_fnref.sheer", src, "", false, Options{})
 
 		got, trap := rt.EvalFunction(ctx, "test.p1_3.fnref", "testPctFromLocalOk", nil, nil)
 		if trap != nil || !EqualValues(got, Int32Val(20)) {
@@ -5132,7 +5132,7 @@ pub fn runBuggyWrongResult() -> Int32 {
     }
 }
 `
-		rt := checkInlineRuntime(t, "p1_4_eff_mut.sheer", src, sir.LayerWorkflow, false, Options{})
+		rt := checkInlineRuntime(t, "p1_4_eff_mut.sheer", src, "", false, Options{})
 
 		got, trap := rt.EvalFunction(ctx, "test.p1_4.eff_mut", "runGoodScoped", nil, nil)
 		if trap != nil || !EqualValues(got, Int32Val(240)) {

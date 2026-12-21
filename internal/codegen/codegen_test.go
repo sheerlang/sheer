@@ -23,7 +23,7 @@ func exeName(base string) string {
 	return base
 }
 
-func checkSingleTestProg(t *testing.T, src string, layer sir.Layer, isTest bool) *sir.Program {
+func checkSingleTestProg(t *testing.T, src string, layer string, isTest bool) *sir.Program {
 	t.Helper()
 	filePath := "app/main.sheer"
 	if isTest {
@@ -121,7 +121,7 @@ func TestCodegen_RepoExamples_HelloCLIAndUnitTests(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", path, err)
 		}
-		prog := sir.CheckSingleSource(path, string(data), sir.LayerService, false, sir.CheckOptions{})
+		prog := sir.CheckSingleSource(path, string(data), "", false, sir.CheckOptions{})
 		if cst.HasErrors(prog.Diagnostics) {
 			t.Fatalf("SIR errors: %+v", prog.Diagnostics)
 		}
@@ -141,7 +141,7 @@ func TestCodegen_RepoExamples_HelloCLIAndUnitTests(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", path, err)
 		}
-		prog := sir.CheckSingleSource(path, string(data), sir.LayerWorkflow, true, sir.CheckOptions{})
+		prog := sir.CheckSingleSource(path, string(data), "", true, sir.CheckOptions{})
 		if cst.HasErrors(prog.Diagnostics) {
 			t.Fatalf("SIR errors: %+v", prog.Diagnostics)
 		}
@@ -165,20 +165,20 @@ func TestCodegen_RepoExamples_HelloCLIAndUnitTests(t *testing.T) {
 	t.Run("AllDomainAndWorkflowExamples_GenerateAndCompile", func(t *testing.T) {
 		exampleFiles := []struct {
 			rel   string
-			layer sir.Layer
+			layer string
 		}{
-			{"examples/domain/01_types_and_methods.sheer", sir.LayerDomain},
-			{"examples/domain/02_collections_and_mvs.sheer", sir.LayerDomain},
-			{"examples/domain/03_generics_and_interface.sheer", sir.LayerDomain},
-			{"examples/domain/04_contracts_and_loops.sheer", sir.LayerDomain},
-			{"examples/domain/05_contextual_identifiers.sheer", sir.LayerDomain},
-			{"examples/domain/06_sensitive_and_doc.sheer", sir.LayerDomain},
-			{"examples/workflow/07_effects_and_idempotent.sheer", sir.LayerWorkflow},
-			{"examples/workflow/08_multi_instance_migration.sheer", sir.LayerWorkflow},
-			{"examples/workflow/09_tx_derivation_and_sealed.sheer", sir.LayerWorkflow},
-			{"examples/workflow/10_row_polymorphism_retry.sheer", sir.LayerWorkflow},
-			{"examples/workflow/11_actor_stock_ledger.sheer", sir.LayerWorkflow},
-			{"examples/workflow/12_structured_concurrency.sheer", sir.LayerWorkflow},
+			{"examples/domain/01_types_and_methods.sheer", ""},
+			{"examples/domain/02_collections_and_mvs.sheer", ""},
+			{"examples/domain/03_generics_and_interface.sheer", ""},
+			{"examples/domain/04_contracts_and_loops.sheer", ""},
+			{"examples/domain/05_contextual_identifiers.sheer", ""},
+			{"examples/domain/06_sensitive_and_doc.sheer", ""},
+			{"examples/workflow/07_effects_and_idempotent.sheer", ""},
+			{"examples/workflow/08_multi_instance_migration.sheer", ""},
+			{"examples/workflow/09_tx_derivation_and_sealed.sheer", ""},
+			{"examples/workflow/10_row_polymorphism_retry.sheer", ""},
+			{"examples/workflow/11_actor_stock_ledger.sheer", ""},
+			{"examples/workflow/12_structured_concurrency.sheer", ""},
 		}
 		for _, ef := range exampleFiles {
 			t.Run(ef.rel, func(t *testing.T) {
@@ -341,7 +341,7 @@ pub fn main()
     Stdio.println("OK:${DERIVED}:${sumF}:${ts}:${tagged}:${total}")
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerService, false)
+		prog := checkSingleTestProg(t, src, "", false)
 		stdout, stderr, code := buildAndRun(t, prog, codegen.Options{Mode: codegen.ModeMain}, nil, nil)
 		if code != 0 || stderr != "" {
 			t.Fatalf("failed: code=%d stderr=%q stdout=%q", code, stderr, stdout)
@@ -359,7 +359,7 @@ pub fn main() {
     let _ = x + 1
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerService, false)
+		prog := checkSingleTestProg(t, src, "", false)
 		_, stderr, code := buildAndRun(t, prog, codegen.Options{Mode: codegen.ModeMain}, nil, nil)
 		if code == 0 || !strings.Contains(stderr, "SHR-TRAP-OVERFLOW") {
 			t.Fatalf("expected SHR-TRAP-OVERFLOW exit != 0, got code=%d stderr=%q", code, stderr)
@@ -373,7 +373,7 @@ pub fn main() {
     let _ = 10 / z
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerService, false)
+		prog := checkSingleTestProg(t, src, "", false)
 		_, stderr, code := buildAndRun(t, prog, codegen.Options{Mode: codegen.ModeMain}, nil, nil)
 		if code == 0 || !strings.Contains(stderr, "SHR-TRAP-DIVZERO") {
 			t.Fatalf("expected SHR-TRAP-DIVZERO exit != 0, got code=%d stderr=%q", code, stderr)
@@ -386,7 +386,7 @@ pub fn main() -> Result<Unit, String> {
     return Err("bad config")
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerService, false)
+		prog := checkSingleTestProg(t, src, "", false)
 		_, stderr, code := buildAndRun(t, prog, codegen.Options{Mode: codegen.ModeMain}, nil, nil)
 		if code != 1 || strings.TrimSpace(stderr) != "error: bad config" {
 			t.Fatalf("expected exit 1 + 'error: bad config', got code=%d stderr=%q", code, stderr)
@@ -400,7 +400,7 @@ fn testReturnsErr() -> Result<Unit, String> {
     return Err("boom")
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerWorkflow, true)
+		prog := checkSingleTestProg(t, src, "", true)
 		stdout, _, code := buildAndRun(t, prog, codegen.Options{Mode: codegen.ModeTest}, nil, nil)
 		if code != 1 || !strings.Contains(stdout, "FAIL app_test.testReturnsErr") || !strings.Contains(stdout, "SHR-TRAP-RUNTIME") {
 			t.Fatalf("expected FAIL + SHR-TRAP-RUNTIME, got code=%d stdout=%q", code, stdout)
@@ -599,7 +599,7 @@ fn testModeBAndDerivedTxHandlesFormAAndFormB() -> Result<Unit, String> {
     return Ok(())
 }
 `
-	prog := checkSingleTestProg(t, src, sir.LayerWorkflow, true)
+	prog := checkSingleTestProg(t, src, "", true)
 	stdout, stderr, code := buildAndRun(t, prog, codegen.Options{Mode: codegen.ModeTest}, nil, nil)
 	if code != 0 || stderr != "" {
 		t.Fatalf("failed: code=%d stderr=%q stdout=%q", code, stderr, stdout)
@@ -691,7 +691,7 @@ fn testTaskScopeFanOutAndEarlyReturn() -> Result<Unit, String> {
     return Ok(())
 }
 `
-	prog := checkSingleTestProg(t, src, sir.LayerWorkflow, true)
+	prog := checkSingleTestProg(t, src, "", true)
 	stdout, stderr, code := buildAndRun(t, prog, codegen.Options{Mode: codegen.ModeTest}, nil, nil)
 	if code != 0 || stderr != "" {
 		t.Fatalf("failed: code=%d stderr=%q stdout=%q", code, stderr, stdout)
@@ -716,7 +716,7 @@ fn testExceedLimitTraps() {
     let _ = v.deposit(20)
 }
 `
-	trapProg := checkSingleTestProg(t, trapSrc, sir.LayerWorkflow, true)
+	trapProg := checkSingleTestProg(t, trapSrc, "", true)
 	trapOut, _, trapCode := buildAndRun(t, trapProg, codegen.Options{Mode: codegen.ModeTest}, nil, nil)
 	if trapCode != 1 || !strings.Contains(trapOut, "SHR-TRAP-CONTRACT") {
 		t.Fatalf("expected SHR-TRAP-CONTRACT failure, got code=%d out=%q", trapCode, trapOut)
@@ -742,7 +742,7 @@ fn testChildDivZeroBeatsEarlyReturn() -> Result<Unit, String> {
     return Ok(())
 }
 `
-	rootTrapProg := checkSingleTestProg(t, rootTrapSrc, sir.LayerWorkflow, true)
+	rootTrapProg := checkSingleTestProg(t, rootTrapSrc, "", true)
 	rootTrapOut, _, rootTrapCode := buildAndRun(t, rootTrapProg, codegen.Options{Mode: codegen.ModeTest}, nil, nil)
 	if rootTrapCode != 1 || !strings.Contains(rootTrapOut, "SHR-TRAP-DIVZERO") {
 		t.Fatalf("expected SHR-TRAP-DIVZERO root-cause trap priority, got code=%d out=%q", rootTrapCode, rootTrapOut)
@@ -753,7 +753,7 @@ func TestWriteOutput_MarkerProtection(t *testing.T) {
 	src := `module app
 pub fn main() {}
 `
-	prog := checkSingleTestProg(t, src, sir.LayerService, false)
+	prog := checkSingleTestProg(t, src, "", false)
 	out, err := codegen.Generate(prog, codegen.Options{Mode: codegen.ModeMain})
 	if err != nil {
 		t.Fatalf("Generate failed: %v", err)

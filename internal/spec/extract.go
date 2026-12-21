@@ -63,27 +63,64 @@ func Extract(prog *sir.Program, opts ExtractOptions) (*SpecGraph, []cst.Diagnost
 }
 
 func extractPackageInfo(m *sir.Manifest) PackageInfo {
-	info := PackageInfo{
-		Layers: LayerConfigSpec{
-			Domain:   []string{},
-			Workflow: []string{},
-			Service:  []string{},
-		},
-	}
 	if m == nil {
-		return info
+		return PackageInfo{}
 	}
-	info.Name = m.PackageName
-	info.Version = m.Version
-	info.Edition = m.Edition
-	if len(m.Layers.Domain) > 0 {
-		info.Layers.Domain = slices.Clone(m.Layers.Domain)
+	canonName := m.CanonicalName
+	if canonName == "" && m.PackageName != "" {
+		canonName = sir.CanonicalPackageNamespace(m.PackageName)
 	}
-	if len(m.Layers.Workflow) > 0 {
-		info.Layers.Workflow = slices.Clone(m.Layers.Workflow)
+	info := PackageInfo{
+		Name:          m.PackageName,
+		CanonicalName: canonName,
+		Version:       m.Version,
+		Edition:       m.Edition,
+		Layered:       m.Layered,
 	}
-	if len(m.Layers.Service) > 0 {
-		info.Layers.Service = slices.Clone(m.Layers.Service)
+	if m.Layered && len(m.Layers) > 0 {
+		info.Layers = make([]LayerSpec, 0, len(m.Layers))
+		for _, rule := range m.Layers {
+			if rule == nil {
+				continue
+			}
+			paths := slices.Clone(rule.Paths)
+			if paths == nil {
+				paths = []string{}
+			}
+			info.Layers = append(info.Layers, LayerSpec{
+				Name:             rule.Name,
+				Paths:            paths,
+				DependsOn:        slices.Clone(rule.DependsOn),
+				AllowStd:         slices.Clone(rule.AllowStd),
+				AllowDeps:        slices.Clone(rule.AllowDeps),
+				AllowEffects:     slices.Clone(rule.AllowEffects),
+				AllowEffectDecls: rule.AllowEffectDecls,
+				AllowActors:      rule.AllowActors,
+				AllowMain:        rule.AllowMain,
+				PublicBoundary:   rule.PublicBoundary,
+			})
+		}
+	}
+	if len(m.Deps) > 0 {
+		deps := slices.Clone(m.Deps)
+		slices.SortFunc(deps, func(a, b sir.DepSpec) int {
+			return cmp.Compare(a.Alias, b.Alias)
+		})
+		info.Dependencies = make([]DependencySpec, 0, len(deps))
+		for _, d := range deps {
+			target := d.Path
+			if d.Source == "git" {
+				target = d.Git
+			}
+			info.Dependencies = append(info.Dependencies, DependencySpec{
+				Alias:         d.Alias,
+				CanonicalName: d.ExpectedCanonicalName(),
+				Source:        d.Source,
+				Target:        target,
+				Subdir:        d.Subdir,
+				Rev:           d.Rev,
+			})
+		}
 	}
 	return info
 }
@@ -170,9 +207,11 @@ func indexModuleDecls(file *cst.File) *moduleDeclIndex {
 
 func extractModuleSpec(prog *sir.Program, mod *sir.Module, opts ExtractOptions) (ModuleSpec, []EffectCallEdge) {
 	ms := ModuleSpec{
-		Path:  mod.Path,
-		Layer: mod.Layer.String(),
-		File:  mod.FilePath,
+		Path:           mod.Path,
+		Package:        mod.Package,
+		Layer:          mod.Layer,
+		PublicBoundary: mod.PublicBoundary,
+		File:           mod.FilePath,
 	}
 	if mod.File != nil && mod.File.Module != nil {
 		ms.Doc, ms.Why = extractDocWhy(mod.File.Module.Attrs)

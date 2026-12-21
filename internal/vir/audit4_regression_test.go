@@ -440,7 +440,7 @@ pub fn bad() {
 			// Intentionally bypass SIR error check to verify VIR defense-in-depth!
 			prog := sir.CheckFiles(nil, []*sir.FileInput{{
 				RelPath: "test.sheer",
-				Layer:   sir.LayerDomain,
+				Layer:   "",
 				Source:  tc.src,
 			}}, sir.CheckOptions{})
 			vprog := vir.Lower(prog, vir.LowerOptions{})

@@ -9,7 +9,7 @@ import (
 
 func checkTestSrc(t *testing.T, src string) *Program {
 	t.Helper()
-	return CheckSingleSource("app/main.sheer", src, LayerService, false, CheckOptions{})
+	return CheckSingleSource("app/main.sheer", src, "", false, CheckOptions{})
 }
 
 func assertNoErrors(t *testing.T, prog *Program) {

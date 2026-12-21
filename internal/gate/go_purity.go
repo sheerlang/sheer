@@ -26,6 +26,7 @@ var deterministicCorePrefixes = []string{
 	"internal/codegen/",
 	"internal/spec/",
 	"internal/verify/",
+	"internal/pkg/",
 }
 
 type pkgImportInfo struct {

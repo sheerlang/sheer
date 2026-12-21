@@ -15,7 +15,7 @@ type FileInput struct {
 	Source     string    // optional if File != nil
 	File       *cst.File // pre-parsed CST file; parsed and linted from Source if nil
 	Package    string    // package name (defaults to manifest.PackageName; external packages e.g. "ext")
-	Layer      Layer     // optional override if manifest == nil (otherwise classified via manifest)
+	Layer      string    // optional layer name override if manifest == nil (otherwise classified via manifest; "" = unlayered)
 	IsTestFile bool      // auto-detected via IsTestFilePath(RelPath) if false
 	IsExternal bool      // true for external packages like packages/ext/postgres.sheer
 }
@@ -95,26 +95,9 @@ func (p *Program) LookupType(mod, name string) *TypeDeclInfo {
 	return m.Types[name]
 }
 
-// CheckExternalModuleAccess enforces the service-layer restriction for external
-// driver paths (`ext` / `ext.*`) even when the external driver source is absent.
-func CheckExternalModuleAccess(from *Module, targetModPath string, span cst.Span) []cst.Diagnostic {
-	if from == nil || !IsExternalDriverPath(targetModPath) {
-		return nil
-	}
-	if !from.IsExternal && from.Layer != LayerUnknown && from.Layer < LayerService {
-		return []cst.Diagnostic{{
-			Code:     "SHR-LAYER-VIOLATION",
-			Severity: cst.SeverityError,
-			File:     from.FilePath,
-			Span:     span,
-			Message:  fmt.Sprintf("layer `%s` cannot import external driver `%s` (requires `service` layer)", from.Layer, targetModPath),
-		}}
-	}
-	return nil
-}
-
 // CheckModuleAccess looks up targetModPath in p.moduleByPath and enforces
-// Sheer's 3-layer dependency matrix and production/test-file isolation rules.
+// known `std.*` namespaces and production/test-file isolation rules
+// (`SHR-LAYER-TEST-IMPORT`). Generic [layers.<name>] checks run in checkProgramLayers.
 // If targetModPath is not found in p.moduleByPath, it returns (nil, nil).
 func (p *Program) CheckModuleAccess(from *Module, targetModPath string, span cst.Span) (*Module, []cst.Diagnostic) {
 	if p == nil || from == nil {
@@ -122,8 +105,7 @@ func (p *Program) CheckModuleAccess(from *Module, targetModPath string, span cst
 	}
 
 	if targetModPath == "std" || strings.HasPrefix(targetModPath, "std.") {
-		minLayer, known := StdModuleMinLayer(targetModPath)
-		if !known {
+		if !IsKnownStdModule(targetModPath) {
 			return nil, []cst.Diagnostic{{
 				Code:     "SHR-LAYER-VIOLATION",
 				Severity: cst.SeverityError,
@@ -136,17 +118,7 @@ func (p *Program) CheckModuleAccess(from *Module, targetModPath string, span cst
 		if !ok || targetMod == nil {
 			return nil, nil
 		}
-		var diags []cst.Diagnostic
-		if !from.IsExternal && from.Layer != LayerUnknown && from.Layer < minLayer {
-			diags = append(diags, cst.Diagnostic{
-				Code:     "SHR-LAYER-VIOLATION",
-				Severity: cst.SeverityError,
-				File:     from.FilePath,
-				Span:     span,
-				Message:  fmt.Sprintf("layer `%s` cannot import `%s` (requires `%s` layer)", from.Layer, targetModPath, minLayer),
-			})
-		}
-		return targetMod, diags
+		return targetMod, nil
 	}
 
 	targetMod, ok := p.moduleByPath[targetModPath]
@@ -162,20 +134,6 @@ func (p *Program) CheckModuleAccess(from *Module, targetModPath string, span cst
 			File:     from.FilePath,
 			Span:     span,
 			Message:  fmt.Sprintf("production module %q cannot import test module %q", from.Path, targetMod.Path),
-		})
-	}
-
-	if IsExternalDriverPath(targetModPath) {
-		diags = append(diags, CheckExternalModuleAccess(from, targetModPath, span)...)
-	} else if !from.IsExternal &&
-		from.Layer != LayerUnknown && targetMod.Layer != LayerUnknown &&
-		from.Layer < targetMod.Layer {
-		diags = append(diags, cst.Diagnostic{
-			Code:     "SHR-LAYER-VIOLATION",
-			Severity: cst.SeverityError,
-			File:     from.FilePath,
-			Span:     span,
-			Message:  fmt.Sprintf("layer `%s` cannot import `%s` from higher layer `%s`", from.Layer, targetMod.Path, targetMod.Layer),
 		})
 	}
 
@@ -625,26 +583,23 @@ func (r *resolver) pass1RegisterModules(inputs []*FileInput) {
 			continue
 		}
 
-		var layer Layer
+		isTest := in.IsTestFile || IsTestFilePath(relPath)
+
+		var layer string
 		if !in.IsExternal {
-			if r.prog.Manifest != nil {
+			if r.prog.Manifest != nil && r.prog.Manifest.Layered {
 				var ldiags []cst.Diagnostic
-				layer, ldiags = r.prog.Manifest.ClassifyFile(relPath)
+				if isTest {
+					layer, ldiags = r.prog.Manifest.ClassifyTestFile(relPath)
+				} else {
+					layer, ldiags = r.prog.Manifest.ClassifyFile(relPath)
+				}
 				r.prog.Diagnostics = append(r.prog.Diagnostics, ldiags...)
 			} else {
 				layer = in.Layer
-				if layer == LayerUnknown {
-					layer = LayerService
-				}
 			}
 		} else {
-			if in.Layer != LayerUnknown {
-				layer = in.Layer
-			} else if IsExternalDriverPath(modPath) {
-				layer = LayerService
-			} else {
-				layer = LayerDomain
-			}
+			layer = in.Layer
 		}
 
 		pkg := in.Package
@@ -662,8 +617,6 @@ func (r *resolver) pass1RegisterModules(inputs []*FileInput) {
 			}
 		}
 
-		isTest := in.IsTestFile || IsTestFilePath(relPath)
-
 		if existing, dup := r.prog.moduleByPath[modPath]; dup {
 			r.errorf(relPath, file.Module.Span, "SHR-RES-DUP-MOD",
 				"duplicate module path %q (already defined in %q)", modPath, existing.FilePath)
@@ -671,6 +624,11 @@ func (r *resolver) pass1RegisterModules(inputs []*FileInput) {
 		}
 
 		mod := NewModule(modPath, pkg, relPath, layer)
+		if !in.IsExternal && r.prog.Manifest != nil && r.prog.Manifest.Layered {
+			if rule := r.prog.Manifest.LayerByName[layer]; rule != nil {
+				mod.PublicBoundary = rule.PublicBoundary
+			}
+		}
 		mod.IsTestFile = isTest
 		mod.IsExternal = in.IsExternal
 		mod.File = file
@@ -760,13 +718,6 @@ func (r *resolver) pass2CollectDecls() {
 				})
 
 			case *cst.EffectDecl:
-				if mod.IsExternal && !IsExternalDriverPath(mod.Path) && mod.Layer < LayerWorkflow {
-					mod.Layer = LayerWorkflow
-				}
-				if !mod.IsExternal && mod.Layer == LayerDomain {
-					r.errorf(mod.FilePath, d.Span, "SHR-LAYER-VIOLATION",
-						"`effect` declaration %q is forbidden in `domain` layer", d.Name)
-				}
 				if checkTopDup(d.Name, d.Span) {
 					continue
 				}
@@ -794,13 +745,6 @@ func (r *resolver) pass2CollectDecls() {
 				})
 
 			case *cst.ActorDecl:
-				if mod.IsExternal && !IsExternalDriverPath(mod.Path) && mod.Layer < LayerWorkflow {
-					mod.Layer = LayerWorkflow
-				}
-				if !mod.IsExternal && mod.Layer == LayerDomain {
-					r.errorf(mod.FilePath, d.Span, "SHR-LAYER-VIOLATION",
-						"`actor` declaration %q is forbidden in `domain` layer", d.Name)
-				}
 				if checkTopDup(d.Name, d.Span) {
 					continue
 				}
@@ -821,20 +765,24 @@ func (r *resolver) pass2CollectDecls() {
 				r.constDecls[mod][d.Name] = d
 
 			case *cst.ImplDecl:
-				if !mod.IsExternal && mod.Layer == LayerDomain && d.Effects != nil && len(d.Effects.Items) > 0 {
-					r.errorf(mod.FilePath, d.Effects.Span, "SHR-LAYER-VIOLATION",
-						"effectful `impl` declaration is forbidden in `domain` layer")
-				}
+				// Handled in Pass 5 and checkProgramLayers.
 
 			case *cst.FnDecl:
-				if !mod.IsExternal && mod.Layer == LayerDomain && d.Effects != nil && len(d.Effects.Items) > 0 {
-					r.errorf(mod.FilePath, d.Effects.Span, "SHR-LAYER-VIOLATION",
-						"effectful function %q is forbidden in `domain` layer (only `effects {}` is permitted)", d.Name)
+				isTestAttr := hasAttr(d.Attrs, "test")
+				if isTestAttr {
+					if !mod.IsTestFile && d.Pub {
+						r.errorf(mod.FilePath, d.Span, "SHR-LAYER-VIOLATION",
+							"inline `@test` function %q in production file cannot be `pub`", d.Name)
+					}
+					if !isPlainFnDecl(d) {
+						r.errorf(mod.FilePath, d.Span, "SHR-LAYER-VIOLATION",
+							"`@test` function %q cannot have a receiver or `self` parameter", d.Name)
+					}
 				}
 				if isPlainFnDecl(d) {
-					if !mod.IsExternal && d.Name == "main" && d.Pub && mod.Layer != LayerUnknown && mod.Layer < LayerService {
+					if mod.IsTestFile && d.Name == "main" && d.Pub {
 						r.errorf(mod.FilePath, d.Span, "SHR-LAYER-VIOLATION",
-							"`pub fn main()` is forbidden in `%s` layer (allowed only in `service` layer)", mod.Layer)
+							"`pub fn main()` is forbidden in test file %q", mod.FilePath)
 					}
 					if checkTopDup(d.Name, d.Span) {
 						continue
@@ -843,7 +791,7 @@ func (r *resolver) pass2CollectDecls() {
 						Module:       mod.Path,
 						Name:         d.Name,
 						Pub:          d.Pub,
-						IsTest:       hasAttr(d.Attrs, "test"),
+						IsTest:       isTestAttr,
 						IsExclusive:  hasAttr(d.Attrs, "exclusive"),
 						IsIdempotent: hasAttr(d.Attrs, "idempotent"),
 						Decl:         d,
@@ -986,7 +934,7 @@ func (r *resolver) ensureMemberSet(mod *Module, typeName string) map[string]bool
 }
 
 // -----------------------------------------------------------------------------
-// Pass 3: Resolve Imports & Enforce 3-Layer Import Matrix
+// Pass 3: Resolve Imports & Production/Test Isolation
 // -----------------------------------------------------------------------------
 
 type importRequest struct {
@@ -995,54 +943,7 @@ type importRequest struct {
 	span       cst.Span
 }
 
-func (r *resolver) propagateExternalModuleLayers() {
-	for changed := true; changed; {
-		changed = false
-		for _, mod := range r.prog.Modules {
-			if mod == nil || !mod.IsExternal || IsExternalDriverPath(mod.Path) || mod.File == nil {
-				continue
-			}
-			for _, imp := range mod.File.Imports {
-				if imp == nil {
-					continue
-				}
-				var srcModPath string
-				if imp.Items != nil {
-					if len(imp.Path) == 0 {
-						continue
-					}
-					srcModPath = strings.Join(imp.Path, ".")
-				} else {
-					if len(imp.Path) < 2 {
-						continue
-					}
-					srcModPath = strings.Join(imp.Path[:len(imp.Path)-1], ".")
-				}
-				var targetLayer Layer
-				if srcModPath == "std" || strings.HasPrefix(srcModPath, "std.") {
-					if minLayer, known := StdModuleMinLayer(srcModPath); known {
-						targetLayer = minLayer
-					}
-				} else if IsExternalDriverPath(srcModPath) {
-					targetLayer = LayerService
-				} else if targetMod := r.prog.moduleByPath[srcModPath]; targetMod != nil {
-					targetLayer = targetMod.Layer
-				}
-				if targetLayer > mod.Layer {
-					mod.Layer = targetLayer
-					changed = true
-				}
-			}
-		}
-	}
-}
-
 func (r *resolver) pass3ResolveImports() {
-	// Propagate effective layers across external non-`ext.*` modules before
-	// checking user-layer import restrictions so a `domain` module cannot bypass
-	// layer checks via an external wrapper around `ext.*` or `std.net.*`.
-	r.propagateExternalModuleLayers()
-
 	for _, mod := range r.prog.Modules {
 		if mod == nil || mod.File == nil {
 			continue
@@ -1134,7 +1035,7 @@ func (r *resolver) pass3ResolveImports() {
 func (r *resolver) resolveImportedModule(mod *Module, srcModPath string, span cst.Span) (*Module, bool) {
 	// Hierarchical std.* namespaces.
 	if srcModPath == "std" || strings.HasPrefix(srcModPath, "std.") {
-		_, known := StdModuleMinLayer(srcModPath)
+		known := IsKnownStdModule(srcModPath)
 		targetMod, diags := r.prog.CheckModuleAccess(mod, srcModPath, span)
 		if !known || targetMod == nil {
 			r.errorf(mod.FilePath, span, "SHR-RES-IMPORT-001",
@@ -1147,8 +1048,6 @@ func (r *resolver) resolveImportedModule(mod *Module, srcModPath string, span cs
 
 	targetMod, diags := r.prog.CheckModuleAccess(mod, srcModPath, span)
 	if targetMod == nil {
-		// External infrastructure drivers (`ext.*`) require service layer even if driver source is absent.
-		r.prog.Diagnostics = append(r.prog.Diagnostics, CheckExternalModuleAccess(mod, srcModPath, span)...)
 		r.errorf(mod.FilePath, span, "SHR-RES-IMPORT-001",
 			"module %q not found", srcModPath)
 		return nil, false
@@ -1850,19 +1749,6 @@ func (r *resolver) resolveTypeExpr(mod *Module, tpMap map[string]*TypeParamInfo,
 			ret = r.resolveTypeExpr(mod, tpMap, t.ReturnType, typePosCtx{kind: posGeneral}, rejectTask)
 		}
 		effRow := r.resolveEffectClause(mod, tpMap, t.Effects, nil)
-		if !mod.IsExternal && mod.Layer == LayerDomain && effRow != nil {
-			for _, atom := range effRow.Atoms {
-				if atom.Kind == AtomSuspends || atom.Kind == AtomStateful || atom.Kind == AtomNamed {
-					span := t.Span
-					if t.Effects != nil {
-						span = t.Effects.Span
-					}
-					r.errorf(mod.FilePath, span, "SHR-LAYER-VIOLATION",
-						"effect `%s` inside function type is forbidden in `domain` layer", atom.String())
-					break
-				}
-			}
-		}
 		fnType := &FnType{
 			Params:  fnParams,
 			Return:  ret,
@@ -2218,12 +2104,6 @@ func (r *resolver) resolveImplDecl(mod *Module, d *cst.ImplDecl) {
 		r.errorf(mod.FilePath, d.Target.NodeSpan(), "SHR-IMPL-BUILTIN-EQ",
 			"`%s` is compiler-derived only; user `impl` is forbidden", targetNT.Name)
 		return
-	}
-
-	// Domain layer cannot implement effects.
-	if !mod.IsExternal && mod.Layer == LayerDomain && targetNT.Kind == SymEffect {
-		r.errorf(mod.FilePath, d.Span, "SHR-LAYER-VIOLATION",
-			"implementing `effect` %q is forbidden in `domain` layer", targetNT.Name)
 	}
 
 	// 3. Resolve ForType (`struct`, `enum`, `type`, `actor`, or Prelude builtin).

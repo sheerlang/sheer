@@ -59,11 +59,6 @@ const singleFileManifestTemplate = `[package]
 name = "sheer-single"
 version = "0.0.1"
 edition = "2026"
-
-[layers]
-domain = []
-workflow = []
-service = ["*.sheer"]
 `
 
 // LoadProgramFromPath loads and type-checks a Sheer package from either:

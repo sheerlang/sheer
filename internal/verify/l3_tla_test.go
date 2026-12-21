@@ -17,7 +17,7 @@ import (
 func compileSingleForL3(t *testing.T, src string) (*sir.Program, *vir.Program) {
 	t.Helper()
 	dir := t.TempDir()
-	manifest := "[package]\nname = \"l3test\"\nversion = \"0.0.1\"\n\n[layers]\nworkflow = [\"src/**\"]\n"
+	manifest := "[package]\nname = \"l3test\"\nversion = \"0.0.1\"\n\n[layers.workflow]\npaths = [\"src/**\"]\nallow_std = [\"*\"]\nallow_effects = [\"*\"]\nallow_actors = true\n"
 	if err := os.WriteFile(filepath.Join(dir, "sheer.toml"), []byte(manifest), 0o644); err != nil {
 		t.Fatalf("write sheer.toml: %v", err)
 	}

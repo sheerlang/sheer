@@ -318,24 +318,23 @@ func loadRepoInputsWithExtra(t *testing.T, repoRoot string, extra []*sir.FileInp
 
 	exampleFiles := []struct {
 		rel    string
-		layer  sir.Layer
 		isTest bool
 	}{
-		{"examples/domain/01_types_and_methods.sheer", sir.LayerDomain, false},
-		{"examples/domain/02_collections_and_mvs.sheer", sir.LayerDomain, false},
-		{"examples/domain/03_generics_and_interface.sheer", sir.LayerDomain, false},
-		{"examples/domain/04_contracts_and_loops.sheer", sir.LayerDomain, false},
-		{"examples/domain/05_contextual_identifiers.sheer", sir.LayerDomain, false},
-		{"examples/domain/06_sensitive_and_doc.sheer", sir.LayerDomain, false},
-		{"examples/workflow/07_effects_and_idempotent.sheer", sir.LayerWorkflow, false},
-		{"examples/workflow/08_multi_instance_migration.sheer", sir.LayerWorkflow, false},
-		{"examples/workflow/09_tx_derivation_and_sealed.sheer", sir.LayerWorkflow, false},
-		{"examples/workflow/10_row_polymorphism_retry.sheer", sir.LayerWorkflow, false},
-		{"examples/workflow/11_actor_stock_ledger.sheer", sir.LayerWorkflow, false},
-		{"examples/workflow/12_structured_concurrency.sheer", sir.LayerWorkflow, false},
-		{"examples/workflow/13_unit_tests_mocking_test.sheer", sir.LayerWorkflow, true},
-		{"examples/service/14_hello_cli.sheer", sir.LayerService, false},
-		{"examples/service/15_http_order_service.sheer", sir.LayerService, false},
+		{"examples/domain/01_types_and_methods.sheer", false},
+		{"examples/domain/02_collections_and_mvs.sheer", false},
+		{"examples/domain/03_generics_and_interface.sheer", false},
+		{"examples/domain/04_contracts_and_loops.sheer", false},
+		{"examples/domain/05_contextual_identifiers.sheer", false},
+		{"examples/domain/06_sensitive_and_doc.sheer", false},
+		{"examples/workflow/07_effects_and_idempotent.sheer", false},
+		{"examples/workflow/08_multi_instance_migration.sheer", false},
+		{"examples/workflow/09_tx_derivation_and_sealed.sheer", false},
+		{"examples/workflow/10_row_polymorphism_retry.sheer", false},
+		{"examples/workflow/11_actor_stock_ledger.sheer", false},
+		{"examples/workflow/12_structured_concurrency.sheer", false},
+		{"examples/workflow/13_unit_tests_mocking_test.sheer", true},
+		{"examples/service/14_hello_cli.sheer", false},
+		{"examples/service/15_http_order_service.sheer", false},
 	}
 
 	var inputs []*sir.FileInput
@@ -348,7 +347,6 @@ func loadRepoInputsWithExtra(t *testing.T, repoRoot string, extra []*sir.FileInp
 		inputs = append(inputs, &sir.FileInput{
 			RelPath:    ef.rel,
 			Source:     string(data),
-			Layer:      ef.layer,
 			IsTestFile: ef.isTest,
 		})
 	}
@@ -364,7 +362,6 @@ func loadRepoInputsWithExtra(t *testing.T, repoRoot string, extra []*sir.FileInp
 			RelPath:    "packages/ext/postgres.sheer",
 			Source:     string(extData),
 			Package:    "ext",
-			Layer:      sir.LayerService,
 			IsExternal: true,
 		},
 	}
@@ -782,7 +779,7 @@ fn testEx15_HandleCreateOrder() -> Result<Unit, String> {
 			{
 				RelPath:    "examples/service/all_examples_diff_test.sheer",
 				Source:     driverSrc,
-				Layer:      sir.LayerService,
+				Layer:      "",
 				IsTestFile: true,
 			},
 		})
@@ -796,7 +793,7 @@ fn testEx15_HandleCreateOrder() -> Result<Unit, String> {
 		if err != nil {
 			t.Fatalf("read %s: %v", path, err)
 		}
-		prog := sir.CheckSingleSource(path, string(data), sir.LayerService, false, sir.CheckOptions{})
+		prog := sir.CheckSingleSource(path, string(data), "", false, sir.CheckOptions{})
 		if cst.HasErrors(prog.Diagnostics) {
 			t.Fatalf("SIR errors: %+v", prog.Diagnostics)
 		}
@@ -932,7 +929,7 @@ pub fn main() -> Result<Unit, String>
 			{
 				RelPath:    "examples/service/loopback_http_app.sheer",
 				Source:     loopbackSrc,
-				Layer:      sir.LayerService,
+				Layer:      "",
 				IsTestFile: false,
 			},
 		})
@@ -1335,7 +1332,7 @@ fn testI64ModZero() {
     let _ = 10 % z
 }
 `
-	prog := checkSingleTestProg(t, src, sir.LayerWorkflow, true)
+	prog := checkSingleTestProg(t, src, "", true)
 	assertDiffTestProgram(t, prog, map[string]string{
 		"testI32AddOverflow": interp.TrapOverflow,
 		"testI32SubOverflow": interp.TrapOverflow,
@@ -1579,7 +1576,7 @@ fn testGenericActorWithInterfaceBoundForwardsTypeRepAndWitness() {
     assert cs.isEqualTo(Box { val: "hello" })
 }
 `
-	prog := checkSingleTestProg(t, src, sir.LayerWorkflow, true)
+	prog := checkSingleTestProg(t, src, "", true)
 	assertDiffTestProgram(t, prog, nil)
 
 	// Bytes CoW + slice + compact + indexing differential check via ModeMain with Fs.
@@ -1616,7 +1613,7 @@ pub fn main() -> Result<Unit, String>
 		if err := os.WriteFile(sampleFile, []byte("abcdef"), 0o644); err != nil {
 			t.Fatalf("write sample.bin: %v", err)
 		}
-		bProg := checkSingleTestProg(t, bytesSrc, sir.LayerService, false)
+		bProg := checkSingleTestProg(t, bytesSrc, "", false)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -2288,7 +2285,7 @@ fn testEffectBoundaryEnsuresTrap() {
     }
 }
 `
-	prog := checkSingleTestProg(t, src, sir.LayerWorkflow, true)
+	prog := checkSingleTestProg(t, src, "", true)
 	assertDiffTestProgram(t, prog, map[string]string{
 		"testEffectBoundaryRequiresTrap": interp.TrapContract,
 		"testEffectBoundaryEnsuresTrap":  interp.TrapContract,
@@ -2542,7 +2539,7 @@ fn testActorEnsuresTrap() {
     let _ = v.violateEnsures()
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerWorkflow, true)
+		prog := checkSingleTestProg(t, src, "", true)
 		assertDiffTestProgram(t, prog, map[string]string{
 			"testDepth1023TrapsStackOverflow":                   interp.TrapStackOverflow,
 			"testEffectOpNoDoubleCount_1023TrapsStackOverflow":  interp.TrapStackOverflow,
@@ -2567,7 +2564,7 @@ pub fn main() {
     let _ = A
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerService, false)
+		prog := checkSingleTestProg(t, src, "", false)
 		_, stderr, code := assertDiffMainProgram(t, prog, "", nil, nil)
 		if code != 1 {
 			t.Fatalf("expected exit 1, got %d", code)
@@ -2590,7 +2587,7 @@ pub fn main() effects { Stdio } {
     Stdio.println("repro:${ANSWER}")
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerService, false)
+		prog := checkSingleTestProg(t, src, "", false)
 		opts := codegen.Options{Mode: codegen.ModeMain}
 		assertGeneratedOutputPureAndDeterministic(t, prog, opts)
 
@@ -2632,11 +2629,9 @@ func TestDifferential_Category7_Audit1Regressions(t *testing.T) {
 	// P0-1: On-demand memoized const initialization across functions, cross-module
 	// functions, and string interpolation.
 	t.Run("P0_1_OnDemandConstInit", func(t *testing.T) {
-		manifest := &sir.Manifest{
-			PackageName: "const_ondemand",
-			Layers: sir.LayerConfig{
-				Domain: []string{"**/*.sheer"},
-			},
+		manifest, mDiags := sir.ParseManifest("sheer.toml", "[package]\nname = \"const_ondemand\"\nversion = \"0.0.1\"\n\n[layers.domain]\npaths = [\"**/*.sheer\"]\n")
+		if len(mDiags) > 0 {
+			t.Fatalf("ParseManifest: %+v", mDiags)
 		}
 		modA := `module a.first
 
@@ -2667,8 +2662,8 @@ pub fn getRemote() -> Int32 {
 }
 `
 		prog := sir.CheckFiles(manifest, []*sir.FileInput{
-			{RelPath: "a/first_test.sheer", Source: modA, Layer: sir.LayerDomain, IsTestFile: true},
-			{RelPath: "b/second.sheer", Source: modB, Layer: sir.LayerDomain, IsTestFile: false},
+			{RelPath: "a/first_test.sheer", Source: modA, Layer: "", IsTestFile: true},
+			{RelPath: "b/second.sheer", Source: modB, Layer: "", IsTestFile: false},
 		}, sir.CheckOptions{})
 		if cst.HasErrors(prog.Diagnostics) {
 			t.Fatalf("SIR errors: %+v", prog.Diagnostics)
@@ -2693,7 +2688,7 @@ pub fn main() {
     let _ = A
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerService, false)
+		prog := checkSingleTestProg(t, src, "", false)
 		_, stderr, code := assertDiffMainProgram(t, prog, "", nil, nil)
 		if code != 1 {
 			t.Fatalf("expected exit 1, got %d", code)
@@ -2757,7 +2752,7 @@ fn testGenericInterfaceBounds() {
     assert rtSameName(v: "ok", c: sc) == "s:ok!"
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerDomain, true)
+		prog := checkSingleTestProg(t, src, "", true)
 		assertDiffTestProgram(t, prog, nil)
 	})
 
@@ -2862,7 +2857,7 @@ fn testEffectOpBoxedFnBox() {
     assert out == "[t9]"
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerWorkflow, true)
+		prog := checkSingleTestProg(t, src, "", true)
 		assertDiffTestProgram(t, prog, nil)
 	})
 
@@ -2981,7 +2976,7 @@ fn testDivergingSubExpressions() {
     assert divIndex() == 13
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerDomain, true)
+		prog := checkSingleTestProg(t, src, "", true)
 		assertDiffTestProgram(t, prog, nil)
 	})
 
@@ -3072,7 +3067,7 @@ fn testDecreasesNonDecreasingExactMessage() {
     }
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerWorkflow, true)
+		prog := checkSingleTestProg(t, src, "", true)
 		assertDiffTestProgram(t, prog, map[string]string{
 			"testEffectOpMutEnsuresTrap":           interp.TrapContract,
 			"testStackOverflowCallSiteLocation":    interp.TrapStackOverflow,
@@ -3091,7 +3086,7 @@ pub fn main() effects { Random } {
     let _ = Random.nextBytes(-1)
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerService, false)
+		prog := checkSingleTestProg(t, src, "", false)
 		_, stderr, code := assertDiffMainProgram(t, prog, "", nil, nil)
 		if code != 1 {
 			t.Fatalf("expected exit 1, got %d", code)
@@ -3229,7 +3224,7 @@ fn testP2B_ListWithCapacityFnRefCallSiteLocation() {
     let _ = g(-1)
 }
 `
-		prog := checkSingleTestProg(t, src, sir.LayerWorkflow, true)
+		prog := checkSingleTestProg(t, src, "", true)
 		assertDiffTestProgram(t, prog, map[string]string{
 			"testP2A_CheckedWrapperWhereOverflowParity":  interp.TrapStackOverflow,
 			"testP2A_CheckedWrapperDirectOverflowParity": interp.TrapStackOverflow,

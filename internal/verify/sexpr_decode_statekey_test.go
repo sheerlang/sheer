@@ -148,7 +148,7 @@ pub type DiscountPct(Int32)
 	return sir.CheckFiles(nil, []*sir.FileInput{{
 		RelPath: "app.sheer",
 		Source:  src,
-		Layer:   sir.LayerDomain,
+		Layer:   "",
 	}}, sir.CheckOptions{})
 }
 

@@ -2,32 +2,137 @@ package sir
 
 import "strings"
 
-// StdModuleMinLayer returns the minimum architectural layer permitted to import
-// the given hierarchical `std.*` module path (01_stdlib_and_layers.md section 1.1).
-func StdModuleMinLayer(modPath string) (Layer, bool) {
+var knownStdModules = []string{
+	"std.collections",
+	"std.encoding",
+	"std.net.http",
+	"std.os.env",
+	"std.os.fs",
+	"std.os.io",
+	"std.os.net",
+	"std.random",
+	"std.text",
+	"std.time.clock",
+}
+
+type stdEffectIdentity struct {
+	mod  string
+	name string
+}
+
+var knownStdEffects = []stdEffectIdentity{
+	{mod: "std.net.http", name: "Http"},
+	{mod: "std.os.env", name: "Env"},
+	{mod: "std.os.fs", name: "Fs"},
+	{mod: "std.os.io", name: "Stdio"},
+	{mod: "std.os.net", name: "Net"},
+	{mod: "std.random", name: "Random"},
+	{mod: "std.time.clock", name: "Clock"},
+}
+
+// IsKnownStdModule reports whether modPath is a recognized hierarchical `std.*`
+// standard library module path.
+func IsKnownStdModule(modPath string) bool {
 	switch {
 	case modPath == "std.text" || strings.HasPrefix(modPath, "std.text."),
 		modPath == "std.collections" || strings.HasPrefix(modPath, "std.collections."),
 		modPath == "std.encoding" || strings.HasPrefix(modPath, "std.encoding."):
-		return LayerDomain, true
+		return true
 	case modPath == "std.time.clock",
-		modPath == "std.random":
-		return LayerWorkflow, true
-	case modPath == "std.os.env",
+		modPath == "std.random",
+		modPath == "std.os.env",
 		modPath == "std.os.io",
 		modPath == "std.os.fs",
 		modPath == "std.os.net",
 		modPath == "std.net.http":
-		return LayerService, true
+		return true
 	default:
-		return LayerUnknown, false
+		return false
 	}
 }
 
-// IsExternalDriverPath reports whether modPath belongs to external infrastructure
-// drivers (`ext` or `ext.*`), which are restricted to the `service` layer.
-func IsExternalDriverPath(modPath string) bool {
-	return modPath == "ext" || strings.HasPrefix(modPath, "ext.")
+// MatchStdPattern reports whether a standard library module path matches any
+// pattern in patterns (`"*"`, `"std.*"`, exact `"std.time.clock"`, or prefix `"std.text.*"`).
+func MatchStdPattern(patterns []string, modPath string) bool {
+	if !IsKnownStdModule(modPath) {
+		return false
+	}
+	for _, pat := range patterns {
+		if matchSingleStdPattern(pat, modPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchSingleStdPattern(pat, modPath string) bool {
+	if pat == "*" || pat == "std.*" {
+		return true
+	}
+	if strings.HasSuffix(pat, ".*") {
+		prefix := strings.TrimSuffix(pat, ".*")
+		return modPath == prefix || strings.HasPrefix(modPath, prefix+".")
+	}
+	return pat == modPath
+}
+
+// IsKnownStdNamespacePattern reports whether pat is a valid `allow_std` pattern
+// (`"*"`, `"std.*"`, exact known `std.*` module, or prefix matching at least one
+// known `std.*` module).
+func IsKnownStdNamespacePattern(pat string) bool {
+	if pat == "*" || pat == "std.*" {
+		return true
+	}
+	if !strings.HasPrefix(pat, "std.") {
+		return false
+	}
+	if strings.HasSuffix(pat, ".*") {
+		prefix := strings.TrimSuffix(pat, ".*")
+		if prefix == "" || strings.Contains(prefix, "*") {
+			return false
+		}
+		for _, m := range knownStdModules {
+			if m == prefix || strings.HasPrefix(m, prefix+".") {
+				return true
+			}
+		}
+		// Allow sub-prefixes under pure std.* namespaces (e.g. "std.text.unicode.*").
+		return IsKnownStdModule(prefix)
+	}
+	if strings.Contains(pat, "*") {
+		return false
+	}
+	return IsKnownStdModule(pat)
+}
+
+// IsKnownStdEffectPattern reports whether pat is a valid `std.<pat>` pattern
+// for `allow_effects` matching at least one known standard library effect
+// (`std.time.clock.Clock`, `std.random.Random`, `std.os.*`, `std.net.http.Http`).
+func IsKnownStdEffectPattern(pat string) bool {
+	if !strings.HasPrefix(pat, "std.") {
+		return false
+	}
+	if strings.HasSuffix(pat, ".*") {
+		prefix := strings.TrimSuffix(pat, ".*")
+		if prefix == "" || strings.Contains(prefix, "*") {
+			return false
+		}
+		for _, eff := range knownStdEffects {
+			if eff.mod == prefix || strings.HasPrefix(eff.mod, prefix+".") {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.Contains(pat, "*") {
+		return false
+	}
+	for _, eff := range knownStdEffects {
+		if pat == eff.mod+"."+eff.name {
+			return true
+		}
+	}
+	return false
 }
 
 // IsMainRootEffect reports whether (modPath, name) is one of the 6 standard root
@@ -105,13 +210,13 @@ func namedRange(elem Type) *NamedType {
 }
 
 func buildStdModulesAndImpls() ([]*Module, []*ImplRecord) {
-	// Pure domain std.* utility stubs.
-	modText := NewModule("std.text", "std", "<std:std.text>", LayerDomain)
-	modCollections := NewModule("std.collections", "std", "<std:std.collections>", LayerDomain)
-	modEncoding := NewModule("std.encoding", "std", "<std:std.encoding>", LayerDomain)
+	// Pure std.* utility stubs.
+	modText := NewModule("std.text", "std", "<std:std.text>", "")
+	modCollections := NewModule("std.collections", "std", "<std:std.collections>", "")
+	modEncoding := NewModule("std.encoding", "std", "<std:std.encoding>", "")
 
-	// std.time.clock (workflow+)
-	modClock := NewModule("std.time.clock", "std", "<std:std.time.clock>", LayerWorkflow)
+	// std.time.clock
+	modClock := NewModule("std.time.clock", "std", "<std:std.time.clock>", "")
 	modClock.AddType(&TypeDeclInfo{
 		Module:  "std.time.clock",
 		Package: "std",
@@ -131,8 +236,8 @@ func buildStdModulesAndImpls() ([]*Module, []*ImplRecord) {
 		},
 	})
 
-	// std.random (workflow+)
-	modRandom := NewModule("std.random", "std", "<std:std.random>", LayerWorkflow)
+	// std.random
+	modRandom := NewModule("std.random", "std", "<std:std.random>", "")
 	modRandom.AddType(&TypeDeclInfo{
 		Module:  "std.random",
 		Package: "std",
@@ -171,8 +276,8 @@ func buildStdModulesAndImpls() ([]*Module, []*ImplRecord) {
 		},
 	})
 
-	// std.os.env (service)
-	modEnv := NewModule("std.os.env", "std", "<std:std.os.env>", LayerService)
+	// std.os.env
+	modEnv := NewModule("std.os.env", "std", "<std:std.os.env>", "")
 	modEnv.AddType(&TypeDeclInfo{
 		Module:  "std.os.env",
 		Package: "std",
@@ -193,8 +298,8 @@ func buildStdModulesAndImpls() ([]*Module, []*ImplRecord) {
 		},
 	})
 
-	// std.os.io (service)
-	modIO := NewModule("std.os.io", "std", "<std:std.os.io>", LayerService)
+	// std.os.io
+	modIO := NewModule("std.os.io", "std", "<std:std.os.io>", "")
 	modIO.AddType(&TypeDeclInfo{
 		Module:  "std.os.io",
 		Package: "std",
@@ -244,8 +349,8 @@ func buildStdModulesAndImpls() ([]*Module, []*ImplRecord) {
 		},
 	})
 
-	// std.os.fs (service)
-	modFS := NewModule("std.os.fs", "std", "<std:std.os.fs>", LayerService)
+	// std.os.fs
+	modFS := NewModule("std.os.fs", "std", "<std:std.os.fs>", "")
 	modFS.AddType(&TypeDeclInfo{
 		Module:  "std.os.fs",
 		Package: "std",
@@ -312,8 +417,8 @@ func buildStdModulesAndImpls() ([]*Module, []*ImplRecord) {
 		},
 	})
 
-	// std.os.net (service)
-	modNet := NewModule("std.os.net", "std", "<std:std.os.net>", LayerService)
+	// std.os.net
+	modNet := NewModule("std.os.net", "std", "<std:std.os.net>", "")
 	modNet.AddType(&TypeDeclInfo{
 		Module:  "std.os.net",
 		Package: "std",
@@ -347,8 +452,8 @@ func buildStdModulesAndImpls() ([]*Module, []*ImplRecord) {
 		},
 	})
 
-	// std.net.http (service)
-	modHTTP := NewModule("std.net.http", "std", "<std:std.net.http>", LayerService)
+	// std.net.http
+	modHTTP := NewModule("std.net.http", "std", "<std:std.net.http>", "")
 	httpReqType := &NamedType{Module: "std.net.http", Name: "HttpRequest", Kind: SymStruct}
 	httpRespType := &NamedType{Module: "std.net.http", Name: "HttpResponse", Kind: SymStruct}
 	httpServerType := &NamedType{Module: "std.net.http", Name: "HttpServer", Kind: SymStruct}

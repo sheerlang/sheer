@@ -32,7 +32,7 @@ func TestWave0_P02_LinkedSetEqualsVerifiedSet_Differential(t *testing.T) {
 			RelPath:    "packages/dep/unused.sheer",
 			Package:    "dep",
 			IsExternal: true,
-			Layer:      sir.LayerDomain,
+			Layer:      "",
 			Source: `module dep.unused
 
 pub const BOOM: Int32 = 1 / 0
@@ -42,7 +42,7 @@ pub const BOOM: Int32 = 1 / 0
 			RelPath:    "packages/dep/test_boom.sheer",
 			Package:    "dep",
 			IsExternal: true,
-			Layer:      sir.LayerDomain,
+			Layer:      "",
 			Source: `module dep.test_boom
 
 pub const TEST_BOOM: Int32 = 1 / 0
@@ -51,7 +51,7 @@ pub const TEST_BOOM: Int32 = 1 / 0
 		{
 			RelPath: "app/main.sheer",
 			Package: "app",
-			Layer:   sir.LayerService,
+			Layer:   "",
 			Source: `module app.main
 
 import std.os.io.{Stdio}
@@ -64,7 +64,7 @@ pub fn main() effects { Stdio } {
 		{
 			RelPath:    "app/extra_test.sheer",
 			Package:    "app",
-			Layer:      sir.LayerService,
+			Layer:      "",
 			IsTestFile: true,
 			Source: `module app.extra_test
 
@@ -104,7 +104,7 @@ func TestWave0_P2_RunDepMainRejected_Differential(t *testing.T) {
 			RelPath:    "packages/dep/cli.sheer",
 			Package:    "dep",
 			IsExternal: true,
-			Layer:      sir.LayerService,
+			Layer:      "",
 			Source: `module dep.cli
 
 import std.os.io.{Stdio}
@@ -117,21 +117,20 @@ pub fn main() effects { Stdio } {
 		{
 			RelPath:    "app/unit_test.sheer",
 			Package:    "app",
-			Layer:      sir.LayerService,
+			Layer:      "",
 			IsTestFile: true,
 			Source: `module app.unit_test
 
-import std.os.io.{Stdio}
-
-pub fn main() effects { Stdio } {
-    Stdio.println("test-main")
+@test
+fn smokeTest() {
+    assert true
 }
 `,
 		},
 		{
 			RelPath: "app/main.sheer",
 			Package: "app",
-			Layer:   sir.LayerService,
+			Layer:   "",
 			Source: `module app.main
 
 import std.os.io.{Stdio}
@@ -177,7 +176,7 @@ func TestWave0_P01_AttackC_LocalShadowing_Differential(t *testing.T) {
 		{
 			RelPath: "req/limits.sheer",
 			Package: "app",
-			Layer:   sir.LayerDomain,
+			Layer:   "",
 			Source: `module req.limits
 
 pub const max: Int32 = 999
@@ -187,7 +186,7 @@ pub const max: Int32 = 999
 			RelPath:    "packages/dep/limits.sheer",
 			Package:    "dep",
 			IsExternal: true,
-			Layer:      sir.LayerDomain,
+			Layer:      "",
 			Source: `module dep.limits
 
 pub const max: Int32 = 777
@@ -196,7 +195,7 @@ pub const max: Int32 = 777
 		{
 			RelPath: "app/main.sheer",
 			Package: "app",
-			Layer:   sir.LayerService,
+			Layer:   "",
 			Source: `module app.main
 
 import std.os.io.{Stdio}

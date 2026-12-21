@@ -32,19 +32,10 @@ func loadExampleProgram(t *testing.T, relPaths ...string) *sir.Program {
 			})
 			continue
 		}
-		layer := sir.LayerService
-		switch {
-		case strings.HasPrefix(rel, "examples/domain/"):
-			layer = sir.LayerDomain
-		case strings.HasPrefix(rel, "examples/workflow/"):
-			layer = sir.LayerWorkflow
-		case strings.HasPrefix(rel, "examples/service/"):
-			layer = sir.LayerService
-		}
 		inputs = append(inputs, &sir.FileInput{
 			RelPath:    rel,
 			Source:     string(data),
-			Layer:      layer,
+			Layer:      "",
 			IsTestFile: sir.IsTestFilePath(rel),
 		})
 	}
@@ -60,7 +51,7 @@ func loadExampleProgram(t *testing.T, relPaths ...string) *sir.Program {
 	return prog
 }
 
-func checkSingleRuntime(t *testing.T, filename, src string, layer sir.Layer, isTest bool, opts Options) *Runtime {
+func checkSingleRuntime(t *testing.T, filename, src string, layer string, isTest bool, opts Options) *Runtime {
 	t.Helper()
 	prog := sir.CheckSingleSource(filename, src, layer, isTest, sir.CheckOptions{})
 	rt, err := New(prog, opts)
@@ -389,7 +380,7 @@ fn testDerivedAndModeB() {
     assert s2.snapshot() == 11
 }
 `
-	rt := checkSingleRuntime(t, "derived_tx_test.sheer", src, sir.LayerWorkflow, true, Options{})
+	rt := checkSingleRuntime(t, "derived_tx_test.sheer", src, "", true, Options{})
 	summary := rt.RunTests(context.Background(), "")
 	if summary.Passed != 1 || summary.Failed != 0 {
 		t.Fatalf("testDerivedAndModeB failed: %+v", summary.Results)
@@ -437,7 +428,7 @@ fn testDecoratorCapturesOuterEffect() {
     assert val == 123
 }
 `
-	rt := checkSingleRuntime(t, "decorator_test.sheer", src, sir.LayerWorkflow, true, Options{})
+	rt := checkSingleRuntime(t, "decorator_test.sheer", src, "", true, Options{})
 	summary := rt.RunTests(context.Background(), "")
 	if summary.Passed != 1 || summary.Failed != 0 {
 		t.Fatalf("testDecoratorCapturesOuterEffect failed: %+v", summary.Results)
@@ -482,7 +473,7 @@ pub fn readVault(v: Vault) -> Int32
     return v.read()
 }
 `
-	rt := checkSingleRuntime(t, "actor_poison_test.sheer", src, sir.LayerWorkflow, false, Options{})
+	rt := checkSingleRuntime(t, "actor_poison_test.sheer", src, "", false, Options{})
 	v, trap := rt.EvalFunction(context.Background(), "test.actor_poison_test", "makeVault", nil, nil)
 	if trap != nil {
 		t.Fatalf("makeVault trap: %v", trap)
@@ -558,7 +549,7 @@ fn testFanOutSuccessAndFailure() {
     assert errRes == Err("missing:NOPE")
 }
 `
-	rt := checkSingleRuntime(t, "concurrency_test.sheer", src, sir.LayerWorkflow, true, Options{})
+	rt := checkSingleRuntime(t, "concurrency_test.sheer", src, "", true, Options{})
 	summary := rt.RunTests(context.Background(), "")
 	if summary.Passed != 1 || summary.Failed != 0 {
 		t.Fatalf("testFanOutSuccessAndFailure failed: %+v", summary.Results)
@@ -595,7 +586,7 @@ pub fn spinForever() -> Int32 {
     return x
 }
 `
-	rt := checkSingleRuntime(t, "arith_traps.sheer", src, sir.LayerDomain, false, Options{StepLimit: 500})
+	rt := checkSingleRuntime(t, "arith_traps.sheer", src, "", false, Options{StepLimit: 500})
 
 	v32, trap := rt.EvalFunction(context.Background(), "test.arith_traps", "getMin32", nil, nil)
 	if trap != nil || !EqualValues(v32, Int32Val(-2147483648)) {
@@ -655,7 +646,7 @@ pub fn allPositive(xs: List<Int32>) -> Bool
     return true
 }
 `
-	rt := checkSingleRuntime(t, "contracts_boundary_test.sheer", src, sir.LayerWorkflow, false, Options{})
+	rt := checkSingleRuntime(t, "contracts_boundary_test.sheer", src, "", false, Options{})
 
 	// Effect boundary ensures MUST trap when impl violates effect postcondition!
 	_, trap := rt.EvalFunction(context.Background(), "test.contracts_boundary_test", "callBrokenGen", nil, nil)

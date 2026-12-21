@@ -4018,9 +4018,6 @@ func (tc *typeChecker) resolveTypePathDecl(path []string, span cst.Span) (*TypeD
 	targetMod, diags := tc.prog.CheckModuleAccess(tc.mod, modPath, span)
 	tc.prog.Diagnostics = append(tc.prog.Diagnostics, diags...)
 	if targetMod == nil {
-		if extDiags := CheckExternalModuleAccess(tc.mod, modPath, span); len(extDiags) > 0 {
-			tc.prog.Diagnostics = append(tc.prog.Diagnostics, extDiags...)
-		}
 		return nil, false
 	}
 	td, exists := targetMod.Types[symName]
@@ -4530,10 +4527,6 @@ func (tc *typeChecker) checkFieldExpr(e *cst.FieldExpr, expected Type) (Type, *E
 						return tc.recordExpr(e, fnType, EmptyEffectRow())
 					}
 				}
-			} else if IsExternalDriverPath(modStr) {
-				if extDiags := CheckExternalModuleAccess(tc.mod, modStr, e.Span); len(extDiags) > 0 {
-					tc.prog.Diagnostics = append(tc.prog.Diagnostics, extDiags...)
-				}
 			}
 		}
 	}
@@ -4725,10 +4718,6 @@ func (tc *typeChecker) instantiateEnumType(td *TypeDeclInfo) *NamedType {
 // -----------------------------------------------------------------------------
 
 func (tc *typeChecker) checkAwaitExpr(e *cst.AwaitExpr, expected Type) (Type, *EffectRow) {
-	if !tc.mod.IsExternal && tc.mod.Layer == LayerDomain {
-		tc.errorf(e.Span, "SHR-LAYER-VIOLATION", "`.await` is forbidden in `domain` layer")
-	}
-
 	inner := unwrapParenExpr(e.X)
 	if call, isCall := inner.(*cst.CallExpr); isCall {
 		tc.awaitedCalls[call] = true
@@ -4943,10 +4932,6 @@ func (tc *typeChecker) checkFieldCall(call *cst.CallExpr, fe *cst.FieldExpr, exp
 						}
 						return tc.checkActorCtorCall(call, td, expected)
 					}
-				}
-			} else if IsExternalDriverPath(modStr) {
-				if extDiags := CheckExternalModuleAccess(tc.mod, modStr, fe.Span); len(extDiags) > 0 {
-					tc.prog.Diagnostics = append(tc.prog.Diagnostics, extDiags...)
 				}
 			}
 		}
@@ -7152,10 +7137,6 @@ func (tc *typeChecker) resolveHandlerForEffect(
 }
 
 func (tc *typeChecker) checkWithExpr(w *cst.WithExpr, expected Type) (Type, *EffectRow) {
-	if !tc.mod.IsExternal && tc.mod.Layer == LayerDomain {
-		tc.errorf(w.Span, "SHR-LAYER-VIOLATION", "`with` expression is forbidden in `domain` layer")
-	}
-
 	hasWhy := hasAttr(w.Attrs, "why")
 	handlerEvalEff := EmptyEffectRow()
 	addedBgEff := EmptyEffectRow()
@@ -7256,10 +7237,6 @@ func (tc *typeChecker) checkWithExpr(w *cst.WithExpr, expected Type) (Type, *Eff
 // -----------------------------------------------------------------------------
 
 func (tc *typeChecker) checkTaskScopeExpr(e *cst.TaskScopeExpr, expected Type) (Type, *EffectRow) {
-	if !tc.mod.IsExternal && tc.mod.Layer == LayerDomain {
-		tc.errorf(e.Span, "SHR-LAYER-VIOLATION", "`task scope` is forbidden in `domain` layer")
-	}
-
 	tc.taskScopeDepth++
 	bodyType, bodyEff := tc.checkBlockExpr(e.Body, expected, false)
 	tc.taskScopeDepth--
@@ -7278,10 +7255,6 @@ func (tc *typeChecker) checkTaskScopeExpr(e *cst.TaskScopeExpr, expected Type) (
 }
 
 func (tc *typeChecker) checkSpawnExpr(e *cst.SpawnExpr, expected Type) (Type, *EffectRow) {
-	if !tc.mod.IsExternal && tc.mod.Layer == LayerDomain {
-		tc.errorf(e.Span, "SHR-LAYER-VIOLATION", "`spawn` is forbidden in `domain` layer")
-	}
-
 	var bodyExp Type
 	if expected != nil {
 		if inner, isTask := IsTaskType(Prune(expected)); isTask {

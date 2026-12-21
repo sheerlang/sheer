@@ -10,9 +10,9 @@ import (
 	"github.com/sheerlang/sheer/internal/sir"
 )
 
-func checkSingle(t *testing.T, src string, layer sir.Layer) *sir.Program {
+func checkSingle(t *testing.T, src string) *sir.Program {
 	t.Helper()
-	prog := sir.CheckSingleSource("test.sheer", src, layer, false, sir.CheckOptions{})
+	prog := sir.CheckSingleSource("test.sheer", src, "", false, sir.CheckOptions{})
 	var unexpected []cst.Diagnostic
 	for _, d := range prog.Diagnostics {
 		if d.Severity == cst.SeverityError && d.Code != DiagCodeSensitiveLeak {
@@ -26,6 +26,40 @@ func checkSingle(t *testing.T, src string, layer sir.Layer) *sir.Program {
 			sb.WriteByte('\n')
 		}
 		t.Fatalf("unexpected SIR errors in test source:\n%s", sb.String())
+	}
+	return prog
+}
+
+func checkPublicBoundary(t *testing.T, src string) *sir.Program {
+	t.Helper()
+	manifestSrc := `[package]
+name = "test-boundary"
+version = "0.0.1"
+edition = "2026"
+
+[layers.api]
+paths = ["api/**"]
+allow_std = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true
+`
+	m, mDiags := sir.ParseManifest("sheer.toml", manifestSrc)
+	if len(mDiags) > 0 || m == nil {
+		t.Fatalf("unexpected manifest errors:\n%s", formatDiags(mDiags))
+	}
+	prog := sir.CheckFiles(m, []*sir.FileInput{
+		{RelPath: "api/test.sheer", Source: src},
+	}, sir.CheckOptions{})
+	var unexpected []cst.Diagnostic
+	for _, d := range prog.Diagnostics {
+		if d.Severity == cst.SeverityError && d.Code != DiagCodeSensitiveLeak {
+			unexpected = append(unexpected, d)
+		}
+	}
+	if len(unexpected) > 0 {
+		t.Fatalf("unexpected SIR errors in public_boundary test source:\n%s", formatDiags(unexpected))
 	}
 	return prog
 }
@@ -86,11 +120,32 @@ func TestExtractExamplesDeterminismAndRedaction(t *testing.T) {
 	if err := json.Unmarshal(json1, &decoded); err != nil {
 		t.Fatalf("RenderJSON produced invalid JSON: %v", err)
 	}
+	if SchemaVersion != "sheer.specgraph/v2" {
+		t.Fatalf("expected SchemaVersion constant %q, got %q", "sheer.specgraph/v2", SchemaVersion)
+	}
 	if decoded.Schema != SchemaVersion {
 		t.Fatalf("expected schemaVersion %q, got %q", SchemaVersion, decoded.Schema)
 	}
 	if decoded.Package.Name != "sheer-examples" {
 		t.Fatalf("expected package name %q, got %q", "sheer-examples", decoded.Package.Name)
+	}
+	if decoded.Package.CanonicalName != "sheer_examples" {
+		t.Fatalf("expected canonicalName %q, got %q", "sheer_examples", decoded.Package.CanonicalName)
+	}
+	if !decoded.Package.Layered {
+		t.Fatalf("expected sheer-examples to have Package.Layered=true")
+	}
+	if len(decoded.Package.Layers) != 3 {
+		t.Fatalf("expected 3 layers in sheer-examples, got %d: %+v", len(decoded.Package.Layers), decoded.Package.Layers)
+	}
+	wantLayers := []string{"domain", "workflow", "service"}
+	for i, want := range wantLayers {
+		if decoded.Package.Layers[i].Name != want {
+			t.Fatalf("expected layer[%d]=%q, got %q", i, want, decoded.Package.Layers[i].Name)
+		}
+	}
+	if decoded.Package.Layers[0].PublicBoundary || decoded.Package.Layers[1].PublicBoundary || !decoded.Package.Layers[2].PublicBoundary {
+		t.Fatalf("unexpected PublicBoundary flags on layers: %+v", decoded.Package.Layers)
 	}
 
 	md1 := RenderMarkdown(g1)
@@ -100,6 +155,12 @@ func TestExtractExamplesDeterminismAndRedaction(t *testing.T) {
 	}
 	if strings.Contains(md1, "\r") {
 		t.Fatalf("RenderMarkdown output contains CR (must be LF-only)")
+	}
+	idxDom := strings.Index(md1, "## Layer: `domain`")
+	idxWf := strings.Index(md1, "## Layer: `workflow`")
+	idxSvc := strings.Index(md1, "## Layer: `service`")
+	if idxDom < 0 || idxWf < 0 || idxSvc < 0 || !(idxDom < idxWf && idxWf < idxSvc) {
+		t.Fatalf("expected domain -> workflow -> service headings in topological order, got indices (%d, %d, %d)", idxDom, idxWf, idxSvc)
 	}
 
 	jsonStr := string(json1)
@@ -214,7 +275,7 @@ pub type ApiToken(String) where value.len() >= 16
 
 pub type Wrap(ApiToken)
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for pub type Wrap(ApiToken), got none", DiagCodeSensitiveLeak)
@@ -233,7 +294,7 @@ pub fn leakWrap(w: Wrap) -> Wrap {
     return w
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for pub fn returning Wrap(ApiToken), got none", DiagCodeSensitiveLeak)
@@ -256,7 +317,7 @@ pub fn leakEnv(e: Env2<ApiToken>) -> Env2<ApiToken> {
     return e
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for Env2<ApiToken> return, got none", DiagCodeSensitiveLeak)
@@ -277,7 +338,7 @@ pub struct Payload {
     pub env: Env2<ApiToken>,
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for pub field Env2<ApiToken>, got none", DiagCodeSensitiveLeak)
@@ -294,7 +355,7 @@ pub type ApiToken(String) where value.len() >= 16
 pub fn f(cb: fn(ApiToken) -> Unit) {
 }
 `
-	prog := checkSingle(t, src, sir.LayerDomain)
+	prog := checkSingle(t, src)
 	_, diags := Extract(prog, ExtractOptions{})
 	if !hasSensitiveDiag(diags) {
 		t.Fatalf("expected %s for pub fn f(cb: fn(ApiToken) -> Unit), got none", DiagCodeSensitiveLeak)
@@ -310,7 +371,7 @@ pub type ApiToken(String) where value.len() >= 16
 pub fn f(cb: Option<fn(ApiToken) -> Unit>) {
 }
 `
-	prog := checkSingle(t, src, sir.LayerDomain)
+	prog := checkSingle(t, src)
 	_, diags := Extract(prog, ExtractOptions{})
 	if !hasSensitiveDiag(diags) {
 		t.Fatalf("expected %s for pub fn f(cb: Option<fn(ApiToken) -> Unit>), got none", DiagCodeSensitiveLeak)
@@ -327,7 +388,7 @@ pub type ApiToken(String) where value.len() >= 16
 pub fn g(cbs: List<fn(ApiToken) -> Unit>) {
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for pub fn g(cbs: List<fn(ApiToken) -> Unit>), got none", DiagCodeSensitiveLeak)
@@ -347,7 +408,7 @@ pub struct Hook {
 pub fn register(h: Hook) {
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for struct holding callback fn(ApiToken) -> Unit, got none", DiagCodeSensitiveLeak)
@@ -367,7 +428,7 @@ enum Sink {
 pub fn attach(s: Sink) {
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for enum holding callback fn(ApiToken) -> Unit, got none", DiagCodeSensitiveLeak)
@@ -386,7 +447,7 @@ pub fn reveal(self: ApiToken) -> String {
     return self.value()
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for return self.value(), got none", DiagCodeSensitiveLeak)
@@ -406,7 +467,7 @@ pub fn revealField(self: CustomerSecret) -> String {
     return self.secretField
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for return self.secretField, got none", DiagCodeSensitiveLeak)
@@ -426,7 +487,7 @@ pub fn revealInterp(self: CustomerSecret) -> String {
     return "leak=${self.secretField}"
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for interpolated sensitive field, got none", DiagCodeSensitiveLeak)
@@ -450,7 +511,7 @@ pub fn leakIf(self: ApiToken, b: Bool) -> String {
     return s
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for if-expr taint leak, got none", DiagCodeSensitiveLeak)
@@ -471,7 +532,7 @@ pub fn leakMatch(self: ApiToken, b: Bool) -> String {
     return s
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for match-expr taint leak, got none", DiagCodeSensitiveLeak)
@@ -491,7 +552,7 @@ pub fn leakMut(self: ApiToken) -> String {
     return s
 }
 `
-	prog := checkSingle(t, src, sir.LayerDomain)
+	prog := checkSingle(t, src)
 	_, diags := Extract(prog, ExtractOptions{})
 	if !hasSensitiveDiag(diags) {
 		t.Fatalf("expected %s for let mut reassignment leak, got none", DiagCodeSensitiveLeak)
@@ -509,7 +570,7 @@ pub fn leak(self: ApiToken, mut out: String) {
     out = self.value()
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for mut out-parameter leak, got none", DiagCodeSensitiveLeak)
@@ -526,7 +587,7 @@ pub fn leakList(self: ApiToken, mut out: List<String>) {
     out.push(self.value())
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for mut list push out-parameter leak, got none", DiagCodeSensitiveLeak)
@@ -544,7 +605,7 @@ pub type ApiToken(String) where value.len() >= 16
 pub fn accept(tok: ApiToken) {
 }
 `
-		prog := checkSingle(t, src, sir.LayerService)
+		prog := checkPublicBoundary(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for service-layer pub fn accepting ApiToken, got none", DiagCodeSensitiveLeak)
@@ -564,7 +625,7 @@ pub fn CustomerSecret.create(id: String, hash: String) -> CustomerSecret {
     return CustomerSecret { id: id, passwordHash: hash }
 }
 `
-		prog := checkSingle(t, src, sir.LayerService)
+		prog := checkPublicBoundary(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for service-layer associated constructor (no exemption), got none", DiagCodeSensitiveLeak)
@@ -600,7 +661,7 @@ pub fn CustomerSecret.parse(id: String, hash: String) -> Result<CustomerSecret, 
     return Ok(CustomerSecret { id: id, passwordHash: hash })
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if len(diags) != 0 {
 			t.Fatalf("expected ZERO diagnostics for same-module domain constructors returning S/Option<S>/Result<S, String>, got:\n%s", formatDiags(diags))
@@ -623,7 +684,7 @@ pub fn CustomerSecret.bad(id: String, hash: String) -> Result<CustomerSecret, Ap
     return Ok(CustomerSecret { id: id, passwordHash: hash })
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s when Result<S, E> has sensitive E, got none", DiagCodeSensitiveLeak)
@@ -643,7 +704,7 @@ pub fn makeSecret(id: String, hash: String) -> CustomerSecret {
     return CustomerSecret { id: id, passwordHash: hash }
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for non-associated pub fn returning CustomerSecret, got none", DiagCodeSensitiveLeak)
@@ -676,7 +737,7 @@ pub fn hasNonEmptyHash(self: CustomerSecret) -> Bool
     return true
 }
 `
-	prog := checkSingle(t, src, sir.LayerDomain)
+	prog := checkSingle(t, src)
 	g, diags := Extract(prog, ExtractOptions{})
 	if len(diags) != 0 {
 		t.Fatalf("expected ZERO %s diagnostics (booleans, no secret leaked in return), got:\n%s",
@@ -748,7 +809,7 @@ pub struct NodeB {
     token: ApiToken,
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		// NodeA has pub field next: List<NodeB>, and NodeB has private field token: ApiToken.
 		// Cycle-safe ContainsSensitive(NodeB) == true, so NodeA.next must trigger SHR-DOC-SENS-001!
 		_, diags := Extract(prog, ExtractOptions{})
@@ -771,7 +832,7 @@ pub effect Vault {
     fn readToken() -> ApiToken
 }
 `
-		prog := checkSingle(t, src, sir.LayerWorkflow)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if len(diags) < 2 {
 			t.Fatalf("expected at least 2 %s diagnostics (enum variant + effect op), got %d:\n%s",
@@ -800,7 +861,7 @@ pub actor KeyVault(initialKey: ApiToken, maxKeys: Int32)
     }
 }
 `
-		prog := checkSingle(t, src, sir.LayerWorkflow)
+		prog := checkSingle(t, src)
 		g, diags := Extract(prog, ExtractOptions{})
 		if len(diags) != 0 {
 			t.Fatalf("expected ZERO diagnostics for safe workflow actor KeyVault, got:\n%s", formatDiags(diags))
@@ -848,7 +909,7 @@ impl Show for ApiToken {
     }
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for domain impl Show for ApiToken returning self.value(), got none", DiagCodeSensitiveLeak)
@@ -871,7 +932,7 @@ impl Show for ApiToken {
     }
 }
 `
-		prog := checkSingle(t, src, sir.LayerService)
+		prog := checkPublicBoundary(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for service impl Show for ApiToken returning self.value(), got none", DiagCodeSensitiveLeak)
@@ -898,7 +959,7 @@ impl Producer for Holder {
     }
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for impl method returning sensitive ApiToken, got none", DiagCodeSensitiveLeak)
@@ -924,7 +985,7 @@ impl Hook for Runner {
     }
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for impl method accepting callback fn(ApiToken) -> Unit, got none", DiagCodeSensitiveLeak)
@@ -968,7 +1029,7 @@ impl Dumper for CustomerSecret {
     }
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if len(diags) < 4 {
 			t.Fatalf("expected at least 4 %s diagnostics across impl method leaks, got %d:\n%s",
@@ -992,7 +1053,7 @@ impl Tagged for ApiToken {
     }
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if len(diags) != 0 {
 			t.Fatalf("expected ZERO diagnostics for non-leaking domain impl method, got:\n%s", formatDiags(diags))
@@ -1018,7 +1079,7 @@ impl Checkable for ApiToken {
     }
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		g, diags := Extract(prog, ExtractOptions{})
 		if len(diags) != 0 {
 			t.Fatalf("expected ZERO diagnostics for non-leaking impl method with sensitive contracts, got:\n%s", formatDiags(diags))
@@ -1054,7 +1115,7 @@ pub fn leak(t: ApiToken) -> String {
     return g()
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for `let g = () => t.value(); return g()`, got none", DiagCodeSensitiveLeak)
@@ -1071,7 +1132,7 @@ pub fn leak(t: ApiToken) -> String {
     return (() => t.value())()
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for `return (() => t.value())()`, got none", DiagCodeSensitiveLeak)
@@ -1089,7 +1150,7 @@ pub fn leak(t: ApiToken) -> String {
     return f()()
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for `let f = () => () => t.value(); return f()()`, got none", DiagCodeSensitiveLeak)
@@ -1111,7 +1172,7 @@ pub fn leak(t: ApiToken) -> String {
     return g()
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for block-body closure leak, got none", DiagCodeSensitiveLeak)
@@ -1130,7 +1191,7 @@ pub fn leak(t: ApiToken) -> String {
     return g()
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for let mut reassigned closure leak, got none", DiagCodeSensitiveLeak)
@@ -1160,7 +1221,7 @@ pub fn leakMatch(t: ApiToken, b: Bool) -> String {
     return g()
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if len(diags) < 2 {
 			t.Fatalf("expected at least 2 %s diagnostics for if/match closure leaks, got %d:\n%s",
@@ -1183,7 +1244,7 @@ pub fn leakIIFE(t: ApiToken) -> String {
     return ((x: String) => x)(t.value())
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if len(diags) < 2 {
 			t.Fatalf("expected at least 2 %s diagnostics for closure argument taint leaks, got %d:\n%s",
@@ -1202,7 +1263,7 @@ pub fn leakOut(t: ApiToken, mut out: String) {
     out = g()
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if !hasSensitiveDiag(diags) {
 			t.Fatalf("expected %s for closure result assigned to mut out-param, got none", DiagCodeSensitiveLeak)
@@ -1235,7 +1296,7 @@ pub fn safeIgnoreArg(t: ApiToken) -> String {
     return sink(t.value())
 }
 `
-		prog := checkSingle(t, src, sir.LayerDomain)
+		prog := checkSingle(t, src)
 		_, diags := Extract(prog, ExtractOptions{})
 		if len(diags) != 0 {
 			t.Fatalf("expected ZERO diagnostics for clean closures, got:\n%s", formatDiags(diags))
@@ -1253,7 +1314,7 @@ pub fn leak(t: ApiToken) -> String {
     return t.value()
 }
 `
-	prog := checkSingle(t, src, sir.LayerDomain)
+	prog := checkSingle(t, src)
 	sirCount := 0
 	for _, d := range prog.Diagnostics {
 		if d.Code == DiagCodeSensitiveLeak {
@@ -1268,4 +1329,207 @@ pub fn leak(t: ApiToken) -> String {
 		t.Fatalf("expected Extract to return 1 non-duplicated %s diagnostic, got diags=%d graph=%d",
 			DiagCodeSensitiveLeak, len(diags), len(g.Diagnostics))
 	}
+}
+
+func TestSpecGraphV2UnlayeredVsLayeredMarkdown(t *testing.T) {
+	t.Run("unlayered_package_renders_flat_modules_heading", func(t *testing.T) {
+		manifestSrc := `[package]
+name = "my-cli"
+version = "0.2.0"
+edition = "2026"
+`
+		m, mDiags := sir.ParseManifest("sheer.toml", manifestSrc)
+		if len(mDiags) > 0 || m == nil {
+			t.Fatalf("unexpected manifest errors:\n%s", formatDiags(mDiags))
+		}
+		prog := sir.CheckFiles(m, []*sir.FileInput{
+			{
+				RelPath: "src/zeta.sheer",
+				Source:  "module my_cli.zeta\n\npub fn z() -> Int32 {\n    return 2\n}\n",
+			},
+			{
+				RelPath: "src/alpha.sheer",
+				Source:  "module my_cli.alpha\n\npub fn a() -> Int32 {\n    return 1\n}\n",
+			},
+		}, sir.CheckOptions{})
+		if cst.HasErrors(prog.Diagnostics) {
+			t.Fatalf("unexpected SIR errors:\n%s", formatDiags(prog.Diagnostics))
+		}
+
+		g, diags := Extract(prog, ExtractOptions{})
+		if len(diags) != 0 {
+			t.Fatalf("unexpected spec diags:\n%s", formatDiags(diags))
+		}
+		if g.Schema != "sheer.specgraph/v2" {
+			t.Fatalf("expected schemaVersion sheer.specgraph/v2, got %q", g.Schema)
+		}
+		if g.Package.Name != "my-cli" || g.Package.CanonicalName != "my_cli" {
+			t.Fatalf("unexpected package identity: %+v", g.Package)
+		}
+		if g.Package.Layered {
+			t.Fatalf("expected Package.Layered=false for unlayered manifest")
+		}
+		if len(g.Package.Layers) != 0 {
+			t.Fatalf("expected empty Package.Layers for unlayered manifest, got %+v", g.Package.Layers)
+		}
+		if len(g.Modules) != 2 {
+			t.Fatalf("expected 2 modules, got %d", len(g.Modules))
+		}
+		if g.Modules[0].Path != "my_cli.alpha" || g.Modules[1].Path != "my_cli.zeta" {
+			t.Fatalf("expected modules sorted by path, got %q then %q", g.Modules[0].Path, g.Modules[1].Path)
+		}
+		for _, mod := range g.Modules {
+			if mod.Layer != "" || mod.PublicBoundary || mod.Package != "my-cli" {
+				t.Fatalf("unexpected unlayered ModuleSpec metadata: %+v", mod)
+			}
+		}
+
+		md := RenderMarkdown(g)
+		if strings.Contains(md, "\r") {
+			t.Fatalf("expected LF-only Markdown")
+		}
+		if !strings.Contains(md, "\n## Modules\n") {
+			t.Fatalf("expected single ## Modules heading in unlayered Markdown:\n%s", md)
+		}
+		if strings.Contains(md, "## Layer:") {
+			t.Fatalf("unexpected ## Layer: heading in unlayered Markdown:\n%s", md)
+		}
+		idxAlpha := strings.Index(md, "### Module `my_cli.alpha`")
+		idxZeta := strings.Index(md, "### Module `my_cli.zeta`")
+		if idxAlpha < 0 || idxZeta < 0 || idxAlpha >= idxZeta {
+			t.Fatalf("expected modules sorted by path in unlayered Markdown:\n%s", md)
+		}
+
+		rawJSON, err := RenderJSON(g)
+		if err != nil {
+			t.Fatalf("RenderJSON failed: %v", err)
+		}
+		if strings.Contains(string(rawJSON), `"layers"`) {
+			t.Fatalf("expected omitempty on empty layers in unlayered JSON:\n%s", string(rawJSON))
+		}
+	})
+
+	t.Run("custom_layered_package_topological_order_deps_and_test_modules", func(t *testing.T) {
+		// Declare layers out of topological order in TOML so we verify canonical
+		// topological ordering (core -> adapters -> edge) in SpecGraph & Markdown.
+		manifestSrc := `[package]
+name = "custom-arch"
+version = "0.3.0"
+edition = "2026"
+
+[dependencies]
+z_dep = { path = "vendor/z" }
+a_dep = { git = "https://example.com/acme/a", rev = "0123456789abcdef0123456789abcdef01234567", subdir = "sub", package = "acme-alpha" }
+
+[layers.edge]
+paths = ["src/edge/**"]
+depends_on = ["adapters"]
+allow_std = ["*"]
+allow_deps = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true
+
+[layers.core]
+paths = ["src/core/**"]
+allow_effects = []
+
+[layers.adapters]
+paths = ["src/adapters/**"]
+depends_on = ["core"]
+allow_std = ["std.text.*"]
+allow_effects = ["self.*"]
+`
+		m, mDiags := sir.ParseManifest("sheer.toml", manifestSrc)
+		if len(mDiags) > 0 || m == nil {
+			t.Fatalf("unexpected manifest errors:\n%s", formatDiags(mDiags))
+		}
+		prog := sir.CheckFiles(m, []*sir.FileInput{
+			{
+				RelPath: "src/core/model.sheer",
+				Source:  "module custom_arch.core.model\n\npub fn coreFn() -> Int32 {\n    return 1\n}\n",
+			},
+			{
+				RelPath: "src/adapters/repo.sheer",
+				Source:  "module custom_arch.adapters.repo\n\npub fn adapterFn() -> Int32 {\n    return 2\n}\n",
+			},
+			{
+				RelPath: "src/edge/http.sheer",
+				Source:  "module custom_arch.edge.http\n\npub fn edgeFn() -> Int32 {\n    return 3\n}\n",
+			},
+			{
+				RelPath:    "tests/smoke_test.sheer",
+				Source:     "module custom_arch.smoke_test\n\n@test\nfn testSmoke() {\n    assert true\n}\n",
+				IsTestFile: true,
+			},
+		}, sir.CheckOptions{})
+		if cst.HasErrors(prog.Diagnostics) {
+			t.Fatalf("unexpected SIR errors:\n%s", formatDiags(prog.Diagnostics))
+		}
+
+		g, diags := Extract(prog, ExtractOptions{IncludeTests: true})
+		if len(diags) != 0 {
+			t.Fatalf("unexpected spec diags:\n%s", formatDiags(diags))
+		}
+		if g.Schema != "sheer.specgraph/v2" {
+			t.Fatalf("expected schemaVersion sheer.specgraph/v2, got %q", g.Schema)
+		}
+		if !g.Package.Layered {
+			t.Fatalf("expected Package.Layered=true")
+		}
+		if len(g.Package.Layers) != 3 ||
+			g.Package.Layers[0].Name != "core" ||
+			g.Package.Layers[1].Name != "adapters" ||
+			g.Package.Layers[2].Name != "edge" {
+			t.Fatalf("expected topological layers [core, adapters, edge], got %+v", g.Package.Layers)
+		}
+		if !g.Package.Layers[2].PublicBoundary || !g.Package.Layers[2].AllowMain || !g.Package.Layers[1].AllowEffectDecls {
+			t.Fatalf("unexpected layer flags: %+v", g.Package.Layers)
+		}
+		if len(g.Package.Dependencies) != 2 {
+			t.Fatalf("expected 2 dependencies, got %+v", g.Package.Dependencies)
+		}
+		d0, d1 := g.Package.Dependencies[0], g.Package.Dependencies[1]
+		if d0.Alias != "a_dep" || d0.CanonicalName != "acme_alpha" || d0.Source != "git" ||
+			d0.Target != "https://example.com/acme/a" || d0.Subdir != "sub" ||
+			d0.Rev != "0123456789abcdef0123456789abcdef01234567" {
+			t.Fatalf("unexpected git dependency spec: %+v", d0)
+		}
+		if d1.Alias != "z_dep" || d1.CanonicalName != "z_dep" || d1.Source != "path" || d1.Target != "vendor/z" {
+			t.Fatalf("unexpected path dependency spec: %+v", d1)
+		}
+
+		var sawEdgePublic bool
+		for _, mod := range g.Modules {
+			if mod.Path == "custom_arch.edge.http" {
+				if mod.Layer != "edge" || !mod.PublicBoundary || mod.Package != "custom-arch" {
+					t.Fatalf("unexpected edge ModuleSpec: %+v", mod)
+				}
+				sawEdgePublic = true
+			}
+		}
+		if !sawEdgePublic {
+			t.Fatalf("expected custom_arch.edge.http in SpecGraph modules")
+		}
+
+		md := RenderMarkdown(g)
+		if strings.Contains(md, "\r") {
+			t.Fatalf("expected LF-only Markdown")
+		}
+		idxCore := strings.Index(md, "## Layer: `core`")
+		idxAdapters := strings.Index(md, "## Layer: `adapters`")
+		idxEdge := strings.Index(md, "## Layer: `edge`")
+		idxTests := strings.Index(md, "## Test Modules")
+		if idxCore < 0 || idxAdapters < 0 || idxEdge < 0 || idxTests < 0 ||
+			!(idxCore < idxAdapters && idxAdapters < idxEdge && idxEdge < idxTests) {
+			t.Fatalf("expected core -> adapters -> edge -> Test Modules order in Markdown:\n%s", md)
+		}
+		// Ensure hardcoded legacy layer headings do not appear.
+		for _, legacy := range []string{"## Layer: `domain`", "## Layer: `workflow`", "## Layer: `service`"} {
+			if strings.Contains(md, legacy) {
+				t.Fatalf("unexpected legacy heading %q in custom-layered Markdown:\n%s", legacy, md)
+			}
+		}
+	})
 }

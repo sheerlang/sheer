@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -316,45 +317,159 @@ func moduleInFilter(modPath string, onlyModSet map[string]bool) bool {
 	return len(onlyModSet) == 0 || onlyModSet[modPath]
 }
 
-func diffLayers(baseProg, headProg *sir.Program, onlyModSet map[string]bool, add func(DiffFinding)) {
-	var baseL, headL sir.LayerConfig
-	if baseProg.Manifest != nil {
-		baseL = baseProg.Manifest.Layers
-	} else {
-		baseL = sir.DefaultLayerConfig()
+func formatLayerName(layer string) string {
+	if layer == "" {
+		return "<unlayered>"
 	}
-	if headProg.Manifest != nil {
-		headL = headProg.Manifest.Layers
-	} else {
-		headL = sir.DefaultLayerConfig()
+	return layer
+}
+
+func sortedUniqueStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	cp := make([]string, len(in))
+	copy(cp, in)
+	slices.Sort(cp)
+	return slices.Compact(cp)
+}
+
+func manifestLayersSorted(m *sir.Manifest) (bool, []string, map[string]*sir.LayerRule) {
+	if m == nil {
+		return false, nil, nil
+	}
+	byName := make(map[string]*sir.LayerRule, len(m.Layers))
+	names := make([]string, 0, len(m.Layers))
+	for _, rule := range m.Layers {
+		if rule != nil && rule.Name != "" {
+			if _, exists := byName[rule.Name]; !exists {
+				names = append(names, rule.Name)
+			}
+			byName[rule.Name] = rule
+		}
+	}
+	if len(byName) == 0 && len(m.LayerByName) > 0 {
+		for _, name := range slices.Sorted(maps.Keys(m.LayerByName)) {
+			rule := m.LayerByName[name]
+			if rule != nil && name != "" {
+				byName[name] = rule
+				names = append(names, name)
+			}
+		}
+	}
+	slices.Sort(names)
+	names = slices.Compact(names)
+	return m.Layered || len(names) > 0, names, byName
+}
+
+func diffLayers(baseProg, headProg *sir.Program, onlyModSet map[string]bool, add func(DiffFinding)) {
+	baseLayered, baseNames, baseLayers := manifestLayersSorted(baseProg.Manifest)
+	headLayered, headNames, headLayers := manifestLayersSorted(headProg.Manifest)
+
+	manifestFile := "sheer.toml"
+	if headProg.Manifest != nil && headProg.Manifest.Path != "" {
+		manifestFile = headProg.Manifest.Path
+	} else if baseProg.Manifest != nil && baseProg.Manifest.Path != "" {
+		manifestFile = baseProg.Manifest.Path
 	}
 
-	if len(onlyModSet) == 0 {
-		var diffs []string
-		if !slices.Equal(baseL.Domain, headL.Domain) {
-			diffs = append(diffs, fmt.Sprintf("domain: %v -> %v", baseL.Domain, headL.Domain))
+	// P0-5: Manifest-level SHR-DIFF-P0-LAYERS findings are NEVER suppressed by onlyModSet.
+	if baseLayered != headLayered {
+		var msg, detail string
+		if baseLayered && !headLayered {
+			msg = "architectural layers disabled in sheer.toml (layered -> unlayered)"
+			detail = fmt.Sprintf("removed layers: %v", baseNames)
+		} else {
+			msg = "architectural layers enabled in sheer.toml (unlayered -> layered)"
+			detail = fmt.Sprintf("added layers: %v", headNames)
 		}
-		if !slices.Equal(baseL.Workflow, headL.Workflow) {
-			diffs = append(diffs, fmt.Sprintf("workflow: %v -> %v", baseL.Workflow, headL.Workflow))
-		}
-		if !slices.Equal(baseL.Service, headL.Service) {
-			diffs = append(diffs, fmt.Sprintf("service: %v -> %v", baseL.Service, headL.Service))
-		}
-		if len(diffs) > 0 {
-			file := "sheer.toml"
-			if headProg.Manifest != nil && headProg.Manifest.Path != "" {
-				file = headProg.Manifest.Path
-			}
+		add(DiffFinding{
+			Severity:      DiffP0,
+			Code:          CodeDiffP0Layers,
+			Module:        "sheer.toml",
+			Symbol:        "[layers]",
+			File:          manifestFile,
+			Message:       msg,
+			Detail:        detail,
+			WitnessStatus: WitnessNotApplicable,
+		})
+	}
+
+	allNames := make([]string, 0, len(baseNames)+len(headNames))
+	allNames = append(allNames, baseNames...)
+	allNames = append(allNames, headNames...)
+	slices.Sort(allNames)
+	allNames = slices.Compact(allNames)
+
+	for _, name := range allNames {
+		bRule := baseLayers[name]
+		hRule := headLayers[name]
+		sym := "[layers." + name + "]"
+
+		switch {
+		case bRule == nil && hRule != nil:
 			add(DiffFinding{
 				Severity:      DiffP0,
 				Code:          CodeDiffP0Layers,
 				Module:        "sheer.toml",
-				Symbol:        "[layers]",
-				File:          file,
-				Message:       "`[layers]` configuration changed in sheer.toml",
-				Detail:        strings.Join(diffs, "; "),
+				Symbol:        sym,
+				File:          manifestFile,
+				Message:       fmt.Sprintf("layer `%s` added in sheer.toml", sym),
+				Detail:        fmt.Sprintf("paths: %v", hRule.Paths),
 				WitnessStatus: WitnessNotApplicable,
 			})
+		case bRule != nil && hRule == nil:
+			add(DiffFinding{
+				Severity:      DiffP0,
+				Code:          CodeDiffP0Layers,
+				Module:        "sheer.toml",
+				Symbol:        sym,
+				File:          manifestFile,
+				Message:       fmt.Sprintf("layer `%s` removed in sheer.toml", sym),
+				Detail:        fmt.Sprintf("paths: %v", bRule.Paths),
+				WitnessStatus: WitnessNotApplicable,
+			})
+		case bRule != nil && hRule != nil:
+			var diffs []string
+			if !slices.Equal(bRule.Paths, hRule.Paths) {
+				diffs = append(diffs, fmt.Sprintf("paths: %v -> %v", bRule.Paths, hRule.Paths))
+			}
+			if bSet, hSet := sortedUniqueStrings(bRule.DependsOn), sortedUniqueStrings(hRule.DependsOn); !slices.Equal(bSet, hSet) {
+				diffs = append(diffs, fmt.Sprintf("depends_on: %v -> %v", bSet, hSet))
+			}
+			if bSet, hSet := sortedUniqueStrings(bRule.AllowStd), sortedUniqueStrings(hRule.AllowStd); !slices.Equal(bSet, hSet) {
+				diffs = append(diffs, fmt.Sprintf("allow_std: %v -> %v", bSet, hSet))
+			}
+			if bSet, hSet := sortedUniqueStrings(bRule.AllowDeps), sortedUniqueStrings(hRule.AllowDeps); !slices.Equal(bSet, hSet) {
+				diffs = append(diffs, fmt.Sprintf("allow_deps: %v -> %v", bSet, hSet))
+			}
+			if bSet, hSet := sortedUniqueStrings(bRule.AllowEffects), sortedUniqueStrings(hRule.AllowEffects); !slices.Equal(bSet, hSet) {
+				diffs = append(diffs, fmt.Sprintf("allow_effects: %v -> %v", bSet, hSet))
+			}
+			if bRule.AllowEffectDecls != hRule.AllowEffectDecls {
+				diffs = append(diffs, fmt.Sprintf("allow_effect_decls: %t -> %t", bRule.AllowEffectDecls, hRule.AllowEffectDecls))
+			}
+			if bRule.AllowActors != hRule.AllowActors {
+				diffs = append(diffs, fmt.Sprintf("allow_actors: %t -> %t", bRule.AllowActors, hRule.AllowActors))
+			}
+			if bRule.AllowMain != hRule.AllowMain {
+				diffs = append(diffs, fmt.Sprintf("allow_main: %t -> %t", bRule.AllowMain, hRule.AllowMain))
+			}
+			if bRule.PublicBoundary != hRule.PublicBoundary {
+				diffs = append(diffs, fmt.Sprintf("public_boundary: %t -> %t", bRule.PublicBoundary, hRule.PublicBoundary))
+			}
+			if len(diffs) > 0 {
+				add(DiffFinding{
+					Severity:      DiffP0,
+					Code:          CodeDiffP0Layers,
+					Module:        "sheer.toml",
+					Symbol:        sym,
+					File:          manifestFile,
+					Message:       fmt.Sprintf("layer `%s` configuration changed in sheer.toml", sym),
+					Detail:        strings.Join(diffs, "; "),
+					WitnessStatus: WitnessNotApplicable,
+				})
+			}
 		}
 	}
 
@@ -373,7 +488,7 @@ func diffLayers(baseProg, headProg *sir.Program, onlyModSet map[string]bool, add
 				Module:        hMod.Path,
 				Symbol:        hMod.Path,
 				File:          hMod.FilePath,
-				Message:       fmt.Sprintf("module `%s` changed architectural layer (`%s` -> `%s`)", hMod.Path, bMod.Layer, hMod.Layer),
+				Message:       fmt.Sprintf("module `%s` changed architectural layer (`%s` -> `%s`)", hMod.Path, formatLayerName(bMod.Layer), formatLayerName(hMod.Layer)),
 				WitnessStatus: WitnessNotApplicable,
 			})
 		}

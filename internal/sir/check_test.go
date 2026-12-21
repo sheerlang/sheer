@@ -53,14 +53,14 @@ func TestCheckDirRepoExamplesZeroDiagnostics(t *testing.T) {
 func TestCheckCoreSemanticDiagnostics(t *testing.T) {
 	cases := []struct {
 		name     string
-		layer    Layer
+		layer    string
 		isTest   bool
 		src      string
 		wantCode string
 	}{
 		{
 			name:  "mvs_mut_alias_overlap",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs
 pub struct Box {
     pub val: Int32,
@@ -79,7 +79,7 @@ pub fn bad() {
 		},
 		{
 			name:  "mvs_mut_alias_prefix",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.mvs2
 pub struct Inner {
     pub n: Int32,
@@ -100,7 +100,7 @@ pub fn bad() -> Int32 {
 		},
 		{
 			name:  "mvs_mut_capture_closure",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.capture
 fn apply(f: fn() -> Int32) -> Int32 {
     return f()
@@ -114,7 +114,7 @@ pub fn bad() -> Int32 {
 		},
 		{
 			name:  "task_escape_outside_scope",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.task
 pub fn bad()
     effects { suspends }
@@ -131,7 +131,7 @@ pub fn bad()
 		},
 		{
 			name:  "task_escape_nested_scope_mut",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.task2
 pub fn bad()
     effects { suspends }
@@ -151,7 +151,7 @@ pub fn bad()
 		},
 		{
 			name:  "actor_non_exclusive_direct_state",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.actor1
 pub actor Counter() {
     state n: Int32 = 0
@@ -164,7 +164,7 @@ pub actor Counter() {
 		},
 		{
 			name:  "actor_requires_state",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.actor2
 pub actor Counter() {
     state n: Int32 = 0
@@ -180,7 +180,7 @@ pub actor Counter() {
 		},
 		{
 			name:  "actor_exclusive_impure",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.actor3
 pub effect Ping {
     fn ping() -> Int32
@@ -198,7 +198,7 @@ pub actor Counter() {
 		},
 		{
 			name:  "effect_row_suspends_forbidden",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.row
 pub effect NetOp {
     fn call() -> Int32
@@ -219,7 +219,7 @@ pub fn bad() -> Int32
 		},
 		{
 			name:  "effect_await_missing",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.await1
 pub effect NetOp {
     fn call() -> Int32
@@ -235,7 +235,7 @@ pub fn bad() -> Int32
 		},
 		{
 			name:  "effect_await_extra",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.await2
 fn syncFn() -> Int32 {
     return 1
@@ -250,7 +250,7 @@ pub fn bad() -> Int32
 		},
 		{
 			name:  "effect_blind_shadow_without_why",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.shadow
 pub effect Clock2 {
     fn now() -> Int64
@@ -273,7 +273,7 @@ pub fn bad() -> Int64
 		},
 		{
 			name:  "effect_sealed_shadow_prod",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.sealed
 @sealed
 pub effect Auth {
@@ -297,7 +297,7 @@ pub fn bad() -> Bool
 		},
 		{
 			name:  "main_unhandled_custom_effect",
-			layer: LayerService,
+			layer: "",
 			src: `module test.main_eff
 pub effect CustomDb {
     fn ping() -> Bool
@@ -312,7 +312,7 @@ pub fn main()
 		},
 		{
 			name:   "test_fn_external_effect_blocked",
-			layer:  LayerWorkflow,
+			layer:  "",
 			isTest: true,
 			src: `module test.test_eff
 import std.time.clock.{Clock}
@@ -325,7 +325,7 @@ fn testBad() {
 		},
 		{
 			name:  "match_non_exhaustive",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.match1
 pub enum Color {
     Red,
@@ -343,7 +343,7 @@ pub fn bad(c: Color) -> Int32 {
 		},
 		{
 			name:  "old_outside_ensures",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.oldpos
 pub fn bad(x: Int32) -> Int32
     requires old(x) >= 0
@@ -355,7 +355,7 @@ pub fn bad(x: Int32) -> Int32
 		},
 		{
 			name:  "derived_handle_escape",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.derived
 pub effect Db {
     fn beginTx() -> Result<Db, String>
@@ -374,7 +374,7 @@ pub fn bad() -> Result<Unit, String>
 		},
 		{
 			name:  "derived_handle_bg_exceeds_impl",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.derived_bg
 pub effect Audit {
     fn log(msg: String)
@@ -407,7 +407,7 @@ impl Db for PurePool {
 		},
 		{
 			name:  "inferred_map_float64_key_rejected",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.eq_infer
 pub fn bad() {
     let mut m = Map.new()
@@ -418,7 +418,7 @@ pub fn bad() {
 		},
 		{
 			name:  "task_generic_fn_escape",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.task_gen
 fn id<T>(x: T) -> T {
     return x
@@ -437,7 +437,7 @@ pub fn bad() -> Int32
 		},
 		{
 			name:  "string_interp_undefined_field",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.interp
 pub struct User {
     pub name: String,

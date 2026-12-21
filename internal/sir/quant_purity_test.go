@@ -7,13 +7,13 @@ import (
 func TestAudit4QuantifierPurity(t *testing.T) {
 	rejectCases := []struct {
 		name     string
-		layer    Layer
+		layer    string
 		src      string
 		wantCode string
 	}{
 		{
 			name:  "compound_assign_in_forall",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.audit4.quant_assign
 pub fn bad() -> Bool {
     let mut i = 0
@@ -27,7 +27,7 @@ pub fn bad() -> Bool {
 		},
 		{
 			name:  "simple_assign_in_exists",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.audit4.quant_assign_exists
 pub fn bad() -> Bool {
     let mut i = 0
@@ -41,7 +41,7 @@ pub fn bad() -> Bool {
 		},
 		{
 			name:  "q01_mut_arg_call_in_forall",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.audit4.quant_mut_arg
 pub fn bump(mut x: Int32) {
     x += 1
@@ -58,7 +58,7 @@ pub fn bad() -> Bool {
 		},
 		{
 			name:  "r06_set_insert_in_forall",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.audit4.quant_set_insert
 pub fn bad() -> Bool {
     let mut s: Set<Int32> = Set.new()
@@ -72,7 +72,7 @@ pub fn bad() -> Bool {
 		},
 		{
 			name:  "list_push_in_forall",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.audit4.quant_list_push
 pub fn bad() -> Bool {
     let mut xs: List<Int32> = List.new()
@@ -86,7 +86,7 @@ pub fn bad() -> Bool {
 		},
 		{
 			name:  "user_mut_self_method_in_forall",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.audit4.quant_mut_self
 pub struct Boxed {
     pub v: Int32,
@@ -106,7 +106,7 @@ pub fn bad() -> Bool {
 		},
 		{
 			name:  "return_in_forall",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.audit4.quant_return
 pub fn bad() -> Bool {
     return forall k in 0..<3 => {
@@ -121,7 +121,7 @@ pub fn bad() -> Bool {
 		},
 		{
 			name:  "try_result_in_forall",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.audit4.quant_try_res
 pub fn bad(r: Result<Int32, String>) -> Result<Bool, String> {
     let ok = forall k in 0..<3 => {
@@ -135,7 +135,7 @@ pub fn bad(r: Result<Int32, String>) -> Result<Bool, String> {
 		},
 		{
 			name:  "try_option_in_forall",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.audit4.quant_try_opt
 pub fn bad(o: Option<Int32>) -> Option<Bool> {
     let ok = forall k in 0..<3 => {
@@ -149,7 +149,7 @@ pub fn bad(o: Option<Int32>) -> Option<Bool> {
 		},
 		{
 			name:  "effect_call_in_forall",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.audit4.quant_effect
 import std.time.clock.{Clock}
 pub fn bad() -> Bool
@@ -162,7 +162,7 @@ pub fn bad() -> Bool
 		},
 		{
 			name:  "actor_state_assign_in_forall",
-			layer: LayerWorkflow,
+			layer: "",
 			src: `module test.audit4.quant_actor_state
 pub actor Counter() {
     state n: Int32 = 0
@@ -193,12 +193,12 @@ pub actor Counter() {
 
 	allowCases := []struct {
 		name  string
-		layer Layer
+		layer string
 		src   string
 	}{
 		{
 			name:  "pure_let_block_in_forall",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.audit4.quant_pure_let
 pub fn good(n: Int32) -> Bool
     requires n >= 0 && n <= 100
@@ -212,7 +212,7 @@ pub fn good(n: Int32) -> Bool
 		},
 		{
 			name:  "pure_helper_with_local_mut_called_from_forall",
-			layer: LayerDomain,
+			layer: "",
 			src: `module test.audit4.quant_pure_helper
 pub fn dbl(x: Int32) -> Int32
     requires x >= 0 && x <= 100

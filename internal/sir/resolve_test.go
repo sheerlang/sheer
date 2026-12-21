@@ -30,17 +30,37 @@ func diagSummary(diags []cst.Diagnostic) string {
 }
 
 func newTestManifest() *Manifest {
-	return &Manifest{
-		Path:        "sheer.toml",
-		PackageName: "testpkg",
-		Version:     "0.0.1",
-		Edition:     "2026",
-		Layers: LayerConfig{
-			Domain:   []string{"src/domain/**"},
-			Workflow: []string{"src/workflow/**"},
-			Service:  []string{"src/service/**"},
-		},
+	m, diags := ParseManifest("sheer.toml", `[package]
+name = "testpkg"
+version = "0.0.1"
+edition = "2026"
+
+[layers.domain]
+paths = ["src/domain/**"]
+allow_std = ["std.text.*", "std.collections.*", "std.encoding.*"]
+allow_effects = []
+
+[layers.workflow]
+paths = ["src/workflow/**"]
+depends_on = ["domain"]
+allow_std = ["std.text.*", "std.collections.*", "std.encoding.*", "std.time.clock.*", "std.random.*"]
+allow_effects = ["suspends", "stateful", "self.*", "std.time.clock.*", "std.random.*"]
+allow_actors = true
+
+[layers.service]
+paths = ["src/service/**"]
+depends_on = ["domain", "workflow"]
+allow_std = ["*"]
+allow_deps = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true
+`)
+	if len(diags) > 0 || m == nil {
+		panic("newTestManifest failed: " + diagSummary(diags))
 	}
+	return m
 }
 
 // -----------------------------------------------------------------------------
@@ -348,7 +368,7 @@ func TestResolveLayerViolations(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			prog := ResolveProgram(m, tc.inputs)
+			prog := CheckFiles(m, tc.inputs, CheckOptions{})
 			if !hasDiagCode(prog.Diagnostics, tc.code) {
 				t.Fatalf("expected diagnostic %s, got:\n%s", tc.code, diagSummary(prog.Diagnostics))
 			}
@@ -1035,12 +1055,6 @@ func TestWave1CheckModuleAccessAndQualifiedTypePaths(t *testing.T) {
 	wfMod := prog.moduleByPath["app.wf"]
 	span := cst.Span{Start: cst.Pos{Line: 1, Column: 1}, End: cst.Pos{Line: 1, Column: 1}}
 
-	if target, diags := prog.CheckModuleAccess(domMod, "app.wf", span); target == nil || !hasDiagCode(diags, "SHR-LAYER-VIOLATION") {
-		t.Errorf("domain -> workflow should emit SHR-LAYER-VIOLATION, got target=%v diags=%v", target, diags)
-	}
-	if target, diags := prog.CheckModuleAccess(domMod, "std.time.clock", span); target == nil || !hasDiagCode(diags, "SHR-LAYER-VIOLATION") {
-		t.Errorf("domain -> std.time.clock should emit SHR-LAYER-VIOLATION, got target=%v diags=%v", target, diags)
-	}
 	if target, diags := prog.CheckModuleAccess(wfMod, "app.wf_test", span); target == nil || !hasDiagCode(diags, "SHR-LAYER-TEST-IMPORT") {
 		t.Errorf("prod -> test should emit SHR-LAYER-TEST-IMPORT, got target=%v diags=%v", target, diags)
 	}
@@ -1050,7 +1064,7 @@ func TestWave1CheckModuleAccessAndQualifiedTypePaths(t *testing.T) {
 
 	// Qualified type path bypassing import must enforce layer + visibility + test-import checks.
 	t.Run("qualified type path enforces layer and private visibility", func(t *testing.T) {
-		p2 := ResolveProgram(m, []*FileInput{
+		p2 := CheckFiles(m, []*FileInput{
 			{
 				RelPath: "src/domain/secret.sheer",
 				Source:  "module app.secret\nstruct Hidden { x: Int32 }\n",
@@ -1065,7 +1079,7 @@ func TestWave1CheckModuleAccessAndQualifiedTypePaths(t *testing.T) {
 pub fn f(h: app.secret.Hidden, j: app.wf.Job) {}
 `,
 			},
-		})
+		}, CheckOptions{})
 		if !hasDiagCode(p2.Diagnostics, "SHR-RES-VIS-001") {
 			t.Errorf("expected SHR-RES-VIS-001 for qualified private type, got:\n%s", diagSummary(p2.Diagnostics))
 		}
@@ -1296,10 +1310,27 @@ name = "scan-test"
 version = "0.0.1"
 edition = "2026"
 
-[layers]
-domain = ["src/domain/**"]
-workflow = ["src/workflow/**"]
-service = ["src/service/**"]
+[layers.domain]
+paths = ["src/domain/**"]
+allow_std = ["std.text.*", "std.collections.*", "std.encoding.*"]
+allow_effects = []
+
+[layers.workflow]
+paths = ["src/workflow/**"]
+depends_on = ["domain"]
+allow_std = ["std.text.*", "std.collections.*", "std.encoding.*", "std.time.clock.*", "std.random.*"]
+allow_effects = ["suspends", "stateful", "self.*", "std.time.clock.*", "std.random.*"]
+allow_actors = true
+
+[layers.service]
+paths = ["src/service/**"]
+depends_on = ["domain", "workflow"]
+allow_std = ["*"]
+allow_deps = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true
 `,
 		// Nested vendor/ under src/domain MUST be scanned (contains illegal effect in domain!).
 		"src/domain/vendor/bad.sheer": `module app.domain.vendor.bad
@@ -1505,22 +1536,22 @@ impl Show for S {
 
 	t.Run("P2_domain_fn_type_effects_rejected", func(t *testing.T) {
 		for _, eff := range []string{"suspends", "stateful"} {
-			prog := ResolveProgram(m, []*FileInput{
+			prog := CheckFiles(m, []*FileInput{
 				{
 					RelPath: "src/domain/fn_eff.sheer",
 					Source:  "module app.fn_eff\npub fn bad(g: fn() -> Unit effects { " + eff + " }) {}\n",
 				},
-			})
+			}, CheckOptions{})
 			if !hasDiagCode(prog.Diagnostics, "SHR-LAYER-VIOLATION") {
 				t.Fatalf("expected SHR-LAYER-VIOLATION for domain FnType with %s, got:\n%s", eff, diagSummary(prog.Diagnostics))
 			}
 		}
 	})
 
-	t.Run("P2_non_ext_external_actor_blocked_in_domain_allowed_in_workflow", func(t *testing.T) {
+	t.Run("P2_non_ext_external_actor_blocked_in_domain_allowed_in_workflow_with_allow_deps", func(t *testing.T) {
 		extActor := &FileInput{
 			RelPath:    "packages/thirdparty/counter.sheer",
-			Package:    "thirdparty.counter",
+			Package:    "thirdparty",
 			IsExternal: true,
 			Source: `module thirdparty.counter
 pub actor Counter(init: Int32) {
@@ -1532,7 +1563,30 @@ pub actor Counter(init: Int32) {
 }
 `,
 		}
-		domProg := ResolveProgram(m, []*FileInput{
+		mWithDep, mDiags := ParseManifest("sheer.toml", `[package]
+name = "testpkg"
+version = "0.0.1"
+edition = "2026"
+
+[dependencies]
+thirdparty = { path = "packages/thirdparty" }
+
+[layers.domain]
+paths = ["src/domain/**"]
+allow_deps = ["thirdparty"]
+allow_effects = []
+
+[layers.workflow]
+paths = ["src/workflow/**"]
+depends_on = ["domain"]
+allow_deps = ["thirdparty"]
+allow_effects = ["stateful"]
+allow_actors = true
+`)
+		if len(mDiags) > 0 {
+			t.Fatalf("parse manifest failed: %s", diagSummary(mDiags))
+		}
+		domProg := CheckFiles(mWithDep, []*FileInput{
 			extActor,
 			{
 				RelPath: "src/domain/use_ext_actor.sheer",
@@ -1541,12 +1595,12 @@ import thirdparty.counter.{Counter}
 pub fn bad(c: Counter) {}
 `,
 			},
-		})
+		}, CheckOptions{})
 		if !hasDiagCode(domProg.Diagnostics, "SHR-LAYER-VIOLATION") {
-			t.Fatalf("expected SHR-LAYER-VIOLATION when domain imports non-ext external actor, got:\n%s", diagSummary(domProg.Diagnostics))
+			t.Fatalf("expected SHR-LAYER-VIOLATION when domain (allow_actors=false) imports external actor, got:\n%s", diagSummary(domProg.Diagnostics))
 		}
 
-		wfProg := ResolveProgram(m, []*FileInput{
+		wfProg := CheckFiles(mWithDep, []*FileInput{
 			extActor,
 			{
 				RelPath: "src/workflow/use_ext_actor.sheer",
@@ -1559,9 +1613,9 @@ pub fn ok(c: Counter) -> Int32
 }
 `,
 			},
-		})
+		}, CheckOptions{})
 		if len(wfProg.Diagnostics) != 0 {
-			t.Fatalf("expected 0 diagnostics when workflow imports non-ext external actor, got:\n%s", diagSummary(wfProg.Diagnostics))
+			t.Fatalf("expected 0 diagnostics when workflow (allow_actors=true, allow_deps=[thirdparty]) imports external actor, got:\n%s", diagSummary(wfProg.Diagnostics))
 		}
 	})
 
@@ -1662,7 +1716,7 @@ pub struct OuterPool {
 		}
 
 		// Domain importing direct wrapper -> SHR-LAYER-VIOLATION
-		domDirect := ResolveProgram(m, []*FileInput{
+		domDirect := CheckFiles(m, []*FileInput{
 			extPg,
 			extWrap,
 			{
@@ -1672,13 +1726,13 @@ import thirdparty.pgwrap.{WrappedPool}
 pub fn bad(p: WrappedPool) {}
 `,
 			},
-		})
+		}, CheckOptions{})
 		if !hasDiagCode(domDirect.Diagnostics, "SHR-LAYER-VIOLATION") {
 			t.Fatalf("expected SHR-LAYER-VIOLATION when domain imports external wrapper over ext.postgres, got:\n%s", diagSummary(domDirect.Diagnostics))
 		}
 
 		// Domain importing transitive wrapper -> SHR-LAYER-VIOLATION
-		domTrans := ResolveProgram(m, []*FileInput{
+		domTrans := CheckFiles(m, []*FileInput{
 			extPg,
 			extWrap,
 			extOuter,
@@ -1689,13 +1743,13 @@ import thirdparty.outer.{OuterPool}
 pub fn bad(p: OuterPool) {}
 `,
 			},
-		})
+		}, CheckOptions{})
 		if !hasDiagCode(domTrans.Diagnostics, "SHR-LAYER-VIOLATION") {
 			t.Fatalf("expected SHR-LAYER-VIOLATION when domain imports transitive external wrapper over ext.postgres, got:\n%s", diagSummary(domTrans.Diagnostics))
 		}
 
 		// Workflow importing wrapper over ext.postgres -> SHR-LAYER-VIOLATION
-		wfProg := ResolveProgram(m, []*FileInput{
+		wfProg := CheckFiles(m, []*FileInput{
 			extPg,
 			extWrap,
 			{
@@ -1705,13 +1759,13 @@ import thirdparty.pgwrap.{WrappedPool}
 pub fn bad(p: WrappedPool) {}
 `,
 			},
-		})
+		}, CheckOptions{})
 		if !hasDiagCode(wfProg.Diagnostics, "SHR-LAYER-VIOLATION") {
 			t.Fatalf("expected SHR-LAYER-VIOLATION when workflow imports external wrapper over ext.postgres, got:\n%s", diagSummary(wfProg.Diagnostics))
 		}
 
 		// Service importing wrapper over ext.postgres -> allowed (0 diagnostics)
-		svcProg := ResolveProgram(m, []*FileInput{
+		svcProg := CheckFiles(m, []*FileInput{
 			extPg,
 			extWrap,
 			{
@@ -1721,7 +1775,7 @@ import thirdparty.pgwrap.{WrappedPool}
 pub fn ok(p: WrappedPool) {}
 `,
 			},
-		})
+		}, CheckOptions{})
 		if len(svcProg.Diagnostics) != 0 {
 			t.Fatalf("expected 0 diagnostics when service imports external wrapper over ext.postgres, got:\n%s", diagSummary(svcProg.Diagnostics))
 		}

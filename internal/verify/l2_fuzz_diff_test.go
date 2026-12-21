@@ -916,7 +916,7 @@ func TestL2FuzzDifferential(t *testing.T) {
 		prog := sir.CheckSingleSource(
 			fmt.Sprintf("fuzz_s%d.sheer", seed),
 			fm.source,
-			sir.LayerService,
+			"",
 			false,
 			sir.CheckOptions{},
 		)
@@ -1014,7 +1014,7 @@ func TestL2FuzzGeneratorAllSeedsWellFormed(t *testing.T) {
 		prog := sir.CheckSingleSource(
 			fmt.Sprintf("fuzz_s%d.sheer", seed),
 			fm.source,
-			sir.LayerService,
+			"",
 			false,
 			sir.CheckOptions{},
 		)

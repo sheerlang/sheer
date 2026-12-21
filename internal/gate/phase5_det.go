@@ -45,6 +45,18 @@ func checkSpecDeterminism(prog *sir.Program) []Violation {
 	var vs []Violation
 
 	g1, diags1 := spec.Extract(prog, spec.ExtractOptions{})
+	if g1 == nil || g1.Schema != spec.SchemaVersion {
+		gotSchema := ""
+		if g1 != nil {
+			gotSchema = g1.Schema
+		}
+		vs = append(vs, Violation{
+			Code:    "SHR-GATE-SPEC-001",
+			Check:   "phase5-spec",
+			File:    "specgraph.json",
+			Message: fmt.Sprintf("unexpected SpecGraph schemaVersion %q (expected %q)", gotSchema, spec.SchemaVersion),
+		})
+	}
 	for _, d := range diags1 {
 		if d.Severity != cst.SeverityError {
 			continue

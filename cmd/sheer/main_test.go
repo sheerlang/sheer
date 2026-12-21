@@ -346,10 +346,27 @@ name = "bad-layer"
 version = "0.0.1"
 edition = "2026"
 
-[layers]
-domain = ["src/domain/**"]
-workflow = ["src/workflow/**"]
-service = ["src/service/**"]
+[layers.domain]
+paths = ["src/domain/**"]
+allow_std = ["std.text.*", "std.collections.*", "std.encoding.*"]
+allow_effects = []
+
+[layers.workflow]
+paths = ["src/workflow/**"]
+depends_on = ["domain"]
+allow_std = ["std.text.*", "std.collections.*", "std.encoding.*", "std.time.clock.*", "std.random.*"]
+allow_effects = ["suspends", "stateful", "self.*", "std.time.clock.*", "std.random.*"]
+allow_actors = true
+
+[layers.service]
+paths = ["src/service/**"]
+depends_on = ["domain", "workflow"]
+allow_std = ["*"]
+allow_deps = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true
 `
 		if err := os.WriteFile(filepath.Join(dir, "sheer.toml"), []byte(manifest), 0o644); err != nil {
 			t.Fatalf("write sheer.toml: %v", err)
@@ -847,6 +864,103 @@ func TestBuildSubcommand(t *testing.T) {
 		}
 		if !strings.Contains(string(runOut), "Hello, ") {
 			t.Fatalf("expected greeting from built binary, got %q", string(runOut))
+		}
+	})
+}
+
+func TestUnlayeredManifestAndLayerTypoCLI(t *testing.T) {
+	t.Run("unlayered sheer.toml passes check, test, and run", func(t *testing.T) {
+		dir := t.TempDir()
+		manifest := `[package]
+name = "unlayered-demo"
+version = "0.0.1"
+edition = "2026"
+`
+		if err := os.WriteFile(filepath.Join(dir, "sheer.toml"), []byte(manifest), 0o644); err != nil {
+			t.Fatalf("write sheer.toml: %v", err)
+		}
+		srcDir := filepath.Join(dir, "src")
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
+			t.Fatalf("mkdir src: %v", err)
+		}
+		mainSrc := `module unlayered_demo.main
+
+import std.os.io.{Stdio}
+
+pub fn add(a: Int32, b: Int32) -> Int32 {
+    return a + b
+}
+
+pub fn main() effects { Stdio } {
+    let sum = add(a: 20, b: 22)
+    Stdio.println("sum=${sum}")
+}
+`
+		if err := os.WriteFile(filepath.Join(srcDir, "main.sheer"), []byte(mainSrc), 0o644); err != nil {
+			t.Fatalf("write main.sheer: %v", err)
+		}
+		testSrc := `module unlayered_demo.main_test
+
+import unlayered_demo.main.{add}
+
+@test
+fn testAdd() {
+    assert add(a: 2, b: 3) == 5
+}
+`
+		if err := os.WriteFile(filepath.Join(srcDir, "main_test.sheer"), []byte(testSrc), 0o644); err != nil {
+			t.Fatalf("write main_test.sheer: %v", err)
+		}
+
+		code, out, errOut := execCLI([]string{"check", dir}, "")
+		if code != 0 || out != "" || errOut != "" {
+			t.Fatalf("sheer check on unlayered package failed: code=%d stdout=%q stderr=%q", code, out, errOut)
+		}
+
+		code, out, errOut = execCLI([]string{"test", dir}, "")
+		if code != 0 || errOut != "" {
+			t.Fatalf("sheer test on unlayered package failed: code=%d stdout=%q stderr=%q", code, out, errOut)
+		}
+		if !strings.Contains(out, "PASS unlayered_demo.main_test.testAdd") || !strings.Contains(out, "1 passed, 0 failed") {
+			t.Fatalf("unexpected sheer test output:\n%s", out)
+		}
+
+		code, out, errOut = execCLI([]string{"run", dir}, "")
+		if code != 0 || errOut != "" {
+			t.Fatalf("sheer run on unlayered package failed: code=%d stdout=%q stderr=%q", code, out, errOut)
+		}
+		if out != "sum=42\n" {
+			t.Fatalf("unexpected sheer run output: got %q, want %q", out, "sum=42\n")
+		}
+	})
+
+	t.Run("typo [layer.domain] fails sheer check with SHR-MANIFEST-SYNTAX", func(t *testing.T) {
+		dir := t.TempDir()
+		manifest := `[package]
+name = "typo-demo"
+version = "0.0.1"
+edition = "2026"
+
+[layer.domain]
+paths = ["src/**"]
+`
+		if err := os.WriteFile(filepath.Join(dir, "sheer.toml"), []byte(manifest), 0o644); err != nil {
+			t.Fatalf("write sheer.toml: %v", err)
+		}
+		srcDir := filepath.Join(dir, "src")
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
+			t.Fatalf("mkdir src: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "a.sheer"), []byte("module typo_demo.a\npub fn ok() -> Int32 { return 1 }\n"), 0o644); err != nil {
+			t.Fatalf("write a.sheer: %v", err)
+		}
+
+		code, _, errOut := execCLI([]string{"check", dir}, "")
+		if code != 1 {
+			t.Fatalf("expected exit 1 for [layer.domain] typo, got %d (stderr=%q)", code, errOut)
+		}
+		if !strings.Contains(errOut, "SHR-MANIFEST-SYNTAX") {
+			t.Fatalf("expected SHR-MANIFEST-SYNTAX in stderr, got %q", errOut)
 		}
 	})
 }

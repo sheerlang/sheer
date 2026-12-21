@@ -1,13 +1,16 @@
 package spec
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 )
 
 // RenderMarkdown renders g into a deterministic, protocol-neutral, LF-only
-// Markdown API and specification document grouped by architectural layer
-// (domain -> workflow -> service).
+// Markdown API and specification document. Unlayered packages render modules
+// sorted by path under "## Modules"; layered packages render layers in
+// canonical topological order followed by unclassified test modules.
 func RenderMarkdown(g *SpecGraph) string {
 	if g == nil {
 		return ""
@@ -37,25 +40,104 @@ func RenderMarkdown(g *SpecGraph) string {
 		b.WriteByte('\n')
 	}
 
-	// Group modules deterministically by architectural layer.
-	layerOrder := []string{"domain", "workflow", "service", "unknown"}
-	for _, layer := range layerOrder {
-		var mods []ModuleSpec
-		for _, m := range g.Modules {
-			if m.Layer == layer {
-				mods = append(mods, m)
+	if !g.Package.Layered || len(g.Package.Layers) == 0 {
+		if len(g.Modules) > 0 {
+			mods := slices.Clone(g.Modules)
+			slices.SortFunc(mods, func(a, b ModuleSpec) int {
+				return cmp.Compare(a.Path, b.Path)
+			})
+			b.WriteString("\n## Modules\n")
+			for _, m := range mods {
+				renderModuleMarkdown(&b, m)
 			}
 		}
-		if len(mods) == 0 {
-			continue
+	} else {
+		rendered := make([]bool, len(g.Modules))
+		for _, layer := range g.Package.Layers {
+			var mods []ModuleSpec
+			for i, m := range g.Modules {
+				if m.Layer == layer.Name {
+					mods = append(mods, m)
+					rendered[i] = true
+				}
+			}
+			if len(mods) == 0 {
+				continue
+			}
+			slices.SortFunc(mods, func(a, b ModuleSpec) int {
+				return cmp.Compare(a.Path, b.Path)
+			})
+			b.WriteString("\n## Layer: `")
+			b.WriteString(layer.Name)
+			b.WriteString("`\n")
+			for _, m := range mods {
+				renderModuleMarkdown(&b, m)
+			}
 		}
 
-		b.WriteString("\n## Layer: `")
-		b.WriteString(layer)
-		b.WriteString("`\n")
+		var extraLayerNames []string
+		extraLayerSeen := make(map[string]bool)
+		var testMods []ModuleSpec
+		var unlayeredMods []ModuleSpec
+		for i, m := range g.Modules {
+			if rendered[i] {
+				continue
+			}
+			if m.Layer != "" {
+				if !extraLayerSeen[m.Layer] {
+					extraLayerSeen[m.Layer] = true
+					extraLayerNames = append(extraLayerNames, m.Layer)
+				}
+				continue
+			}
+			if strings.HasSuffix(m.File, "_test.sheer") {
+				testMods = append(testMods, m)
+			} else {
+				unlayeredMods = append(unlayeredMods, m)
+			}
+		}
 
-		for _, m := range mods {
-			renderModuleMarkdown(&b, m)
+		slices.Sort(extraLayerNames)
+		for _, layerName := range extraLayerNames {
+			var mods []ModuleSpec
+			for i, m := range g.Modules {
+				if !rendered[i] && m.Layer == layerName {
+					mods = append(mods, m)
+					rendered[i] = true
+				}
+			}
+			if len(mods) == 0 {
+				continue
+			}
+			slices.SortFunc(mods, func(a, b ModuleSpec) int {
+				return cmp.Compare(a.Path, b.Path)
+			})
+			b.WriteString("\n## Layer: `")
+			b.WriteString(layerName)
+			b.WriteString("`\n")
+			for _, m := range mods {
+				renderModuleMarkdown(&b, m)
+			}
+		}
+
+		if len(testMods) > 0 {
+			slices.SortFunc(testMods, func(a, b ModuleSpec) int {
+				return cmp.Compare(a.Path, b.Path)
+			})
+			b.WriteString("\n## Test Modules\n")
+			for _, m := range testMods {
+				renderModuleMarkdown(&b, m)
+			}
+		}
+
+		if len(unlayeredMods) > 0 {
+			slices.SortFunc(unlayeredMods, func(a, b ModuleSpec) int {
+				return cmp.Compare(a.Path, b.Path)
+			})
+			b.WriteString("\n## Modules\n")
+			for _, m := range unlayeredMods {
+				renderModuleMarkdown(&b, m)
+			}
 		}
 	}
 

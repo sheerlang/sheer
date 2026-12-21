@@ -39,10 +39,23 @@ name = "wave0-git-test"
 version = "0.0.1"
 edition = "2026"
 
-[layers]
-domain = ["src/domain/**"]
-workflow = ["src/workflow/**"]
-service = ["src/service/**"]
+[layers.domain]
+paths = ["src/domain/**"]
+
+[layers.workflow]
+paths = ["src/workflow/**"]
+depends_on = ["domain"]
+allow_effects = ["suspends", "stateful", "self.*"]
+allow_actors = true
+
+[layers.service]
+paths = ["src/service/**"]
+depends_on = ["domain", "workflow"]
+allow_std = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true
 `
 
 // P0-3: `.gitattributes` `export-ignore` (and `export-subst`) MUST NOT hide files
@@ -341,7 +354,7 @@ pub fn useBoom() -> Int32 {
 pub const BOOM: Int32 = 1 / 0
 `
 		prog := sir.CheckFiles(nil, []*sir.FileInput{
-			{RelPath: "src/service/main.sheer", Source: rootSrc, Layer: sir.LayerService},
+			{RelPath: "src/service/main.sheer", Source: rootSrc, Layer: ""},
 		}, sir.CheckOptions{
 			ExternalInputs: []*sir.FileInput{
 				{RelPath: "packages/ext/bad.sheer", Source: badExtSrc, Package: "ext.bad", IsExternal: true},
@@ -384,7 +397,7 @@ pub fn ok(x: Int32) -> Int32
 pub const BOOM: Int32 = 1 / 0
 `
 		prog := sir.CheckFiles(nil, []*sir.FileInput{
-			{RelPath: "src/service/main.sheer", Source: rootSrc, Layer: sir.LayerService},
+			{RelPath: "src/service/main.sheer", Source: rootSrc, Layer: ""},
 		}, sir.CheckOptions{
 			ExternalInputs: []*sir.FileInput{
 				{RelPath: "packages/ext/unused.sheer", Source: badExtSrc, Package: "ext.unused", IsExternal: true},

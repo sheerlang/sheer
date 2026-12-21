@@ -106,8 +106,8 @@ func TestLowerEvTypeAndSubstitutionIdentity(t *testing.T) {
 
 func TestLowerGoTypeAndSigHelpers(t *testing.T) {
 	prog := sir.CheckFiles(
-		&sir.Manifest{PackageName: "app", Layers: sir.LayerConfig{Domain: []string{"**/*.sheer"}}},
-		[]*sir.FileInput{{RelPath: "core.sheer", Source: "module app.core\n", Layer: sir.LayerDomain}},
+		&sir.Manifest{PackageName: "app"},
+		[]*sir.FileInput{{RelPath: "core.sheer", Source: "module app.core\n"}},
 		sir.CheckOptions{},
 	)
 	mod := prog.CanonicalModule("app.core")
@@ -419,8 +419,8 @@ func TestGeneratedAdaptAndTypeRepGoTypesAndExecution(t *testing.T) {
 	// Construct a realistic SIR program with recursive structs, mutually recursive structs,
 	// recursive enums, refined type wrappers, and effects.
 	prog := sir.CheckFiles(
-		&sir.Manifest{PackageName: "app", Layers: sir.LayerConfig{Domain: []string{"**/*.sheer"}}},
-		[]*sir.FileInput{{RelPath: "app.sheer", Source: "module app\n", Layer: sir.LayerDomain}},
+		&sir.Manifest{PackageName: "app"},
+		[]*sir.FileInput{{RelPath: "app.sheer", Source: "module app\n"}},
 		sir.CheckOptions{},
 	)
 	mod := prog.CanonicalModule("app")

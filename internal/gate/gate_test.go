@@ -1163,10 +1163,27 @@ name = "gate-sir-test"
 version = "0.0.1"
 edition = "2026"
 
-[layers]
-domain = ["examples/domain/**"]
-workflow = ["examples/workflow/**"]
-service = ["examples/service/**"]
+[layers.domain]
+paths = ["examples/domain/**"]
+allow_std = ["std.text.*", "std.collections.*", "std.encoding.*"]
+allow_effects = []
+
+[layers.workflow]
+paths = ["examples/workflow/**"]
+depends_on = ["domain"]
+allow_std = ["std.text.*", "std.collections.*", "std.encoding.*", "std.time.clock.*", "std.random.*"]
+allow_effects = ["suspends", "stateful", "self.*", "std.time.clock.*", "std.random.*"]
+allow_actors = true
+
+[layers.service]
+paths = ["examples/service/**"]
+depends_on = ["domain", "workflow"]
+allow_std = ["*"]
+allow_deps = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true
 `
 
 	t.Run("emits SHR-GATE-SHR-007 on domain layer importing std.time.clock", func(t *testing.T) {
@@ -1236,10 +1253,27 @@ name = "gate-interp-test"
 version = "0.0.1"
 edition = "2026"
 
-[layers]
-domain = ["examples/domain/**"]
-workflow = ["examples/workflow/**"]
-service = ["examples/service/**"]
+[layers.domain]
+paths = ["examples/domain/**"]
+allow_std = ["std.text.*", "std.collections.*", "std.encoding.*"]
+allow_effects = []
+
+[layers.workflow]
+paths = ["examples/workflow/**"]
+depends_on = ["domain"]
+allow_std = ["std.text.*", "std.collections.*", "std.encoding.*", "std.time.clock.*", "std.random.*"]
+allow_effects = ["suspends", "stateful", "self.*", "std.time.clock.*", "std.random.*"]
+allow_actors = true
+
+[layers.service]
+paths = ["examples/service/**"]
+depends_on = ["domain", "workflow"]
+allow_std = ["*"]
+allow_deps = ["*"]
+allow_effects = ["*"]
+allow_actors = true
+allow_main = true
+public_boundary = true
 `
 
 	t.Run("emits SHR-GATE-SHR-008 on failing @test assertion", func(t *testing.T) {

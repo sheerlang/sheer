@@ -229,36 +229,44 @@ func TestContainsTaskAndUnwrapHelpers(t *testing.T) {
 }
 
 func TestBuiltinStdLayersRootEffectsAndPrelude(t *testing.T) {
-	layerCases := []struct {
+	stdCases := []struct {
 		mod   string
-		layer Layer
-		ok    bool
+		known bool
 	}{
-		{"std.text", LayerDomain, true},
-		{"std.text.unicode", LayerDomain, true},
-		{"std.collections", LayerDomain, true},
-		{"std.collections.sort", LayerDomain, true},
-		{"std.encoding", LayerDomain, true},
-		{"std.encoding.json", LayerDomain, true},
-		{"std.time.clock", LayerWorkflow, true},
-		{"std.random", LayerWorkflow, true},
-		{"std.os.env", LayerService, true},
-		{"std.os.io", LayerService, true},
-		{"std.os.fs", LayerService, true},
-		{"std.os.net", LayerService, true},
-		{"std.net.http", LayerService, true},
-		{"std.unknown", LayerUnknown, false},
-		{"app.domain", LayerUnknown, false},
+		{"std.text", true},
+		{"std.text.unicode", true},
+		{"std.collections", true},
+		{"std.collections.sort", true},
+		{"std.encoding", true},
+		{"std.encoding.json", true},
+		{"std.time.clock", true},
+		{"std.random", true},
+		{"std.os.env", true},
+		{"std.os.io", true},
+		{"std.os.fs", true},
+		{"std.os.net", true},
+		{"std.net.http", true},
+		{"std.unknown", false},
+		{"app.domain", false},
 	}
-	for _, tc := range layerCases {
-		got, ok := StdModuleMinLayer(tc.mod)
-		if got != tc.layer || ok != tc.ok {
-			t.Errorf("StdModuleMinLayer(%q) = (%s, %v), want (%s, %v)", tc.mod, got, ok, tc.layer, tc.ok)
+	for _, tc := range stdCases {
+		if got := IsKnownStdModule(tc.mod); got != tc.known {
+			t.Errorf("IsKnownStdModule(%q) = %v, want %v", tc.mod, got, tc.known)
 		}
 	}
 
-	if !IsExternalDriverPath("ext") || !IsExternalDriverPath("ext.postgres") || IsExternalDriverPath("extra.foo") {
-		t.Errorf("IsExternalDriverPath check failed")
+	if !IsKnownStdNamespacePattern("*") || !IsKnownStdNamespacePattern("std.*") ||
+		!IsKnownStdNamespacePattern("std.text.*") || !IsKnownStdNamespacePattern("std.time.clock") ||
+		!IsKnownStdNamespacePattern("std.os.*") || IsKnownStdNamespacePattern("std.bogus.*") ||
+		IsKnownStdNamespacePattern("std.os") {
+		t.Errorf("IsKnownStdNamespacePattern check failed")
+	}
+
+	if !IsKnownStdEffectPattern("std.*") || !IsKnownStdEffectPattern("std.time.clock.*") ||
+		!IsKnownStdEffectPattern("std.time.clock.Clock") || !IsKnownStdEffectPattern("std.os.*") ||
+		!IsKnownStdEffectPattern("std.net.http.Http") || IsKnownStdEffectPattern("std.text.*") ||
+		IsKnownStdEffectPattern("std.os.env") {
+		t.Errorf("IsKnownStdEffectPattern check failed")
 	}
 
 	// Main root effects: exact 6 allowed; Http and custom effects MUST be false.

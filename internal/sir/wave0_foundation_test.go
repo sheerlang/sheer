@@ -61,8 +61,8 @@ pub fn useBeta(h: Beta) -> Int32 effects { uses(h) } {
 }
 `
 	prog := CheckFiles(nil, []*FileInput{
-		{RelPath: "app/mod_a.sheer", Source: modA, Layer: LayerWorkflow},
-		{RelPath: "app/mod_b.sheer", Source: modB, Layer: LayerWorkflow},
+		{RelPath: "app/mod_a.sheer", Source: modA, Layer: ""},
+		{RelPath: "app/mod_b.sheer", Source: modB, Layer: ""},
 	}, CheckOptions{})
 	requireNoErrors(t, prog)
 
@@ -135,8 +135,8 @@ pub fn readMax(req: Req) -> Int32 {
 }
 `
 		prog := CheckFiles(nil, []*FileInput{
-			{RelPath: "req/limits.sheer", Source: modDep, Layer: LayerDomain},
-			{RelPath: "app/main.sheer", Source: modMain, Layer: LayerDomain},
+			{RelPath: "req/limits.sheer", Source: modDep, Layer: ""},
+			{RelPath: "app/main.sheer", Source: modMain, Layer: ""},
 		}, CheckOptions{})
 		requireNoErrors(t, prog)
 
@@ -173,8 +173,8 @@ pub fn readMax(req: Req) -> Int32 {
 }
 `
 		prog := CheckFiles(nil, []*FileInput{
-			{RelPath: "req/limits.sheer", Source: modDep, Layer: LayerDomain},
-			{RelPath: "app/main.sheer", Source: modMain, Layer: LayerDomain},
+			{RelPath: "req/limits.sheer", Source: modDep, Layer: ""},
+			{RelPath: "app/main.sheer", Source: modMain, Layer: ""},
 		}, CheckOptions{})
 		requireHasDiagCode(t, prog, "SHR-TYPE-FIELD")
 	})
@@ -195,8 +195,8 @@ pub fn bad() -> Int32 {
 }
 `
 		prog := CheckFiles(nil, []*FileInput{
-			{RelPath: "Foo/sub.sheer", Source: modOther, Layer: LayerDomain},
-			{RelPath: "app/main.sheer", Source: modMain, Layer: LayerDomain},
+			{RelPath: "Foo/sub.sheer", Source: modOther, Layer: ""},
+			{RelPath: "app/main.sheer", Source: modMain, Layer: ""},
 		}, CheckOptions{})
 		requireHasDiagCode(t, prog, "SHR-TYPE-FIELD")
 	})
@@ -261,8 +261,8 @@ pub fn exercise(b: Box) -> String {
 }
 `
 	prog := CheckFiles(nil, []*FileInput{
-		{RelPath: "lib/defs.sheer", Source: modLib, Layer: LayerDomain},
-		{RelPath: "app/use.sheer", Source: modApp, Layer: LayerWorkflow},
+		{RelPath: "lib/defs.sheer", Source: modLib, Layer: ""},
+		{RelPath: "app/use.sheer", Source: modApp, Layer: ""},
 	}, CheckOptions{})
 	requireNoErrors(t, prog)
 
@@ -333,7 +333,7 @@ func TestWave0_P02_LinkedModulesClosure(t *testing.T) {
 			RelPath:    "packages/ext/ret_mod.sheer",
 			Package:    "ext",
 			IsExternal: true,
-			Layer:      LayerDomain,
+			Layer:      "",
 			Source: `module ext.ret_mod
 pub struct Item {
     pub v: Int32,
@@ -344,7 +344,7 @@ pub struct Item {
 			RelPath:    "packages/ext/api.sheer",
 			Package:    "ext",
 			IsExternal: true,
-			Layer:      LayerDomain,
+			Layer:      "",
 			Source: `module ext.api
 import ext.ret_mod.{Item}
 pub fn makeItem() -> Item {
@@ -356,7 +356,7 @@ pub fn makeItem() -> Item {
 			RelPath:    "packages/ext/inline_mod.sheer",
 			Package:    "ext",
 			IsExternal: true,
-			Layer:      LayerDomain,
+			Layer:      "",
 			Source: `module ext.inline_mod
 pub const K: Int32 = 42
 `,
@@ -365,7 +365,7 @@ pub const K: Int32 = 42
 			RelPath:    "packages/ext/eff_mod.sheer",
 			Package:    "ext",
 			IsExternal: true,
-			Layer:      LayerWorkflow,
+			Layer:      "",
 			Source: `module ext.eff_mod
 pub effect Port {
     fn read() -> Int32
@@ -376,7 +376,7 @@ pub effect Port {
 			RelPath:    "packages/ext/handler_mod.sheer",
 			Package:    "ext",
 			IsExternal: true,
-			Layer:      LayerWorkflow,
+			Layer:      "",
 			Source: `module ext.handler_mod
 pub struct H {}
 `,
@@ -385,7 +385,7 @@ pub struct H {}
 			RelPath:    "packages/ext/impl_mod.sheer",
 			Package:    "ext",
 			IsExternal: true,
-			Layer:      LayerWorkflow,
+			Layer:      "",
 			Source: `module ext.impl_mod
 import ext.eff_mod.{Port}
 import ext.handler_mod.{H}
@@ -400,7 +400,7 @@ impl Port for H {
 			RelPath:    "packages/ext/unused.sheer",
 			Package:    "ext",
 			IsExternal: true,
-			Layer:      LayerDomain,
+			Layer:      "",
 			Source: `module ext.unused
 pub const BOOM: Int32 = 1 / 0
 `,
@@ -408,7 +408,7 @@ pub const BOOM: Int32 = 1 / 0
 		{
 			RelPath: "app/main.sheer",
 			Package: "app",
-			Layer:   LayerService,
+			Layer:   "",
 			Source: `module app.main
 import ext.api.{makeItem}
 import ext.eff_mod.{Port}
@@ -427,7 +427,7 @@ pub fn run() -> Int32 {
 		{
 			RelPath:    "app/main_test.sheer",
 			Package:    "app",
-			Layer:      LayerService,
+			Layer:      "",
 			IsTestFile: true,
 			Source: `module app.main_test
 import ext.unused.{BOOM}
@@ -490,7 +490,7 @@ pub fn caller() effects { suspends, stateful } {
     myTest().await
 }
 `
-		prog := CheckSingleSource("app/tcall.sheer", src, LayerService, false, CheckOptions{})
+		prog := CheckSingleSource("app/tcall.sheer", src, "", false, CheckOptions{})
 		requireHasDiagCode(t, prog, "SHR-TEST-CALL")
 	})
 
@@ -506,7 +506,7 @@ pub fn takeRef() {
     let _ = myTest
 }
 `
-		prog := CheckSingleSource("app/tref.sheer", src, LayerService, false, CheckOptions{})
+		prog := CheckSingleSource("app/tref.sheer", src, "", false, CheckOptions{})
 		requireHasDiagCode(t, prog, "SHR-TEST-CALL")
 	})
 }
@@ -525,7 +525,7 @@ pub fn leak(t: ApiToken) -> String {
     return t.value()
 }
 `
-	prog := CheckSingleSource("app/sens.sheer", src, LayerDomain, false, CheckOptions{})
+	prog := CheckSingleSource("app/sens.sheer", src, "", false, CheckOptions{})
 	requireHasDiagCode(t, prog, DiagCodeSensitiveLeak)
 	if !prog.HasSensitiveChecked() {
 		t.Fatalf("expected prog.HasSensitiveChecked() == true after CheckFiles")
