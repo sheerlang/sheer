@@ -27,6 +27,11 @@ type StdAlgoTestSpec struct {
 // StdAlgoTestRegistry maps every l2_algo_checked std.* module to its
 // mandatory external-oracle cross-backend differential test file.
 var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
+	"std.cli": {
+		TestFile:   "internal/codegen/m3a_cli_diff_test.go",
+		OracleNote: "POSIX Utility Syntax and GNU getopt cross-backend differential suite covering spec validation, long/short/clustered options, -- terminator, stdin '-', defaults, repeatability, deterministic help rendering, and query helpers.",
+		RFCMarkers: []string{"POSIX Utility Syntax", "GNU getopt"},
+	},
 	"std.collections": {
 		TestFile:   "internal/codegen/m3a_collections_path_diff_test.go",
 		OracleNote: "Go slices stdlib oracle cross-backend differential suite covering Deque, stable merge sort, binary search, dedup, and list combinators.",

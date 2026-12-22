@@ -119,13 +119,14 @@ func (p *solverProcess) readUntil(ctx context.Context, timeout time.Duration, se
 
 // Session manages a hardened persistent incremental SMT-LIB2 solver subprocess.
 type Session struct {
-	mu           sync.Mutex
-	cfg          SolverConfig
-	resolvedPath string
-	preamble     []string
-	proc         *solverProcess
-	closed       bool
-	respawns     int
+	mu            sync.Mutex
+	cfg           SolverConfig
+	resolvedPath  string
+	preamble      []string
+	proc          *solverProcess
+	closed        bool
+	respawns      int
+	queriesInProc int
 }
 
 // NormalizeSolverConfig fills defaults on cfg (Z3, 5s timeout).
@@ -429,6 +430,7 @@ func (s *Session) respawnLocked(ctx context.Context) error {
 	}
 	s.proc = proc
 	s.respawns++
+	s.queriesInProc = 0
 	return nil
 }
 
@@ -456,10 +458,22 @@ func (s *Session) killAndRespawnAfterFailureLocked(callerCtx context.Context) {
 // CheckQuery runs script inside an isolated incremental `(push 1)` / `(pop 1)` frame.
 // Any `(error ...)` token, non-empty stderr, unexpected stdout token, crash, or timeout
 // fails closed, kills the solver process tree, and respawns a clean session.
+// If a timeout occurs on a reused incremental process (`queriesInProc > 0`), the exact
+// same query is retried once on the freshly respawned clean process to eliminate
+// order-dependent incremental solver state leakage while preserving strict fail-closed soundness.
 func (s *Session) CheckQuery(ctx context.Context, script string, getValueSyms []string) QueryResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	wasReused := s.queriesInProc > 0
+	res := s.checkQueryOnceLocked(ctx, script, getValueSyms)
+	if wasReused && res.Status == StatusTimeout && ctx.Err() == nil && !s.closed {
+		res = s.checkQueryOnceLocked(ctx, script, getValueSyms)
+	}
+	return res
+}
+
+func (s *Session) checkQueryOnceLocked(ctx context.Context, script string, getValueSyms []string) QueryResult {
 	start := time.Now()
 	if s.closed {
 		return QueryResult{
@@ -477,6 +491,7 @@ func (s *Session) CheckQuery(ctx context.Context, script string, getValueSyms []
 			}
 		}
 	}
+	s.queriesInProc++
 
 	hardTimeout := s.cfg.VCTimeout + 500*time.Millisecond
 	if hardTimeout < 500*time.Millisecond {

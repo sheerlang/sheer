@@ -1,0 +1,773 @@
+@doc("""
+Pure declarative POSIX Utility Syntax and GNU getopt-style command-line argument parser, validator, and deterministic help renderer.
+
+Completely pure (`effects {}`) with zero OS/Env/Stdio dependencies: callers pass `argv` (excluding `argv[0]`) and receive structured `ParsedArgs` or deterministic validation/parse errors.
+""")
+module std.cli
+
+@doc("Specification for a boolean CLI flag (e.g. --verbose / -v).")
+pub struct FlagSpec {
+    pub long: String,
+    pub short: String,
+    pub help: String,
+}
+
+@doc("Specification for a value-taking CLI option (e.g. --output <FILE> / -o <FILE>).")
+pub struct OptSpec {
+    pub long: String,
+    pub short: String,
+    pub valueName: String,
+    pub defaultValue: Option<String>,
+    pub required: Bool,
+    pub repeatable: Bool,
+    pub help: String,
+}
+
+@doc("Specification for a positional CLI argument.")
+pub struct PositionalSpec {
+    pub name: String,
+    pub required: Bool,
+    pub variadic: Bool,
+    pub help: String,
+}
+
+@doc("Complete declarative specification for a CLI command.")
+pub struct CliSpec {
+    pub name: String,
+    pub version: String,
+    pub summary: String,
+    pub flags: List<FlagSpec>,
+    pub opts: List<OptSpec>,
+    pub positionals: List<PositionalSpec>,
+}
+
+@doc("Structured result of parsing an argv slice against a validated CliSpec.")
+pub struct ParsedArgs {
+    pub flags: Map<String, Bool>,
+    pub opts: Map<String, List<String>>,
+    pub positionals: List<String>,
+    pub helpRequested: Bool,
+    pub versionRequested: Bool,
+}
+
+fn isAsciiAlnum(b: Int32) -> Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+}
+
+fn isLongNameByte(b: Int32) -> Bool {
+    return isAsciiAlnum(b) || b == 45 || b == 95
+}
+
+fn isValidLongName(s: String) -> Bool {
+    let n = s.len()
+    if n == 0 {
+        return false
+    }
+    if !isAsciiAlnum(s.byteAt(0)) {
+        return false
+    }
+    let mut i: Int32 = 1
+    while i < n {
+        if !isLongNameByte(s.byteAt(i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn isValidShortName(s: String) -> Bool {
+    if s.len() != 1 {
+        return false
+    }
+    return isAsciiAlnum(s.byteAt(0))
+}
+
+fn findByte(s: String, target: Int32) -> Int32 {
+    let n = s.len()
+    let mut i: Int32 = 0
+    while i < n {
+        if s.byteAt(i) == target {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn bytesToUtf8Strict(b: Bytes) -> String {
+    match String.fromUtf8(b) {
+        Ok(s) => {
+            return s
+        },
+        Err(_) => {
+            assert false
+            return ""
+        },
+    }
+}
+
+fn appendStr(mut out: Bytes, s: String) {
+    out.append(s.toBytes())
+}
+
+fn appendSpaces(mut out: Bytes, count: Int32) {
+    let mut i: Int32 = 0
+    while i < count {
+        out.push(32)
+        i += 1
+    }
+}
+
+fn recordOptValue(spec: CliSpec, optIdx: Int32, val: String, mut optsMap: Map<String, List<String>>, mut seenOpt: Map<String, Bool>) -> Result<Unit, String> {
+    let opt = spec.opts[optIdx]
+    let key = opt.long
+    if !opt.repeatable && seenOpt.get(key).isSome() {
+        return Err("duplicate non-repeatable option: --${key}")
+    }
+    seenOpt.insert(key: key, value: true)
+    let mut vals: List<String> = List.new()
+    match optsMap.get(key) {
+        Some(existing) => {
+            vals = existing
+        },
+        None => {
+            let _ = 0
+        },
+    }
+    vals.push(val)
+    optsMap.insert(key: key, value: vals)
+    return Ok(())
+}
+
+fn formatPosToken(pos: PositionalSpec) -> String {
+    let mut out = Bytes.new()
+    if pos.required {
+        out.push(60)
+        appendStr(out: mut out, s: pos.name)
+        out.push(62)
+    } else {
+        out.push(91)
+        appendStr(out: mut out, s: pos.name)
+        out.push(93)
+    }
+    if pos.variadic {
+        appendStr(out: mut out, s: "...")
+    }
+    return bytesToUtf8Strict(out)
+}
+
+fn formatFlagLabel(flag: FlagSpec) -> String {
+    let mut out = Bytes.new()
+    if flag.short.len() > 0 {
+        out.push(45)
+        appendStr(out: mut out, s: flag.short)
+        appendStr(out: mut out, s: ", --")
+        appendStr(out: mut out, s: flag.long)
+    } else {
+        appendStr(out: mut out, s: "    --")
+        appendStr(out: mut out, s: flag.long)
+    }
+    return bytesToUtf8Strict(out)
+}
+
+fn formatOptLabel(opt: OptSpec) -> String {
+    let mut out = Bytes.new()
+    if opt.short.len() > 0 {
+        out.push(45)
+        appendStr(out: mut out, s: opt.short)
+        appendStr(out: mut out, s: ", --")
+        appendStr(out: mut out, s: opt.long)
+    } else {
+        appendStr(out: mut out, s: "    --")
+        appendStr(out: mut out, s: opt.long)
+    }
+    appendStr(out: mut out, s: " <")
+    if opt.valueName.len() > 0 {
+        appendStr(out: mut out, s: opt.valueName)
+    } else {
+        appendStr(out: mut out, s: "VALUE")
+    }
+    out.push(62)
+    return bytesToUtf8Strict(out)
+}
+
+fn appendDescTag(mut out: Bytes, tag: String) {
+    if !out.isEmpty() {
+        out.push(32)
+    }
+    appendStr(out: mut out, s: tag)
+}
+
+fn formatOptDesc(opt: OptSpec) -> String {
+    let mut out = Bytes.new()
+    if opt.help.len() > 0 {
+        appendStr(out: mut out, s: opt.help)
+    }
+    if opt.required {
+        appendDescTag(out: mut out, tag: "[required]")
+    }
+    match opt.defaultValue {
+        Some(defVal) => {
+            appendDescTag(out: mut out, tag: "[default: ${defVal}]")
+        },
+        None => {
+            let _ = 0
+        },
+    }
+    if opt.repeatable {
+        appendDescTag(out: mut out, tag: "[repeatable]")
+    }
+    return bytesToUtf8Strict(out)
+}
+
+@doc("Validates a CliSpec for non-empty command name, valid unique non-reserved long/short names, consistent option defaults, and well-ordered positional arguments.")
+pub fn validateSpec(spec: CliSpec) -> Result<Unit, String>
+    ensures spec.name.isEmpty() implies result.isErr()
+{
+    if spec.name.isEmpty() {
+        return Err("cli spec name must not be empty")
+    }
+
+    let mut seenLong: Map<String, Bool> = Map.new()
+    let mut seenShort: Map<String, Bool> = Map.new()
+
+    let flagCount = spec.flags.len()
+    let mut fi: Int32 = 0
+    while fi < flagCount {
+        let f = spec.flags[fi]
+        let longName = f.long
+        if !isValidLongName(longName) {
+            return Err("invalid flag long name: ${longName}")
+        }
+        if longName == "help" || longName == "version" {
+            return Err("reserved flag long name: --${longName}")
+        }
+        if seenLong.get(longName).isSome() {
+            return Err("duplicate long option name: --${longName}")
+        }
+        seenLong.insert(key: longName, value: true)
+
+        let shortName = f.short
+        if shortName.len() > 0 {
+            if !isValidShortName(shortName) {
+                return Err("invalid flag short name: ${shortName}")
+            }
+            if shortName == "h" || shortName == "V" {
+                return Err("reserved flag short name: -${shortName}")
+            }
+            if seenShort.get(shortName).isSome() {
+                return Err("duplicate short option name: -${shortName}")
+            }
+            seenShort.insert(key: shortName, value: true)
+        }
+        fi += 1
+    }
+
+    let optCount = spec.opts.len()
+    let mut oi: Int32 = 0
+    while oi < optCount {
+        let o = spec.opts[oi]
+        let longName = o.long
+        if !isValidLongName(longName) {
+            return Err("invalid option long name: ${longName}")
+        }
+        if longName == "help" || longName == "version" {
+            return Err("reserved option long name: --${longName}")
+        }
+        if seenLong.get(longName).isSome() {
+            return Err("duplicate long option name: --${longName}")
+        }
+        seenLong.insert(key: longName, value: true)
+
+        let shortName = o.short
+        if shortName.len() > 0 {
+            if !isValidShortName(shortName) {
+                return Err("invalid option short name: ${shortName}")
+            }
+            if shortName == "h" || shortName == "V" {
+                return Err("reserved option short name: -${shortName}")
+            }
+            if seenShort.get(shortName).isSome() {
+                return Err("duplicate short option name: -${shortName}")
+            }
+            seenShort.insert(key: shortName, value: true)
+        }
+
+        if o.required && o.defaultValue.isSome() {
+            return Err("option cannot be both required and have a default value: --${longName}")
+        }
+        oi += 1
+    }
+
+    let mut seenPos: Map<String, Bool> = Map.new()
+    let posCount = spec.positionals.len()
+    let mut seenOptional = false
+    let mut pi: Int32 = 0
+    while pi < posCount {
+        let p = spec.positionals[pi]
+        let posName = p.name
+        if posName.isEmpty() {
+            return Err("positional argument name must not be empty")
+        }
+        if seenPos.get(posName).isSome() {
+            return Err("duplicate positional argument name: ${posName}")
+        }
+        seenPos.insert(key: posName, value: true)
+
+        if !p.required {
+            seenOptional = true
+        } else if seenOptional {
+            return Err(
+                "required positional argument cannot follow an optional positional: ${posName}",
+            )
+        }
+
+        if p.variadic && pi != posCount - 1 {
+            return Err("variadic positional argument must be the last positional: ${posName}")
+        }
+        pi += 1
+    }
+
+    return Ok(())
+}
+
+@doc("Parses argv (excluding argv[0]) against spec following POSIX Utility Syntax and GNU getopt conventions.")
+pub fn parseArgs(spec: CliSpec, argv: List<String>) -> Result<ParsedArgs, String> {
+    validateSpec(spec)?
+
+    let mut flagsMap: Map<String, Bool> = Map.new()
+    let mut flagByLong: Map<String, Bool> = Map.new()
+    let mut flagByShort: Map<String, String> = Map.new()
+
+    let flagCount = spec.flags.len()
+    let mut fi: Int32 = 0
+    while fi < flagCount {
+        let f = spec.flags[fi]
+        flagsMap.insert(key: f.long, value: false)
+        flagByLong.insert(key: f.long, value: true)
+        if f.short.len() > 0 {
+            flagByShort.insert(key: f.short, value: f.long)
+        }
+        fi += 1
+    }
+
+    let mut optByLong: Map<String, Int32> = Map.new()
+    let mut optByShort: Map<String, Int32> = Map.new()
+
+    let optCount = spec.opts.len()
+    let mut oi: Int32 = 0
+    while oi < optCount {
+        let o = spec.opts[oi]
+        optByLong.insert(key: o.long, value: oi)
+        if o.short.len() > 0 {
+            optByShort.insert(key: o.short, value: oi)
+        }
+        oi += 1
+    }
+
+    let mut optsMap: Map<String, List<String>> = Map.new()
+    let mut seenOpt: Map<String, Bool> = Map.new()
+    let mut positionals: List<String> = List.new()
+
+    let argc = argv.len()
+    let mut i: Int32 = 0
+    while i < argc {
+        let arg = argv[i]
+        let argLen = arg.len()
+        if arg == "--" {
+            let mut restIdx = i + 1
+            while restIdx < argc {
+                positionals.push(argv[restIdx])
+                restIdx += 1
+            }
+            i = argc
+        } else if argLen <= 1 || arg.byteAt(0) != 45 {
+            positionals.push(arg)
+            i += 1
+        } else if arg.byteAt(1) == 45 {
+            let rest = arg.slice(2..<argLen)
+            let eqIdx = findByte(s: rest, target: 61)
+            let hasEq = eqIdx >= 0
+            let name = if hasEq { rest.slice(0..<eqIdx) } else { rest }
+            let eqVal = if hasEq {
+                if eqIdx + 1 < rest.len() {
+                    rest.slice((eqIdx + 1)..<rest.len())
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+
+            if name == "help" {
+                if hasEq {
+                    return Err("flag does not accept a value: --help")
+                }
+                return Ok(
+                    ParsedArgs {
+                        flags: flagsMap,
+                        opts: optsMap,
+                        positionals: positionals,
+                        helpRequested: true,
+                        versionRequested: false,
+                    },
+                )
+            } else if name == "version" {
+                if spec.version.isEmpty() {
+                    return Err("unknown option: --version")
+                }
+                if hasEq {
+                    return Err("flag does not accept a value: --version")
+                }
+                return Ok(
+                    ParsedArgs {
+                        flags: flagsMap,
+                        opts: optsMap,
+                        positionals: positionals,
+                        helpRequested: false,
+                        versionRequested: true,
+                    },
+                )
+            } else if flagByLong.get(name).isSome() {
+                if hasEq {
+                    return Err("flag does not accept a value: --${name}")
+                }
+                flagsMap.insert(key: name, value: true)
+                i += 1
+            } else {
+                match optByLong.get(name) {
+                    Some(optIdx) => {
+                        if hasEq {
+                            recordOptValue(
+                                spec: spec,
+                                optIdx: optIdx,
+                                val: eqVal,
+                                optsMap: mut optsMap,
+                                seenOpt: mut seenOpt,
+                            )?
+                            i += 1
+                        } else {
+                            if i + 1 >= argc {
+                                return Err("missing value for option: --${name}")
+                            }
+                            recordOptValue(
+                                spec: spec,
+                                optIdx: optIdx,
+                                val: argv[i + 1],
+                                optsMap: mut optsMap,
+                                seenOpt: mut seenOpt,
+                            )?
+                            i += 2
+                        }
+                    },
+                    None => {
+                        return Err("unknown option: --${name}")
+                    },
+                }
+            }
+        } else {
+            let mut j: Int32 = 1
+            let mut consumedNext = false
+            while j < argLen {
+                let b = arg.byteAt(j)
+                if b >= 128 {
+                    return Err("unknown short option in argument: ${arg}")
+                }
+                let ch = arg.slice(j..<(j + 1))
+                if ch == "h" {
+                    return Ok(
+                        ParsedArgs {
+                            flags: flagsMap,
+                            opts: optsMap,
+                            positionals: positionals,
+                            helpRequested: true,
+                            versionRequested: false,
+                        },
+                    )
+                } else if ch == "V" {
+                    if spec.version.isEmpty() {
+                        return Err("unknown short option: -V")
+                    }
+                    return Ok(
+                        ParsedArgs {
+                            flags: flagsMap,
+                            opts: optsMap,
+                            positionals: positionals,
+                            helpRequested: false,
+                            versionRequested: true,
+                        },
+                    )
+                } else {
+                    match flagByShort.get(ch) {
+                        Some(flagLong) => {
+                            flagsMap.insert(key: flagLong, value: true)
+                            j += 1
+                        },
+                        None => {
+                            match optByShort.get(ch) {
+                                Some(optIdx) => {
+                                    if j + 1 < argLen {
+                                        let attached = arg.slice((j + 1)..<argLen)
+                                        recordOptValue(
+                                            spec: spec,
+                                            optIdx: optIdx,
+                                            val: attached,
+                                            optsMap: mut optsMap,
+                                            seenOpt: mut seenOpt,
+                                        )?
+                                    } else {
+                                        if i + 1 >= argc {
+                                            return Err("missing value for option: -${ch}")
+                                        }
+                                        recordOptValue(
+                                            spec: spec,
+                                            optIdx: optIdx,
+                                            val: argv[i + 1],
+                                            optsMap: mut optsMap,
+                                            seenOpt: mut seenOpt,
+                                        )?
+                                        consumedNext = true
+                                    }
+                                    j = argLen
+                                },
+                                None => {
+                                    return Err("unknown short option: -${ch}")
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+            if consumedNext {
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    let mut k: Int32 = 0
+    while k < optCount {
+        let o = spec.opts[k]
+        let key = o.long
+        if seenOpt.get(key).isNone() {
+            match o.defaultValue {
+                Some(defVal) => {
+                    optsMap.insert(key: key, value: [defVal])
+                },
+                None => {
+                    if o.required {
+                        return Err("missing required option: --${key}")
+                    }
+                },
+            }
+        }
+        k += 1
+    }
+
+    let posCount = spec.positionals.len()
+    let mut requiredPos: Int32 = 0
+    let mut hasVariadic = false
+    let mut pi: Int32 = 0
+    while pi < posCount {
+        let p = spec.positionals[pi]
+        if p.required {
+            requiredPos += 1
+        }
+        if p.variadic {
+            hasVariadic = true
+        }
+        pi += 1
+    }
+
+    if positionals.len() < requiredPos {
+        let missingName = spec.positionals[positionals.len()].name
+        return Err("missing required positional argument: ${missingName}")
+    }
+    if !hasVariadic && positionals.len() > posCount {
+        let extraArg = positionals[posCount]
+        return Err("unexpected positional argument: ${extraArg}")
+    }
+
+    return Ok(
+        ParsedArgs {
+            flags: flagsMap,
+            opts: optsMap,
+            positionals: positionals,
+            helpRequested: false,
+            versionRequested: false,
+        },
+    )
+}
+
+@doc("Deterministically renders formatted CLI help text from spec without any Map iteration.")
+pub fn renderHelp(spec: CliSpec) -> String
+    ensures !result.isEmpty()
+{
+    let mut out = Bytes.new()
+    appendStr(out: mut out, s: spec.name)
+    if !spec.version.isEmpty() {
+        out.push(32)
+        appendStr(out: mut out, s: spec.version)
+    }
+    out.push(10)
+
+    if !spec.summary.isEmpty() {
+        appendStr(out: mut out, s: spec.summary)
+        out.push(10)
+    }
+
+    out.push(10)
+    appendStr(out: mut out, s: "Usage: ")
+    appendStr(out: mut out, s: spec.name)
+    appendStr(out: mut out, s: " [OPTIONS]")
+
+    let posCount = spec.positionals.len()
+    let mut pi: Int32 = 0
+    while pi < posCount {
+        out.push(32)
+        appendStr(out: mut out, s: formatPosToken(spec.positionals[pi]))
+        pi += 1
+    }
+    out.push(10)
+
+    if posCount > 0 {
+        out.push(10)
+        appendStr(out: mut out, s: "Arguments:\n")
+        let mut argLabels: List<String> = List.new()
+        let mut argDescs: List<String> = List.new()
+        let mut maxArgWidth: Int32 = 0
+        let mut ai: Int32 = 0
+        while ai < posCount {
+            let p = spec.positionals[ai]
+            let lbl = formatPosToken(p)
+            if lbl.len() > maxArgWidth {
+                maxArgWidth = lbl.len()
+            }
+            argLabels.push(lbl)
+            argDescs.push(p.help)
+            ai += 1
+        }
+        let mut ar: Int32 = 0
+        while ar < posCount {
+            let lbl = argLabels[ar]
+            let desc = argDescs[ar]
+            appendStr(out: mut out, s: "  ")
+            appendStr(out: mut out, s: lbl)
+            if !desc.isEmpty() {
+                appendSpaces(out: mut out, count: (maxArgWidth - lbl.len()) + 2)
+                appendStr(out: mut out, s: desc)
+            }
+            out.push(10)
+            ar += 1
+        }
+    }
+
+    out.push(10)
+    appendStr(out: mut out, s: "Options:\n")
+    let mut optLabels: List<String> = List.new()
+    let mut optDescs: List<String> = List.new()
+
+    let flagCount = spec.flags.len()
+    let mut fi: Int32 = 0
+    while fi < flagCount {
+        let f = spec.flags[fi]
+        optLabels.push(formatFlagLabel(f))
+        optDescs.push(f.help)
+        fi += 1
+    }
+
+    let optCount = spec.opts.len()
+    let mut oi: Int32 = 0
+    while oi < optCount {
+        let o = spec.opts[oi]
+        optLabels.push(formatOptLabel(o))
+        optDescs.push(formatOptDesc(o))
+        oi += 1
+    }
+
+    optLabels.push("-h, --help")
+    optDescs.push("Print help")
+    if !spec.version.isEmpty() {
+        optLabels.push("-V, --version")
+        optDescs.push("Print version")
+    }
+
+    let rowCount = optLabels.len()
+    let mut maxOptWidth: Int32 = 0
+    let mut ri: Int32 = 0
+    while ri < rowCount {
+        let lbl = optLabels[ri]
+        if lbl.len() > maxOptWidth {
+            maxOptWidth = lbl.len()
+        }
+        ri += 1
+    }
+
+    let mut rj: Int32 = 0
+    while rj < rowCount {
+        let lbl = optLabels[rj]
+        let desc = optDescs[rj]
+        appendStr(out: mut out, s: "  ")
+        appendStr(out: mut out, s: lbl)
+        if !desc.isEmpty() {
+            appendSpaces(out: mut out, count: (maxOptWidth - lbl.len()) + 2)
+            appendStr(out: mut out, s: desc)
+        }
+        out.push(10)
+        rj += 1
+    }
+
+    return bytesToUtf8Strict(out)
+}
+
+@doc("Returns true if the named boolean flag was set in parsed, or false otherwise.")
+pub fn hasFlag(parsed: ParsedArgs, longName: String) -> Bool {
+    match parsed.flags.get(longName) {
+        Some(v) => {
+            return v
+        },
+        None => {
+            return false
+        },
+    }
+}
+
+@doc("Returns the last recorded value for the named option, or None if absent or empty.")
+pub fn getOpt(parsed: ParsedArgs, longName: String) -> Option<String> {
+    match parsed.opts.get(longName) {
+        Some(vals) => {
+            let n = vals.len()
+            if n == 0 {
+                return None
+            }
+            return Some(vals[n - 1])
+        },
+        None => {
+            return None
+        },
+    }
+}
+
+@doc("Returns all recorded values for the named option in encounter order, or an empty list if absent.")
+pub fn getOptAll(parsed: ParsedArgs, longName: String) -> List<String> {
+    match parsed.opts.get(longName) {
+        Some(vals) => {
+            return vals
+        },
+        None => {
+            return List.new()
+        },
+    }
+}
+
+@doc("Returns the positional argument at the zero-based index, or None if out of bounds.")
+pub fn getPositional(parsed: ParsedArgs, index: Int32) -> Option<String>
+    ensures (index < 0 || index >= parsed.positionals.len()) implies result == None
+{
+    if index < 0 || index >= parsed.positionals.len() {
+        return None
+    }
+    return Some(parsed.positionals[index])
+}

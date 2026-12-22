@@ -71,9 +71,7 @@ func LowerStdModule(prog *sir.Program, mod *sir.Module, opts LowerOptions) *Prog
 	}
 
 	env := newProgEnv(prog, reg, "", &diags)
-	for _, sm := range prog.StdModules {
-		preRegisterModuleTypes(sm, env)
-	}
+	preRegisterStdModuleClosure(prog, mod, env)
 	reg.FinalizeInhabitation()
 
 	if mod.File != nil {
@@ -157,6 +155,33 @@ func preRegisterProgramTypes(prog *sir.Program, env *progEnv) {
 	for _, mod := range prog.Modules {
 		preRegisterModuleTypes(mod, env)
 	}
+}
+
+// preRegisterStdModuleClosure pre-registers only `mod` and its transitive imported
+// modules in deterministic DFS order so each embedded std.* module's SMT-LIB2 preamble
+// stays isolated from unrelated std.* datatypes (e.g. JsonValue vs TomlValue vs CliSpec).
+func preRegisterStdModuleClosure(prog *sir.Program, root *sir.Module, env *progEnv) {
+	if prog == nil || root == nil {
+		return
+	}
+	visited := make(map[string]bool)
+	var visit func(m *sir.Module)
+	visit = func(m *sir.Module) {
+		if m == nil || visited[m.Path] {
+			return
+		}
+		visited[m.Path] = true
+		for _, imp := range m.Imports {
+			if imp == nil || imp.SourceModule == "" {
+				continue
+			}
+			if dep := prog.CanonicalModule(imp.SourceModule); dep != nil {
+				visit(dep)
+			}
+		}
+		preRegisterModuleTypes(m, env)
+	}
+	visit(root)
 }
 
 func preRegisterModuleTypes(mod *sir.Module, env *progEnv) {
