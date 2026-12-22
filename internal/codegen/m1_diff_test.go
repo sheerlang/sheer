@@ -1,10 +1,18 @@
 package codegen_test
 
 import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/sheerlang/sheer/internal/codegen"
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/interp"
 )
 
 // =============================================================================
@@ -943,5 +951,138 @@ pub fn main() -> Result<Unit, String>
 	want := strings.Join(wantLines, "\n") + "\n"
 	if stdout != want {
 		t.Fatalf("ModeMain stdout mismatch:\ngot:\n%s\nwant:\n%s", stdout, want)
+	}
+}
+
+func TestM1Diff_HostUTF8BoundaryParity(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "good.txt"), []byte("こんにちは"), 0o644); err != nil {
+		t.Fatalf("write good.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.txt"), []byte{0xFF, 0xFE, 0x41}, 0o644); err != nil {
+		t.Fatalf("write bad.txt: %v", err)
+	}
+
+	src := `module app.m1_diff_host_utf8
+
+import std.os.fs.{Fs}
+import std.os.io.{Stdio}
+
+fn roundTrip(path: String) -> Bool
+    effects { Fs, suspends }
+    ensures result == true
+{
+    match Fs.readText(path).await {
+        Ok(s) => { return String.fromUtf8(s.toBytes()).isOk() }
+        Err(_) => { return true }
+    }
+}
+
+pub fn main() -> Result<Unit, String>
+    effects { Fs, Stdio, suspends }
+{
+    let rtBad = roundTrip("bad.txt").await
+    let badMsg = match Fs.readText("bad.txt").await {
+        Ok(s) => "OK:${s}",
+        Err(e) => "ERR:${e}",
+    }
+    let rtGood = roundTrip("good.txt").await
+    let goodMsg = match Fs.readText("good.txt").await {
+        Ok(s) => "OK:${s}",
+        Err(e) => "ERR:${e}",
+    }
+    let stdinBad = match Stdio.readLine().await {
+        Ok(s) => "OK:${s}",
+        Err(e) => "ERR:${e}",
+    }
+    let stdinGood = match Stdio.readLine().await {
+        Ok(s) => "OK:${s}",
+        Err(e) => "ERR:${e}",
+    }
+    Stdio.println("rtBad:${rtBad}")
+    Stdio.println("bad:${badMsg}")
+    Stdio.println("rtGood:${rtGood}")
+    Stdio.println("good:${goodMsg}")
+    Stdio.println("stdinBad:${stdinBad}")
+    Stdio.println("stdinGood:${stdinGood}")
+    return Ok(())
+}
+`
+	prog := checkSingleTestProg(t, src, "", false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	stdinBytes := []byte{0xFF, 0xFE, '\n', 'h', 'e', 'l', 'l', 'o', '\n'}
+
+	// 1. Run reference interpreter with real OS FSRoot and invalid-UTF-8 stdin.
+	var iOut, iErr bytes.Buffer
+	host := interp.NewHostRuntime(interp.HostConfig{
+		AllowOS: true,
+		FSRoot:  dir,
+		Stdin:   bytes.NewReader(stdinBytes),
+		Stdout:  &iOut,
+		Stderr:  &iErr,
+	})
+	rt, err := interp.New(prog, interp.Options{Host: host, Context: ctx})
+	if err != nil {
+		t.Fatalf("interp.New: %v", err)
+	}
+	ret, trap := rt.RunMain(ctx, "app.m1_diff_host_utf8")
+	if trap != nil {
+		t.Fatalf("interp.RunMain trapped: %v", trap)
+	}
+	if ev, ok := ret.(*interp.EnumVal); ok && ev != nil && ev.Variant == "Err" {
+		t.Fatalf("interp.RunMain returned Err: %v", ev)
+	}
+
+	// 2. Compile and run standalone ModeMain binary in dir with identical stdin.
+	opts := codegen.Options{Mode: codegen.ModeMain, MainModule: "app.m1_diff_host_utf8"}
+	assertGeneratedOutputPureAndDeterministic(t, prog, opts)
+
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, exeName("sheer_utf8_main"))
+	_, err = codegen.Build(ctx, prog, codegen.BuildOptions{
+		Options:    opts,
+		OutputPath: binPath,
+		EmitGoDir:  filepath.Join(binDir, "src"),
+	})
+	if err != nil {
+		t.Fatalf("codegen.Build(ModeMain) failed: %v", err)
+	}
+
+	cmd := exec.CommandContext(ctx, binPath)
+	cmd.Dir = dir
+	cmd.Stdin = bytes.NewReader(stdinBytes)
+	var bOut, bErr bytes.Buffer
+	cmd.Stdout = &bOut
+	cmd.Stderr = &bErr
+	if runErr := cmd.Run(); runErr != nil {
+		t.Fatalf("compiled binary failed: %v\nstdout:\n%s\nstderr:\n%s", runErr, bOut.String(), bErr.String())
+	}
+
+	iOutStr := strings.ReplaceAll(iOut.String(), "\r\n", "\n")
+	bOutStr := strings.ReplaceAll(bOut.String(), "\r\n", "\n")
+	iErrStr := strings.ReplaceAll(iErr.String(), "\r\n", "\n")
+	bErrStr := strings.ReplaceAll(bErr.String(), "\r\n", "\n")
+
+	if iErrStr != "" || bErrStr != "" {
+		t.Fatalf("unexpected stderr: interp=%q binary=%q", iErrStr, bErrStr)
+	}
+	if iOutStr != bOutStr {
+		t.Fatalf("stdout parity mismatch:\ninterp:\n%s\nbinary:\n%s", iOutStr, bOutStr)
+	}
+
+	wantLines := []string{
+		"rtBad:true",
+		"bad:ERR:invalid UTF-8 byte sequence",
+		"rtGood:true",
+		"good:OK:こんにちは",
+		"stdinBad:ERR:invalid UTF-8 byte sequence",
+		"stdinGood:OK:hello",
+	}
+	want := strings.Join(wantLines, "\n") + "\n"
+	if bOutStr != want {
+		t.Fatalf("stdout mismatch:\ngot:\n%s\nwant:\n%s", bOutStr, want)
 	}
 }

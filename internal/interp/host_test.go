@@ -6,10 +6,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type syncBuffer struct {
@@ -597,4 +600,154 @@ func TestHostRandomNextBytesBounds(t *testing.T) {
 	if !ok || len(bv.Data) != 16 {
 		t.Fatalf("expected 16-byte BytesVal, got %v", val)
 	}
+}
+
+func TestHostUTF8Boundaries(t *testing.T) {
+	const wantInvalidUTF8Err = "invalid UTF-8 byte sequence"
+	ctx := context.Background()
+
+	t.Run("Fs.readText MemFS rejects invalid UTF-8 and accepts valid UTF-8", func(t *testing.T) {
+		host := NewHostRuntime(HostConfig{
+			AllowOS: false,
+			MemFS: []NamedFile{
+				{Path: "bad.txt", Data: []byte{0xFF, 0xFE, 0x41}},
+				{Path: "good.txt", Data: []byte("こんにちは")},
+			},
+		})
+		fsH, ok := host.RootHandler("std.os.fs", "Fs")
+		if !ok {
+			t.Fatalf("expected RootHandler for std.os.fs.Fs")
+		}
+		badVal, trap := fsH.HostOp(ctx, "readText", []Value{StringVal("bad.txt")})
+		if trap != nil {
+			t.Fatalf("unexpected trap on invalid UTF-8 MemFS readText: %v", trap)
+		}
+		if !EqualValues(badVal, NewErr(StringVal(wantInvalidUTF8Err))) {
+			t.Fatalf("MemFS bad.txt = %v, want Err(%q)", badVal, wantInvalidUTF8Err)
+		}
+		goodVal, trap := fsH.HostOp(ctx, "readText", []Value{StringVal("good.txt")})
+		if trap != nil {
+			t.Fatalf("unexpected trap on valid UTF-8 MemFS readText: %v", trap)
+		}
+		if !EqualValues(goodVal, NewOk(StringVal("こんにちは"))) {
+			t.Fatalf("MemFS good.txt = %v, want Ok(\"こんにちは\")", goodVal)
+		}
+	})
+
+	t.Run("Fs.readText OS file rejects invalid UTF-8 and accepts valid UTF-8", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "bad.txt"), []byte{0xFF, 0xFE, 0x41}, 0o644); err != nil {
+			t.Fatalf("write bad.txt: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "good.txt"), []byte("こんにちは"), 0o644); err != nil {
+			t.Fatalf("write good.txt: %v", err)
+		}
+		host := NewHostRuntime(HostConfig{
+			AllowOS: true,
+			FSRoot:  dir,
+		})
+		fsH, ok := host.RootHandler("std.os.fs", "Fs")
+		if !ok {
+			t.Fatalf("expected RootHandler for std.os.fs.Fs")
+		}
+		badVal, trap := fsH.HostOp(ctx, "readText", []Value{StringVal("bad.txt")})
+		if trap != nil {
+			t.Fatalf("unexpected trap on invalid UTF-8 OS readText: %v", trap)
+		}
+		if !EqualValues(badVal, NewErr(StringVal(wantInvalidUTF8Err))) {
+			t.Fatalf("OS bad.txt = %v, want Err(%q)", badVal, wantInvalidUTF8Err)
+		}
+		goodVal, trap := fsH.HostOp(ctx, "readText", []Value{StringVal("good.txt")})
+		if trap != nil {
+			t.Fatalf("unexpected trap on valid UTF-8 OS readText: %v", trap)
+		}
+		if !EqualValues(goodVal, NewOk(StringVal("こんにちは"))) {
+			t.Fatalf("OS good.txt = %v, want Ok(\"こんにちは\")", goodVal)
+		}
+	})
+
+	t.Run("Stdio.readLine rejects invalid UTF-8 and accepts valid UTF-8", func(t *testing.T) {
+		host := NewHostRuntime(HostConfig{
+			Stdin: bytes.NewReader([]byte{0xFF, '\n', 'o', 'k', '\n'}),
+		})
+		stdio, ok := host.RootHandler("std.os.io", "Stdio")
+		if !ok {
+			t.Fatalf("expected RootHandler for std.os.io.Stdio")
+		}
+		v1, trap := stdio.HostOp(ctx, "readLine", nil)
+		if trap != nil {
+			t.Fatalf("unexpected trap on invalid UTF-8 readLine: %v", trap)
+		}
+		if !EqualValues(v1, NewErr(StringVal(wantInvalidUTF8Err))) {
+			t.Fatalf("readLine 1 = %v, want Err(%q)", v1, wantInvalidUTF8Err)
+		}
+		v2, trap := stdio.HostOp(ctx, "readLine", nil)
+		if trap != nil {
+			t.Fatalf("unexpected trap on valid UTF-8 readLine: %v", trap)
+		}
+		if !EqualValues(v2, NewOk(StringVal("ok"))) {
+			t.Fatalf("readLine 2 = %v, want Ok(\"ok\")", v2)
+		}
+	})
+
+	t.Run("Env.get rejects invalid UTF-8 and accepts valid UTF-8", func(t *testing.T) {
+		host := NewHostRuntime(HostConfig{
+			Env: map[string]string{
+				"BAD_UTF8":  "\xff\xfe",
+				"GOOD_UTF8": "hello-世界",
+			},
+		})
+		envH, ok := host.RootHandler("std.os.env", "Env")
+		if !ok {
+			t.Fatalf("expected RootHandler for std.os.env.Env")
+		}
+		badVal, trap := envH.HostOp(ctx, "get", []Value{StringVal("BAD_UTF8")})
+		if trap != nil {
+			t.Fatalf("unexpected trap on invalid UTF-8 Env.get: %v", trap)
+		}
+		if !EqualValues(badVal, NewErr(StringVal(wantInvalidUTF8Err))) {
+			t.Fatalf("Env.get(BAD_UTF8) = %v, want Err(%q)", badVal, wantInvalidUTF8Err)
+		}
+		goodVal, trap := envH.HostOp(ctx, "get", []Value{StringVal("GOOD_UTF8")})
+		if trap != nil {
+			t.Fatalf("unexpected trap on valid UTF-8 Env.get: %v", trap)
+		}
+		if !EqualValues(goodVal, NewOk(StringVal("hello-世界"))) {
+			t.Fatalf("Env.get(GOOD_UTF8) = %v, want Ok(\"hello-世界\")", goodVal)
+		}
+	})
+
+	t.Run("HTTPRequestToValue sanitizes invalid UTF-8 to U+FFFD", func(t *testing.T) {
+		rawReq := HTTPRequest{
+			Method: "PO\xffST",
+			Path:   "/bad/\xfe/path",
+			Body:   "pre\xff\xfepost",
+			Headers: []HTTPHeader{
+				{Key: "X-\xff-Key", Value: "val-\xfe-end"},
+			},
+		}
+		sv := HTTPRequestToValue(rawReq)
+		got, ok := ValueToHTTPRequest(sv)
+		if !ok {
+			t.Fatalf("ValueToHTTPRequest returned false")
+		}
+		if !utf8.ValidString(got.Method) || got.Method != "PO\uFFFDST" {
+			t.Fatalf("sanitized Method = %q, want %q", got.Method, "PO\uFFFDST")
+		}
+		if !utf8.ValidString(got.Path) || got.Path != "/bad/\uFFFD/path" {
+			t.Fatalf("sanitized Path = %q, want %q", got.Path, "/bad/\uFFFD/path")
+		}
+		if !utf8.ValidString(got.Body) || got.Body != "pre\uFFFDpost" {
+			t.Fatalf("sanitized Body = %q, want %q", got.Body, "pre\uFFFDpost")
+		}
+		if len(got.Headers) != 1 {
+			t.Fatalf("expected 1 header, got %d", len(got.Headers))
+		}
+		if !utf8.ValidString(got.Headers[0].Key) || got.Headers[0].Key != "X-\uFFFD-Key" {
+			t.Fatalf("sanitized Header Key = %q, want %q", got.Headers[0].Key, "X-\uFFFD-Key")
+		}
+		if !utf8.ValidString(got.Headers[0].Value) || got.Headers[0].Value != "val-\uFFFD-end" {
+			t.Fatalf("sanitized Header Value = %q, want %q", got.Headers[0].Value, "val-\uFFFD-end")
+		}
+	})
 }

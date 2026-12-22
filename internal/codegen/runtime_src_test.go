@@ -131,6 +131,7 @@ const emittedRuntimeBehaviorTestSrc = `package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -141,6 +142,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func expectTrap(t *testing.T, wantCode string, fn func()) *shrTrapError {
@@ -310,11 +312,26 @@ func TestMVSCollectionsCoWAndOrder(t *testing.T) {
 	if nanList.eq(nanList, shrRepF64) {
 		t.Fatalf("List<Float64> containing NaN must NOT equal itself")
 	}
-	// Opus L6: MaxInt32 length overflow traps with SHR-TRAP-OVERFLOW on push/append without allocating 2GB.
-	expectTrap(t, shrTrapOverflow, func() { _ = (shrList[int32]{ln: math.MaxInt32}).push(1, sp) })
-	expectTrap(t, shrTrapOverflow, func() { _ = (shrList[int32]{ln: math.MaxInt32}).append(shrListOf[int32](1), sp) })
-	expectTrap(t, shrTrapOverflow, func() { _ = (shrBytes{ln: math.MaxInt32}).push(1, sp) })
-	expectTrap(t, shrTrapOverflow, func() { _ = (shrBytes{ln: math.MaxInt32}).append(shrBytesFromOwned([]byte{1}), sp) })
+	// Opus L6: MaxInt32 length overflow traps with SHR-TRAP-OVERFLOW on push/append/concat without allocating 2GB,
+	// with exact message parity against internal/interp/builtins.go (P2-2).
+	if tr := expectTrap(t, shrTrapOverflow, func() { _ = (shrList[int32]{ln: math.MaxInt32}).push(1, sp) }); tr.Message != "List.push length overflows Int32" {
+		t.Fatalf("List.push overflow msg = %q", tr.Message)
+	}
+	if tr := expectTrap(t, shrTrapOverflow, func() { _ = (shrList[int32]{ln: math.MaxInt32}).append(shrListOf[int32](1), sp) }); tr.Message != "List.append length 2147483648 overflows Int32" {
+		t.Fatalf("List.append overflow msg = %q", tr.Message)
+	}
+	if tr := expectTrap(t, shrTrapOverflow, func() { _ = (shrList[int32]{ln: math.MaxInt32}).concat(shrListOf[int32](1), sp) }); tr.Message != "List.concat length 2147483648 overflows Int32" {
+		t.Fatalf("List.concat overflow msg = %q", tr.Message)
+	}
+	if tr := expectTrap(t, shrTrapOverflow, func() { _ = (shrBytes{ln: math.MaxInt32}).push(1, sp) }); tr.Message != "Bytes.push length overflows Int32" {
+		t.Fatalf("Bytes.push overflow msg = %q", tr.Message)
+	}
+	if tr := expectTrap(t, shrTrapOverflow, func() { _ = (shrBytes{ln: math.MaxInt32}).append(shrBytesFromOwned([]byte{1}), sp) }); tr.Message != "Bytes.append length 2147483648 overflows Int32" {
+		t.Fatalf("Bytes.append overflow msg = %q", tr.Message)
+	}
+	if tr := expectTrap(t, shrTrapOverflow, func() { _ = (shrBytes{ln: math.MaxInt32}).concat(shrBytesFromOwned([]byte{1}), sp) }); tr.Message != "Bytes.concat length 2147483648 overflows Int32" {
+		t.Fatalf("Bytes.concat overflow msg = %q", tr.Message)
+	}
 	if !l2a.contains(20, shrRepI32) || l2a.contains(99, shrRepI32) {
 		t.Fatalf("List contains unexpected")
 	}
@@ -822,6 +839,180 @@ func TestRecursiveADTTypeRepKnotTying(t *testing.T) {
 	opRep := shrRepOpaque[int32]("<actor Counter>")
 	if opRep.eq(1, 1) || opRep.cmp(1, 2) != 0 || opRep.str(1) != "<actor Counter>" {
 		t.Fatalf("unexpected shrRepOpaque behavior")
+	}
+}
+
+func TestMVSCollectionsConcurrentCASStress(t *testing.T) {
+	sp := shrSpan{File: "cas_stress.sheer", Line: 1, Col: 1}
+
+	baseList := shrListWithCapacity[int32](64, sp)
+	baseList = baseList.push(10, sp)
+	baseList = baseList.push(20, sp)
+	baseList = baseList.push(30, sp)
+
+	baseBytes := shrBytesWithCapacity(64, sp)
+	baseBytes = baseBytes.push(1, sp)
+	baseBytes = baseBytes.push(2, sp)
+	baseBytes = baseBytes.push(3, sp)
+
+	const workers = 64
+	startCh := make(chan struct{})
+	var readyWG sync.WaitGroup
+	var doneWG sync.WaitGroup
+	errs := make([]string, workers)
+
+	for i := 0; i < workers; i++ {
+		readyWG.Add(1)
+		doneWG.Add(1)
+		go func(id int32) {
+			defer doneWG.Done()
+			readyWG.Done()
+			<-startCh
+
+			// Race direct self-append on shared base buffers with spare tail capacity.
+			baseSelfList := baseList.append(baseList, sp)
+			if baseSelfList.str(shrRepI32) != "[10, 20, 30, 10, 20, 30]" {
+				errs[id] = fmt.Sprintf("worker %d baseSelfList = %s", id, baseSelfList.str(shrRepI32))
+				return
+			}
+			baseSelfBytes := baseBytes.append(baseBytes, sp)
+			if baseSelfBytes.str() != "Bytes[1, 2, 3, 1, 2, 3]" {
+				errs[id] = fmt.Sprintf("worker %d baseSelfBytes = %s", id, baseSelfBytes.str())
+				return
+			}
+
+			// List CoW operations: push, append, pop, push, slice, self-append, setIndex.
+			l := baseList.push(100+id, sp)
+			l = l.append(shrListOf[int32](200+id, 300+id), sp)
+			lPop, popped := l.pop()
+			if !popped.isSome() || popped.unwrap(sp) != 300+id || lPop.len(sp) != 5 {
+				errs[id] = fmt.Sprintf("worker %d list pop mismatch: len=%d", id, lPop.len(sp))
+				return
+			}
+			l = lPop.push(400+id, sp)
+			lSlice := l.slice(shrRangeI32{start: 1, end: 5}, sp)
+			lSlicePush := lSlice.push(500+id, sp)
+			lSelf := l.append(l, sp)
+			lSet := lSelf.setIndex(0, 900+id, sp)
+
+			wantL := fmt.Sprintf("[10, 20, 30, %d, %d, %d]", 100+id, 200+id, 400+id)
+			if l.len(sp) != 6 || l.str(shrRepI32) != wantL {
+				errs[id] = fmt.Sprintf("worker %d list = %s, want %s", id, l.str(shrRepI32), wantL)
+				return
+			}
+			wantLSlice := fmt.Sprintf("[20, 30, %d, %d, %d]", 100+id, 200+id, 500+id)
+			if lSlicePush.len(sp) != 5 || lSlicePush.str(shrRepI32) != wantLSlice {
+				errs[id] = fmt.Sprintf("worker %d list slice push = %s, want %s", id, lSlicePush.str(shrRepI32), wantLSlice)
+				return
+			}
+			if lSelf.len(sp) != 12 || lSelf.index(0, sp) != 10 || lSelf.index(6, sp) != 10 || lSelf.index(11, sp) != 400+id {
+				errs[id] = fmt.Sprintf("worker %d list self-append mismatch: %s", id, lSelf.str(shrRepI32))
+				return
+			}
+			if lSet.len(sp) != 12 || lSet.index(0, sp) != 900+id || lSelf.index(0, sp) != 10 {
+				errs[id] = fmt.Sprintf("worker %d list setIndex mismatch", id)
+				return
+			}
+
+			// Bytes CoW operations: push, append, slice, self-append, set.
+			b0 := (id*3 + 1) % 256
+			b1 := (id + 10) % 256
+			b2 := (id + 20) % 256
+			b3 := (id + 30) % 256
+			b := baseBytes.push(b0, sp)
+			b = b.append(shrBytesFromOwned([]byte{byte(b1), byte(b2)}), sp)
+			bSlice := b.slice(shrRangeI32{start: 1, end: 5}, sp)
+			bSlicePush := bSlice.push(b3, sp)
+			bSelf := b.append(b, sp)
+			bSet := bSelf.set(0, (id+77)%256, sp)
+
+			wantB := fmt.Sprintf("Bytes[1, 2, 3, %d, %d, %d]", b0, b1, b2)
+			if b.len(sp) != 6 || b.str() != wantB {
+				errs[id] = fmt.Sprintf("worker %d bytes = %s, want %s", id, b.str(), wantB)
+				return
+			}
+			wantBSlice := fmt.Sprintf("Bytes[2, 3, %d, %d, %d]", b0, b1, b3)
+			if bSlicePush.len(sp) != 5 || bSlicePush.str() != wantBSlice {
+				errs[id] = fmt.Sprintf("worker %d bytes slice push = %s, want %s", id, bSlicePush.str(), wantBSlice)
+				return
+			}
+			if bSelf.len(sp) != 12 || bSelf.index(0, sp) != 1 || bSelf.index(6, sp) != 1 || bSelf.index(11, sp) != b2 {
+				errs[id] = fmt.Sprintf("worker %d bytes self-append mismatch: %s", id, bSelf.str())
+				return
+			}
+			if bSet.len(sp) != 12 || bSet.index(0, sp) != (id+77)%256 || bSelf.index(0, sp) != 1 {
+				errs[id] = fmt.Sprintf("worker %d bytes set mismatch", id)
+				return
+			}
+		}(int32(i))
+	}
+
+	readyWG.Wait()
+	close(startCh)
+	doneWG.Wait()
+
+	for _, msg := range errs {
+		if msg != "" {
+			t.Fatal(msg)
+		}
+	}
+
+	if baseList.len(sp) != 3 || baseList.str(shrRepI32) != "[10, 20, 30]" {
+		t.Fatalf("baseList mutated after concurrent stress: %s", baseList.str(shrRepI32))
+	}
+	if baseBytes.len(sp) != 3 || baseBytes.str() != "Bytes[1, 2, 3]" {
+		t.Fatalf("baseBytes mutated after concurrent stress: %s", baseBytes.str())
+	}
+}
+
+func TestHostEffectsUTF8Boundaries(t *testing.T) {
+	const wantErr = "invalid UTF-8 byte sequence"
+	sp := shrSpan{File: "utf8_host.sheer", Line: 1, Col: 1}
+	c := shrRootCtx(context.Background(), 0)
+
+	// 1. Fs.readText
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "bad.txt"), []byte{0xFF, 0xFE, 0x41}, 0o644); err != nil {
+		t.Fatalf("write bad.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "good.txt"), []byte("こんにちは"), 0o644); err != nil {
+		t.Fatalf("write good.txt: %v", err)
+	}
+	fsHost := &shrHostFs{root: tmp}
+	if r := fsHost.readText(c, sp, "bad.txt"); r.isOk || r.errVal() != wantErr {
+		t.Fatalf("Fs.readText(bad.txt) = %+v, want Err(%q)", r, wantErr)
+	}
+	if r := fsHost.readText(c, sp, "good.txt"); !r.isOk || r.okVal() != "こんにちは" {
+		t.Fatalf("Fs.readText(good.txt) = %+v, want Ok(\"こんにちは\")", r)
+	}
+
+	// 2. Stdio.readLine
+	stdio := &shrHostStdio{
+		stdin: bytes.NewReader([]byte{0xFF, 0xFE, '\n', 'o', 'k', '\n'}),
+	}
+	if r := stdio.readLine(c, sp); r.isOk || r.errVal() != wantErr {
+		t.Fatalf("Stdio.readLine invalid = %+v, want Err(%q)", r, wantErr)
+	}
+	if r := stdio.readLine(c, sp); !r.isOk || r.okVal() != "ok" {
+		t.Fatalf("Stdio.readLine valid = %+v, want Ok(\"ok\")", r)
+	}
+
+	// 3. Env.get
+	env := &shrHostEnv{env: map[string]string{
+		"BAD":  "\xff\xfe",
+		"GOOD": "valid-utf8",
+	}}
+	if r := env.get(c, sp, "BAD"); r.isOk || r.errVal() != wantErr {
+		t.Fatalf("Env.get(BAD) = %+v, want Err(%q)", r, wantErr)
+	}
+	if r := env.get(c, sp, "GOOD"); !r.isOk || r.okVal() != "valid-utf8" {
+		t.Fatalf("Env.get(GOOD) = %+v, want Ok(\"valid-utf8\")", r)
+	}
+
+	// 4. shrSanitizeUTF8
+	sanitized := shrSanitizeUTF8("a\xff\xfeb")
+	if !utf8.ValidString(sanitized) || sanitized != "a\uFFFDb" {
+		t.Fatalf("shrSanitizeUTF8 = %q, want %q", sanitized, "a\uFFFDb")
 	}
 }
 `

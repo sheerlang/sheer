@@ -670,6 +670,13 @@ func shrStringFromUtf8(b shrBytes) shrResult[string, string] {
 	return shrOk[string, string](string(view))
 }
 
+func shrSanitizeUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "\uFFFD")
+}
+
 // -----------------------------------------------------------------------------
 // Per-Process CSPRNG-Seeded SipHash-2-4 Hasher (Pure Go, Zero unsafe)
 // -----------------------------------------------------------------------------
@@ -1184,7 +1191,7 @@ func (b shrBytes) push(val int32, sp shrSpan) shrBytes {
 	}
 	newLen64 := int64(b.ln) + 1
 	if newLen64 > math.MaxInt32 {
-		shrThrow(shrTrapOverflow, sp, fmt.Sprintf("Bytes length %d overflows Int32", newLen64))
+		shrThrow(shrTrapOverflow, sp, "Bytes.push length overflows Int32")
 	}
 	bt := byte(val)
 	end := int64(b.off) + int64(b.ln)
@@ -1205,7 +1212,7 @@ func (b shrBytes) push(val int32, sp shrSpan) shrBytes {
 	return shrBytes{buf: nb, off: 0, ln: newLen}
 }
 
-func (b shrBytes) append(other shrBytes, sp shrSpan) shrBytes {
+func (b shrBytes) appendWithOp(other shrBytes, opName string, sp shrSpan) shrBytes {
 	otherView := other.sliceView()
 	addLen := len(otherView)
 	if addLen == 0 {
@@ -1213,7 +1220,7 @@ func (b shrBytes) append(other shrBytes, sp shrSpan) shrBytes {
 	}
 	newLen64 := int64(b.ln) + int64(addLen)
 	if newLen64 > math.MaxInt32 {
-		shrThrow(shrTrapOverflow, sp, fmt.Sprintf("Bytes length %d overflows Int32", newLen64))
+		shrThrow(shrTrapOverflow, sp, fmt.Sprintf("%s length %d overflows Int32", opName, newLen64))
 	}
 	end := int64(b.off) + int64(b.ln)
 	newEnd := end + int64(addLen)
@@ -1233,8 +1240,12 @@ func (b shrBytes) append(other shrBytes, sp shrSpan) shrBytes {
 	return shrBytes{buf: nb, off: 0, ln: newLen}
 }
 
+func (b shrBytes) append(other shrBytes, sp shrSpan) shrBytes {
+	return b.appendWithOp(other, "Bytes.append", sp)
+}
+
 func (b shrBytes) concat(other shrBytes, sp shrSpan) shrBytes {
-	return b.append(other, sp)
+	return b.appendWithOp(other, "Bytes.concat", sp)
 }
 
 func (b shrBytes) slice(r shrRangeI32, sp shrSpan) shrBytes {
@@ -1541,7 +1552,7 @@ func (l shrList[T]) setIndex(idx int64, val T, sp shrSpan) shrList[T] {
 func (l shrList[T]) push(v T, sp shrSpan) shrList[T] {
 	newLen64 := int64(l.ln) + 1
 	if newLen64 > math.MaxInt32 {
-		shrThrow(shrTrapOverflow, sp, fmt.Sprintf("List length %d overflows Int32", newLen64))
+		shrThrow(shrTrapOverflow, sp, "List.push length overflows Int32")
 	}
 	end := int64(l.off) + int64(l.ln)
 	newEnd := end + 1
@@ -1572,7 +1583,7 @@ func (l shrList[T]) pop() (shrList[T], shrOption[T]) {
 	return shrList[T]{buf: l.buf, off: l.off, ln: l.ln - 1}, shrSome(last)
 }
 
-func (l shrList[T]) append(other shrList[T], sp shrSpan) shrList[T] {
+func (l shrList[T]) appendWithOp(other shrList[T], opName string, sp shrSpan) shrList[T] {
 	otherView := other.sliceView()
 	addLen := len(otherView)
 	if addLen == 0 {
@@ -1580,7 +1591,7 @@ func (l shrList[T]) append(other shrList[T], sp shrSpan) shrList[T] {
 	}
 	newLen64 := int64(l.ln) + int64(addLen)
 	if newLen64 > math.MaxInt32 {
-		shrThrow(shrTrapOverflow, sp, fmt.Sprintf("List length %d overflows Int32", newLen64))
+		shrThrow(shrTrapOverflow, sp, fmt.Sprintf("%s length %d overflows Int32", opName, newLen64))
 	}
 	end := int64(l.off) + int64(l.ln)
 	newEnd := end + int64(addLen)
@@ -1600,8 +1611,12 @@ func (l shrList[T]) append(other shrList[T], sp shrSpan) shrList[T] {
 	return shrList[T]{buf: nb, off: 0, ln: newLen}
 }
 
+func (l shrList[T]) append(other shrList[T], sp shrSpan) shrList[T] {
+	return l.appendWithOp(other, "List.append", sp)
+}
+
 func (l shrList[T]) concat(other shrList[T], sp shrSpan) shrList[T] {
-	return l.append(other, sp)
+	return l.appendWithOp(other, "List.concat", sp)
 }
 
 func (l shrList[T]) clear() shrList[T] {
@@ -2445,12 +2460,18 @@ func (h *shrHostEnv) get(_ shrCtx, _ shrSpan, name string) shrResult[string, str
 		h.mu.Unlock()
 		if envMap != nil {
 			if val, ok := envMap[name]; ok {
+				if !utf8.ValidString(val) {
+					return shrErr[string, string]("invalid UTF-8 byte sequence")
+				}
 				return shrOk[string, string](val)
 			}
 			return shrErr[string, string](fmt.Sprintf("environment variable %q not set", name))
 		}
 	}
 	if val, ok := os.LookupEnv(name); ok {
+		if !utf8.ValidString(val) {
+			return shrErr[string, string]("invalid UTF-8 byte sequence")
+		}
 		return shrOk[string, string](val)
 	}
 	return shrErr[string, string](fmt.Sprintf("environment variable %q not set", name))
@@ -2581,7 +2602,10 @@ func (h *shrHostStdio) readLine(c shrCtx, sp shrSpan) shrResult[string, string] 
 		if ctx.Err() != nil {
 			shrThrow(shrTrapCancelled, sp, "execution cancelled: "+ctx.Err().Error())
 		}
-		return shrErr[string, string](res.err.Error())
+		return shrErr[string, string](shrSanitizeUTF8(res.err.Error()))
+	}
+	if !utf8.ValidString(res.line) {
+		return shrErr[string, string]("invalid UTF-8 byte sequence")
 	}
 	return shrOk[string, string](res.line)
 }
@@ -2621,11 +2645,14 @@ func (h *shrHostFs) readText(c shrCtx, sp shrSpan, path string) shrResult[string
 	shrCheckCancelled(c, sp)
 	resolved, err := h.resolvePath(path)
 	if err != nil {
-		return shrErr[string, string](err.Error())
+		return shrErr[string, string](shrSanitizeUTF8(err.Error()))
 	}
 	data, err := os.ReadFile(resolved)
 	if err != nil {
-		return shrErr[string, string](err.Error())
+		return shrErr[string, string](shrSanitizeUTF8(err.Error()))
+	}
+	if !utf8.Valid(data) {
+		return shrErr[string, string]("invalid UTF-8 byte sequence")
 	}
 	return shrOk[string, string](string(data))
 }
@@ -2634,10 +2661,10 @@ func (h *shrHostFs) writeText(c shrCtx, sp shrSpan, path string, content string)
 	shrCheckCancelled(c, sp)
 	resolved, err := h.resolvePath(path)
 	if err != nil {
-		return shrErr[shrUnit, string](err.Error())
+		return shrErr[shrUnit, string](shrSanitizeUTF8(err.Error()))
 	}
 	if err := os.WriteFile(resolved, []byte(content), 0o644); err != nil {
-		return shrErr[shrUnit, string](err.Error())
+		return shrErr[shrUnit, string](shrSanitizeUTF8(err.Error()))
 	}
 	return shrOk[shrUnit, string](shrUnit{})
 }
@@ -2646,11 +2673,11 @@ func (h *shrHostFs) readBytes(c shrCtx, sp shrSpan, path string) shrResult[shrBy
 	shrCheckCancelled(c, sp)
 	resolved, err := h.resolvePath(path)
 	if err != nil {
-		return shrErr[shrBytes, string](err.Error())
+		return shrErr[shrBytes, string](shrSanitizeUTF8(err.Error()))
 	}
 	data, err := os.ReadFile(resolved)
 	if err != nil {
-		return shrErr[shrBytes, string](err.Error())
+		return shrErr[shrBytes, string](shrSanitizeUTF8(err.Error()))
 	}
 	return shrOk[shrBytes, string](shrBytesFromOwned(data))
 }
@@ -2659,10 +2686,10 @@ func (h *shrHostFs) writeBytes(c shrCtx, sp shrSpan, path string, content shrByt
 	shrCheckCancelled(c, sp)
 	resolved, err := h.resolvePath(path)
 	if err != nil {
-		return shrErr[shrUnit, string](err.Error())
+		return shrErr[shrUnit, string](shrSanitizeUTF8(err.Error()))
 	}
 	if err := os.WriteFile(resolved, content.sliceView(), 0o644); err != nil {
-		return shrErr[shrUnit, string](err.Error())
+		return shrErr[shrUnit, string](shrSanitizeUTF8(err.Error()))
 	}
 	return shrOk[shrUnit, string](shrUnit{})
 }
@@ -2671,7 +2698,7 @@ func (h *shrHostFs) exists(c shrCtx, sp shrSpan, path string) shrResult[bool, st
 	shrCheckCancelled(c, sp)
 	resolved, err := h.resolvePath(path)
 	if err != nil {
-		return shrErr[bool, string](err.Error())
+		return shrErr[bool, string](shrSanitizeUTF8(err.Error()))
 	}
 	_, err = os.Stat(resolved)
 	if err == nil {
@@ -2680,7 +2707,7 @@ func (h *shrHostFs) exists(c shrCtx, sp shrSpan, path string) shrResult[bool, st
 	if os.IsNotExist(err) {
 		return shrOk[bool, string](false)
 	}
-	return shrErr[bool, string](err.Error())
+	return shrErr[bool, string](shrSanitizeUTF8(err.Error()))
 }
 
 type shrHostNet struct{}
@@ -2698,7 +2725,7 @@ func (h *shrHostNet) connect(c shrCtx, sp shrSpan, addr string) shrResult[shrUni
 		if dialCtx.Err() != nil {
 			shrThrow(shrTrapCancelled, sp, "execution cancelled: "+dialCtx.Err().Error())
 		}
-		return shrErr[shrUnit, string](err.Error())
+		return shrErr[shrUnit, string](shrSanitizeUTF8(err.Error()))
 	}
 	_ = conn.Close()
 	if dialCtx.Err() != nil {
@@ -2716,7 +2743,7 @@ func (h *shrHostNet) send(c shrCtx, sp shrSpan, addr string, payload shrBytes) s
 		if dialCtx.Err() != nil {
 			shrThrow(shrTrapCancelled, sp, "execution cancelled: "+dialCtx.Err().Error())
 		}
-		return shrErr[shrBytes, string](err.Error())
+		return shrErr[shrBytes, string](shrSanitizeUTF8(err.Error()))
 	}
 	defer conn.Close()
 	if dialCtx.Done() != nil {
@@ -2732,7 +2759,7 @@ func (h *shrHostNet) send(c shrCtx, sp shrSpan, addr string, payload shrBytes) s
 		if dialCtx.Err() != nil {
 			shrThrow(shrTrapCancelled, sp, "execution cancelled: "+dialCtx.Err().Error())
 		}
-		return shrErr[shrBytes, string](err.Error())
+		return shrErr[shrBytes, string](shrSanitizeUTF8(err.Error()))
 	}
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.CloseWrite()
@@ -2742,7 +2769,7 @@ func (h *shrHostNet) send(c shrCtx, sp shrSpan, addr string, payload shrBytes) s
 		if dialCtx.Err() != nil {
 			shrThrow(shrTrapCancelled, sp, "execution cancelled: "+dialCtx.Err().Error())
 		}
-		return shrErr[shrBytes, string](err.Error())
+		return shrErr[shrBytes, string](shrSanitizeUTF8(err.Error()))
 	}
 	if dialCtx.Err() != nil {
 		shrThrow(shrTrapCancelled, sp, "execution cancelled: "+dialCtx.Err().Error())
@@ -2889,7 +2916,7 @@ func (h *shrHostHttpServer) listen(
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return shrErr[shrUnit, string](err.Error())
+		return shrErr[shrUnit, string](shrSanitizeUTF8(err.Error()))
 	}
 	defer ln.Close()
 
@@ -2933,12 +2960,12 @@ func (h *shrHostHttpServer) listen(
 
 			headers := shrMapNew[string, string]()
 			for _, k := range slices.Sorted(maps.Keys(r.Header)) {
-				headers = headers.insert(k, strings.Join(r.Header[k], ", "), shrRepString)
+				headers = headers.insert(shrSanitizeUTF8(k), shrSanitizeUTF8(strings.Join(r.Header[k], ", ")), shrRepString)
 			}
 			req := shrHttpRequest{
-				Method:  r.Method,
-				Path:    r.URL.Path,
-				Body:    string(bodyBytes),
+				Method:  shrSanitizeUTF8(r.Method),
+				Path:    shrSanitizeUTF8(r.URL.Path),
+				Body:    shrSanitizeUTF8(string(bodyBytes)),
 				Headers: headers,
 			}
 
@@ -3007,6 +3034,6 @@ func (h *shrHostHttpServer) listen(
 	if serveErr == nil || errors.Is(serveErr, http.ErrServerClosed) {
 		return shrOk[shrUnit, string](shrUnit{})
 	}
-	return shrErr[shrUnit, string](serveErr.Error())
+	return shrErr[shrUnit, string](shrSanitizeUTF8(serveErr.Error()))
 }
 `

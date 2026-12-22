@@ -575,7 +575,7 @@ func (s *lowerState) emitVC(kind VCKind, polarity VCPolarity, span cst.Span, msg
 		message:                  msg,
 		clause:                   clause,
 		decls:                    s.ctx.decls,
-		hyps:                     s.hyps,
+		hyps:                     pruneDeadTesterImplications(s.hyps),
 		goal:                     goal,
 		witnessSyms:              s.ctx.witnessSyms,
 		tracked:                  s.tracked,
@@ -588,6 +588,61 @@ func (s *lowerState) emitVC(kind VCKind, polarity VCPolarity, span cst.Span, msg
 		env:                      s.ctx.env,
 	})
 	*s.ctx.vcs = append(*s.ctx.vcs, vc)
+}
+
+// pruneDeadTesterImplications drops tautologically true implications of the form
+// `(=> ((_ is C2) x) body)` when `((_ is C1) x)` with `C1 != C2` (or `(not ((_ is C2) x))`)
+// is already asserted in `hyps`. Because SMT-LIB2 datatype constructors are pairwise
+// disjoint, such implications are logically equivalent to `true`, and removing them
+// prevents Z3's `seq` regex solver from splitting on dead-branch selector terms
+// (e.g., `str.in_re (sel_Err_2_0 r) shr_byte_re` when `((_ is mk_Ok_2) r)` holds).
+func pruneDeadTesterImplications(hyps []Expr) []Expr {
+	if len(hyps) < 2 {
+		return hyps
+	}
+	posTesters := make(map[string]map[string]bool)
+	negTesters := make(map[string]map[string]bool)
+	for _, h := range hyps {
+		if h.Kind == ExprCall && strings.HasPrefix(h.Op, "(_ is ") && len(h.Args) == 1 {
+			k := h.Args[0].SMT()
+			if posTesters[k] == nil {
+				posTesters[k] = make(map[string]bool)
+			}
+			posTesters[k][h.Op] = true
+		} else if h.Kind == ExprCall && h.Op == "not" && len(h.Args) == 1 {
+			inner := h.Args[0]
+			if inner.Kind == ExprCall && strings.HasPrefix(inner.Op, "(_ is ") && len(inner.Args) == 1 {
+				k := inner.Args[0].SMT()
+				if negTesters[k] == nil {
+					negTesters[k] = make(map[string]bool)
+				}
+				negTesters[k][inner.Op] = true
+			}
+		}
+	}
+	if len(posTesters) == 0 && len(negTesters) == 0 {
+		return hyps
+	}
+	out := make([]Expr, 0, len(hyps))
+	for _, h := range hyps {
+		if h.Kind == ExprCall && h.Op == "=>" && len(h.Args) == 2 {
+			ant := h.Args[0]
+			if ant.Kind == ExprCall && strings.HasPrefix(ant.Op, "(_ is ") && len(ant.Args) == 1 {
+				k := ant.Args[0].SMT()
+				dead := false
+				if negTesters[k][ant.Op] {
+					dead = true
+				} else if ps := posTesters[k]; len(ps) > 1 || (len(ps) == 1 && !ps[ant.Op]) {
+					dead = true
+				}
+				if dead {
+					continue
+				}
+			}
+		}
+		out = append(out, h)
+	}
+	return out
 }
 
 func (s *lowerState) makeInvBuilder() func(term Expr, t sir.Type, isParam bool, truncated *bool) []Expr {
@@ -3997,10 +4052,12 @@ func (s *lowerState) lowerBuiltinCall(e *cst.CallExpr, res *sir.CallResolution) 
 				And(Le(IntExpr(0), lo), Le(lo, hi), Le(hi, StrLen(raw))))
 			return CallExpr("mk_bytes", sir.TypeBytes, StrSubstr(raw, lo, Sub(hi, lo)))
 		case "push":
+			// P1-8 / P2-3: Uniform with List.push — single-element push NEVER emits
+			// a MaxInt32 overflow VC (multi-call > MaxInt32 growth is checked at runtime,
+			// while Bytes.len() / Bytes.append() / Bytes.concat() emit VCAORTEOverflow).
+			// Byte range (0..255) is still statically checked via VCAORTEBounds.
 			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Bytes.push byte value out of range (0..255)", nil,
 				And(Le(IntExpr(0), args[0]), Le(args[0], IntExpr(255))))
-			s.emitVC(VCAORTEOverflow, VCPolarityUnsat, e.Span, "Bytes.push length overflows Int32", nil,
-				Lt(StrLen(raw), IntExpr(maxInt32Val)))
 			updated := CallExpr("mk_bytes", sir.TypeBytes, StrConcat(raw, StrFromCode(args[0])))
 			s.writePlace(recvPlace, updated, recvType, false, false, true)
 			return SymExpr("mk_unit", sir.TypeUnit)

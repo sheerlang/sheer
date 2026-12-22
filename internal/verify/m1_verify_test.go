@@ -6,6 +6,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/interp"
 	"github.com/sheerlang/sheer/internal/sir"
+	"github.com/sheerlang/sheer/internal/vir"
 )
 
 func TestM1_DecodeAndValidateMapEntry(t *testing.T) {
@@ -150,4 +151,110 @@ pub fn verifiedSuite(x: Int32, s: String, f: Float64) -> Int64
 			t.Errorf("VC %s (%s): got %s, want verified (detail=%q)", r.ID, r.Kind, r.Status, r.Detail)
 		}
 	}
+}
+
+func TestM1Verify_HostUTF8StringSoundness(t *testing.T) {
+	// 1. Positive: Fs.readText returns Result<String, String> whose String payload
+	// satisfies the valid-UTF-8 invariant enforced at all host boundaries, so
+	// String.fromUtf8(s.toBytes()).isOk() is soundly proved true in L2.
+	roundTripSrc := `module app.utf8soundness
+
+import std.os.fs.{Fs}
+
+pub fn roundTrip(path: String) -> Bool
+    effects { Fs, suspends }
+    ensures result == true
+{
+    match Fs.readText(path).await {
+        Ok(s) => {
+            return String.fromUtf8(s.toBytes()).isOk()
+        },
+        Err(_) => {
+            return true
+        },
+    }
+}
+`
+	assertL2AllVerified(t, "P0-1/roundTrip", roundTripSrc)
+
+	// 2. Negative: An arbitrary Bytes parameter MUST NOT prove String.fromUtf8(b).isOk() == true
+	// (shr_utf8_valid must never leak onto Bytes).
+	arbitraryBytesSrc := `module app.utf8arbitrarybytes
+
+pub fn arbitraryBytes(b: Bytes) -> Bool
+    ensures result == true
+{
+    return String.fromUtf8(b).isOk()
+}
+`
+	assertSpecificVCRefuted(t, runSingleL2(t, arbitraryBytesSrc), "arbitraryBytes", vir.VCEnsures)
+
+	// 3. Negative: Fs.readBytes returns Result<Bytes, String> (raw binary payload),
+	// so String.fromUtf8(raw).isOk() == true MUST NOT verify (fail-closed / refuted).
+	readBytesSrc := `module app.utf8readbytes
+
+import std.os.fs.{Fs}
+
+pub fn readBytesNotUtf8(path: String) -> Bool
+    effects { Fs, suspends }
+    ensures result == true
+{
+    match Fs.readBytes(path).await {
+        Ok(raw) => {
+            return String.fromUtf8(raw).isOk()
+        },
+        Err(_) => {
+            return true
+        },
+    }
+}
+`
+	assertSpecificVCRefuted(t, runSingleL2(t, readBytesSrc), "readBytesNotUtf8", vir.VCEnsures)
+}
+
+func TestM1Verify_BytesPushUniformOverflowPolicy(t *testing.T) {
+	// 1. Positive: A bounded while loop calling b.push(65) starting from Bytes.new()
+	// verifies cleanly in L2 without requiring an artificial b.len() < 2147483647 invariant
+	// (uniform with List.push).
+	loopPushSrc := `module app.bytespushloop
+
+pub fn fillA(n: Int32) -> Bytes
+    requires n >= 0 && n <= 1000
+{
+    let mut b = Bytes.new()
+    let mut i: Int32 = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        b.push(65)
+        i += 1
+    }
+    return b
+}
+`
+	assertL2AllVerified(t, "P2-3/Bytes.push loop", loopPushSrc)
+
+	// 2. Negative: Bytes.push(256) MUST still fail VC-AORTE-BOUNDS.
+	badByteSrc := `module app.bytespushbounds
+
+pub fn badPushByte() -> Bytes {
+    let mut b = Bytes.new()
+    b.push(256)
+    return b
+}
+`
+	assertSpecificVCRefuted(t, runSingleL2(t, badByteSrc), "badPushByte", vir.VCAORTEBounds)
+
+	// 3. Negative: Unconstrained b1.append(b2) MUST still emit and refute VC-AORTE-OVERFLOW
+	// (uniform with List.append).
+	unboundedAppendSrc := `module app.bytesappendoverflow
+
+pub fn unboundedAppend(b1: Bytes, b2: Bytes) -> Bytes {
+    let mut out = b1
+    out.append(b2)
+    return out
+}
+`
+	assertSpecificVCRefuted(t, runSingleL2(t, unboundedAppendSrc), "unboundedAppend", vir.VCAORTEOverflow)
 }

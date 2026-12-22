@@ -20,9 +20,17 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sheerlang/sheer/internal/cst"
 )
+
+func sanitizeUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "\uFFFD")
+}
 
 // NamedFile represents an in-memory file entry for deterministic Fs testing.
 type NamedFile struct {
@@ -55,15 +63,15 @@ type HTTPResponse struct {
 func HTTPRequestToValue(req HTTPRequest) *StructVal {
 	headers := &MapVal{}
 	for _, h := range req.Headers {
-		headers.Insert(StringVal(h.Key), StringVal(h.Value))
+		headers.Insert(StringVal(sanitizeUTF8(h.Key)), StringVal(sanitizeUTF8(h.Value)))
 	}
 	return &StructVal{
 		Module: "std.net.http",
 		Name:   "HttpRequest",
 		Fields: []NamedField{
-			{Name: "method", Val: StringVal(req.Method)},
-			{Name: "path", Val: StringVal(req.Path)},
-			{Name: "body", Val: StringVal(req.Body)},
+			{Name: "method", Val: StringVal(sanitizeUTF8(req.Method))},
+			{Name: "path", Val: StringVal(sanitizeUTF8(req.Path))},
+			{Name: "body", Val: StringVal(sanitizeUTF8(req.Body))},
 			{Name: "headers", Val: headers},
 		},
 	}
@@ -429,12 +437,18 @@ func (h *HostRuntime) handleEnv(_ context.Context, opName string, args []Value) 
 
 	if envMap != nil {
 		if val, found := envMap[name]; found {
+			if !utf8.ValidString(val) {
+				return NewErr(StringVal("invalid UTF-8 byte sequence")), nil
+			}
 			return NewOk(StringVal(val)), nil
 		}
 		return NewErr(StringVal(fmt.Sprintf("environment variable %q not set", name))), nil
 	}
 	if allowOS {
 		if val, found := os.LookupEnv(name); found {
+			if !utf8.ValidString(val) {
+				return NewErr(StringVal("invalid UTF-8 byte sequence")), nil
+			}
 			return NewOk(StringVal(val)), nil
 		}
 	}
@@ -519,7 +533,10 @@ func (h *HostRuntime) handleStdio(ctx context.Context, opName string, args []Val
 			if ctx != nil && ctx.Err() != nil {
 				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
 			}
-			return NewErr(StringVal(res.err.Error())), nil
+			return NewErr(StringVal(sanitizeUTF8(res.err.Error()))), nil
+		}
+		if !utf8.ValidString(res.line) {
+			return NewErr(StringVal("invalid UTF-8 byte sequence")), nil
 		}
 		return NewOk(StringVal(res.line)), nil
 	default:
@@ -570,9 +587,12 @@ func (h *HostRuntime) handleFs(ctx context.Context, opName string, args []Value)
 		}
 		data, err := h.fsRead(string(pathVal))
 		if err != nil {
-			return NewErr(StringVal(err.Error())), nil
+			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
 		}
 		if opName == "readText" {
+			if !utf8.Valid(data) {
+				return NewErr(StringVal("invalid UTF-8 byte sequence")), nil
+			}
 			return NewOk(StringVal(string(data))), nil
 		}
 		return NewOk(&BytesVal{Data: data}), nil
@@ -586,7 +606,7 @@ func (h *HostRuntime) handleFs(ctx context.Context, opName string, args []Value)
 			return nil, NewTrap(TrapRuntime, cst.Span{}, "Fs.writeText expects (String, String)")
 		}
 		if err := h.fsWrite(string(pathVal), []byte(contentVal)); err != nil {
-			return NewErr(StringVal(err.Error())), nil
+			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
 		}
 		return NewOk(UnitValue), nil
 	case "writeBytes":
@@ -603,7 +623,7 @@ func (h *HostRuntime) handleFs(ctx context.Context, opName string, args []Value)
 			data = contentVal.Data
 		}
 		if err := h.fsWrite(string(pathVal), data); err != nil {
-			return NewErr(StringVal(err.Error())), nil
+			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
 		}
 		return NewOk(UnitValue), nil
 	case "exists":
@@ -616,7 +636,7 @@ func (h *HostRuntime) handleFs(ctx context.Context, opName string, args []Value)
 		}
 		exists, err := h.fsExists(string(pathVal))
 		if err != nil {
-			return NewErr(StringVal(err.Error())), nil
+			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
 		}
 		return NewOk(BoolVal(exists)), nil
 	default:
@@ -713,7 +733,7 @@ func (h *HostRuntime) handleNet(ctx context.Context, opName string, args []Value
 				if ctx != nil && ctx.Err() != nil {
 					return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
 				}
-				return NewErr(StringVal(err.Error())), nil
+				return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
 			}
 			if ctx != nil && ctx.Err() != nil {
 				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
@@ -733,7 +753,7 @@ func (h *HostRuntime) handleNet(ctx context.Context, opName string, args []Value
 			if ctx != nil && ctx.Err() != nil {
 				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
 			}
-			return NewErr(StringVal(err.Error())), nil
+			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
 		}
 		_ = conn.Close()
 		if ctx != nil && ctx.Err() != nil {
@@ -759,7 +779,7 @@ func (h *HostRuntime) handleNet(ctx context.Context, opName string, args []Value
 				if ctx != nil && ctx.Err() != nil {
 					return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
 				}
-				return NewErr(StringVal(err.Error())), nil
+				return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
 			}
 			if ctx != nil && ctx.Err() != nil {
 				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
@@ -781,7 +801,7 @@ func (h *HostRuntime) handleNet(ctx context.Context, opName string, args []Value
 			if ctx != nil && ctx.Err() != nil {
 				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
 			}
-			return NewErr(StringVal(err.Error())), nil
+			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
 		}
 		defer conn.Close()
 		if ctx != nil {
@@ -797,7 +817,7 @@ func (h *HostRuntime) handleNet(ctx context.Context, opName string, args []Value
 			if ctx != nil && ctx.Err() != nil {
 				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
 			}
-			return NewErr(StringVal(err.Error())), nil
+			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
 		}
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
@@ -807,7 +827,7 @@ func (h *HostRuntime) handleNet(ctx context.Context, opName string, args []Value
 			if ctx != nil && ctx.Err() != nil {
 				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
 			}
-			return NewErr(StringVal(err.Error())), nil
+			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
 		}
 		if ctx != nil && ctx.Err() != nil {
 			return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
@@ -968,7 +988,7 @@ func (h *HostRuntime) handleHTTP(
 
 	ln, err := net.Listen("tcp", string(addrVal))
 	if err != nil {
-		return NewErr(StringVal(err.Error())), nil
+		return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
 	}
 	defer ln.Close()
 
@@ -1011,14 +1031,14 @@ func (h *HostRuntime) handleHTTP(
 			var headers []HTTPHeader
 			for _, k := range slices.Sorted(maps.Keys(r.Header)) {
 				headers = append(headers, HTTPHeader{
-					Key:   k,
-					Value: strings.Join(r.Header[k], ", "),
+					Key:   sanitizeUTF8(k),
+					Value: sanitizeUTF8(strings.Join(r.Header[k], ", ")),
 				})
 			}
 			req := HTTPRequest{
-				Method:  r.Method,
-				Path:    r.URL.Path,
-				Body:    string(bodyBytes),
+				Method:  sanitizeUTF8(r.Method),
+				Path:    sanitizeUTF8(r.URL.Path),
+				Body:    sanitizeUTF8(string(bodyBytes)),
 				Headers: headers,
 			}
 			respVal, trap := invokeCallback(r.Context(), cb, []Value{HTTPRequestToValue(req)})
@@ -1073,5 +1093,5 @@ func (h *HostRuntime) handleHTTP(
 	if serveErr == nil || errors.Is(serveErr, http.ErrServerClosed) {
 		return NewOk(UnitValue), nil
 	}
-	return NewErr(StringVal(serveErr.Error())), nil
+	return NewErr(StringVal(sanitizeUTF8(serveErr.Error()))), nil
 }
