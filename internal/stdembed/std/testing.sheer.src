@@ -1,0 +1,143 @@
+@doc("Verified pure assertion helpers for Sheer test suites.")
+module std.testing
+
+@doc("Always returns Err(msg) for any expected Ok type.")
+pub fn fail<T>(msg: String) -> Result<T, String>
+    ensures match result {
+        Ok(_) => false,
+        Err(m) => m == msg,
+    }
+{
+    return Err(msg)
+}
+
+@doc("Asserts that cond is true, otherwise returning Err(msg).")
+pub fn assertTrue(cond: Bool, msg: String) -> Result<Unit, String>
+    ensures cond implies result.isOk()
+    ensures !cond implies match result {
+        Ok(_) => false,
+        Err(m) => m == msg,
+    }
+{
+    if cond {
+        return Ok(())
+    }
+    return Err(msg)
+}
+
+@doc("Asserts that cond is false, otherwise returning Err(msg).")
+pub fn assertFalse(cond: Bool, msg: String) -> Result<Unit, String>
+    ensures !cond implies result.isOk()
+    ensures cond implies match result {
+        Ok(_) => false,
+        Err(m) => m == msg,
+    }
+{
+    if !cond {
+        return Ok(())
+    }
+    return Err(msg)
+}
+
+@doc("Asserts that actual equals expected, formatting both values on mismatch.")
+pub fn assertEq<T: Eq>(actual: T, expected: T) -> Result<Unit, String>
+    ensures actual == expected implies result.isOk()
+    ensures actual != expected implies result.isErr()
+{
+    if actual == expected {
+        return Ok(())
+    }
+    return Err("assertion failed: expected `${expected}`, got `${actual}`")
+}
+
+@doc("Asserts that actual differs from unexpected, formatting both values on equality.")
+pub fn assertNe<T: Eq>(actual: T, unexpected: T) -> Result<Unit, String>
+    ensures actual != unexpected implies result.isOk()
+    ensures actual == unexpected implies result.isErr()
+{
+    if actual != unexpected {
+        return Ok(())
+    }
+    return Err("assertion failed: expected value distinct from `${unexpected}`, got `${actual}`")
+}
+
+@doc("Asserts that two Float64 values have identical canonical IEEE 754 bit patterns.")
+pub fn assertFloatBits(actual: Float64, expected: Float64) -> Result<Unit, String>
+    ensures actual.toBits() == expected.toBits() implies result.isOk()
+    ensures actual.toBits() != expected.toBits() implies result.isErr()
+{
+    let actualBits = actual.toBits()
+    let expectedBits = expected.toBits()
+    if actualBits == expectedBits {
+        return Ok(())
+    }
+    return Err("assertion failed: expected float bits `${expectedBits}`, got `${actualBits}`")
+}
+
+@doc("Asserts that res is Ok and returns its inner value, or Err on failure.")
+pub fn assertOk<T, E>(res: Result<T, E>) -> Result<T, String>
+    ensures match res {
+        Ok(_) => result.isOk(),
+        Err(_) => result.isErr(),
+    }
+{
+    match res {
+        Ok(v) => {
+            return Ok(v)
+        },
+        Err(e) => {
+            return Err("assertion failed: expected Ok, got Err(`${e}`)")
+        },
+    }
+}
+
+@doc("Asserts that res is Err and returns its inner error, or Err on failure.")
+pub fn assertErr<T, E>(res: Result<T, E>) -> Result<E, String>
+    ensures match res {
+        Ok(_) => result.isErr(),
+        Err(_) => result.isOk(),
+    }
+{
+    match res {
+        Ok(v) => {
+            return Err("assertion failed: expected Err, got Ok(`${v}`)")
+        },
+        Err(e) => {
+            return Ok(e)
+        },
+    }
+}
+
+@doc("Asserts that opt is Some and returns its inner value, or Err on None.")
+pub fn assertSome<T>(opt: Option<T>) -> Result<T, String>
+    ensures match opt {
+        Some(_) => result.isOk(),
+        None => result.isErr(),
+    }
+{
+    match opt {
+        Some(v) => {
+            return Ok(v)
+        },
+        None => {
+            return Err("assertion failed: expected Some, got None")
+        },
+    }
+}
+
+@doc("Asserts that opt is None, returning Err if it is Some.")
+pub fn assertNone<T>(opt: Option<T>) -> Result<Unit, String>
+    ensures match opt {
+        Some(_) => result.isErr(),
+        None => result.isOk(),
+    }
+{
+    match opt {
+        Some(v) => {
+            return Err("assertion failed: expected None, got Some(`${v}`)")
+        },
+        None => {
+            return Ok(())
+        },
+    }
+}

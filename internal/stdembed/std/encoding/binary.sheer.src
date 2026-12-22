@@ -1,0 +1,296 @@
+@doc("Verified overflow-safe Big-Endian and Little-Endian binary integer codecs.")
+module std.encoding.binary
+
+@doc("Reads an unsigned 16-bit Big-Endian integer in [0, 65535] at offset.")
+pub fn readUInt16BE(data: Bytes, offset: Int32) -> Result<Int32, String>
+    ensures (offset < 0 || offset > data.len() - 2) implies result.isErr()
+    ensures (offset >= 0 && offset <= data.len() - 2) implies match result {
+        Ok(v) => v >= 0 && v <= 65535,
+        Err(_) => false,
+    }
+{
+    if offset < 0 || data.len() < 2 || offset > data.len() - 2 {
+        return Err("binary read out of bounds")
+    }
+    let b0 = data.byteAt(offset)
+    let b1 = data.byteAt(offset + 1)
+    return Ok(b0 * 256 + b1)
+}
+
+@doc("Reads an unsigned 16-bit Little-Endian integer in [0, 65535] at offset.")
+pub fn readUInt16LE(data: Bytes, offset: Int32) -> Result<Int32, String>
+    ensures (offset < 0 || offset > data.len() - 2) implies result.isErr()
+    ensures (offset >= 0 && offset <= data.len() - 2) implies match result {
+        Ok(v) => v >= 0 && v <= 65535,
+        Err(_) => false,
+    }
+{
+    if offset < 0 || data.len() < 2 || offset > data.len() - 2 {
+        return Err("binary read out of bounds")
+    }
+    let b0 = data.byteAt(offset)
+    let b1 = data.byteAt(offset + 1)
+    return Ok(b1 * 256 + b0)
+}
+
+@doc("Reads a two's-complement 32-bit Big-Endian signed integer at offset.")
+pub fn readInt32BE(data: Bytes, offset: Int32) -> Result<Int32, String>
+    ensures (offset < 0 || offset > data.len() - 4) implies result.isErr()
+    ensures (offset >= 0 && offset <= data.len() - 4) implies result.isOk()
+{
+    if offset < 0 || data.len() < 4 || offset > data.len() - 4 {
+        return Err("binary read out of bounds")
+    }
+    let b0 = Int64.fromInt32(data.byteAt(offset))
+    let b1 = Int64.fromInt32(data.byteAt(offset + 1))
+    let b2 = Int64.fromInt32(data.byteAt(offset + 2))
+    let b3 = Int64.fromInt32(data.byteAt(offset + 3))
+    let u = b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+    return Ok(Int32.truncFrom(u))
+}
+
+@doc("Reads a two's-complement 32-bit Little-Endian signed integer at offset.")
+pub fn readInt32LE(data: Bytes, offset: Int32) -> Result<Int32, String>
+    ensures (offset < 0 || offset > data.len() - 4) implies result.isErr()
+    ensures (offset >= 0 && offset <= data.len() - 4) implies result.isOk()
+{
+    if offset < 0 || data.len() < 4 || offset > data.len() - 4 {
+        return Err("binary read out of bounds")
+    }
+    let b0 = Int64.fromInt32(data.byteAt(offset))
+    let b1 = Int64.fromInt32(data.byteAt(offset + 1))
+    let b2 = Int64.fromInt32(data.byteAt(offset + 2))
+    let b3 = Int64.fromInt32(data.byteAt(offset + 3))
+    let u = b3 * 16777216 + b2 * 65536 + b1 * 256 + b0
+    return Ok(Int32.truncFrom(u))
+}
+
+@doc("Reads a two's-complement 64-bit Big-Endian signed integer at offset.")
+pub fn readInt64BE(data: Bytes, offset: Int32) -> Result<Int64, String>
+    ensures (offset < 0 || offset > data.len() - 8) implies result.isErr()
+    ensures (offset >= 0 && offset <= data.len() - 8) implies result.isOk()
+{
+    if offset < 0 || data.len() < 8 || offset > data.len() - 8 {
+        return Err("binary read out of bounds")
+    }
+    let b0 = Int64.fromInt32(data.byteAt(offset))
+    let b1 = Int64.fromInt32(data.byteAt(offset + 1))
+    let b2 = Int64.fromInt32(data.byteAt(offset + 2))
+    let b3 = Int64.fromInt32(data.byteAt(offset + 3))
+    let b4 = Int64.fromInt32(data.byteAt(offset + 4))
+    let b5 = Int64.fromInt32(data.byteAt(offset + 5))
+    let b6 = Int64.fromInt32(data.byteAt(offset + 6))
+    let b7 = Int64.fromInt32(data.byteAt(offset + 7))
+    let hi = Int32.truncFrom(b0 * 16777216 + b1 * 65536 + b2 * 256 + b3)
+    let lo = Int32.truncFrom(b4 * 16777216 + b5 * 65536 + b6 * 256 + b7)
+    return Ok(Int64.fromHiLo(hi: hi, lo: lo))
+}
+
+@doc("Reads a two's-complement 64-bit Little-Endian signed integer at offset.")
+pub fn readInt64LE(data: Bytes, offset: Int32) -> Result<Int64, String>
+    ensures (offset < 0 || offset > data.len() - 8) implies result.isErr()
+    ensures (offset >= 0 && offset <= data.len() - 8) implies result.isOk()
+{
+    if offset < 0 || data.len() < 8 || offset > data.len() - 8 {
+        return Err("binary read out of bounds")
+    }
+    let b0 = Int64.fromInt32(data.byteAt(offset))
+    let b1 = Int64.fromInt32(data.byteAt(offset + 1))
+    let b2 = Int64.fromInt32(data.byteAt(offset + 2))
+    let b3 = Int64.fromInt32(data.byteAt(offset + 3))
+    let b4 = Int64.fromInt32(data.byteAt(offset + 4))
+    let b5 = Int64.fromInt32(data.byteAt(offset + 5))
+    let b6 = Int64.fromInt32(data.byteAt(offset + 6))
+    let b7 = Int64.fromInt32(data.byteAt(offset + 7))
+    let lo = Int32.truncFrom(b3 * 16777216 + b2 * 65536 + b1 * 256 + b0)
+    let hi = Int32.truncFrom(b7 * 16777216 + b6 * 65536 + b5 * 256 + b4)
+    return Ok(Int64.fromHiLo(hi: hi, lo: lo))
+}
+
+@doc("Encodes an unsigned 16-bit integer in [0, 65535] as 2 Big-Endian bytes.")
+pub fn encodeUInt16BE(v: Int32) -> Bytes
+    requires v >= 0 && v <= 65535
+    ensures result.len() == 2
+{
+    let mut out = Bytes.withCapacity(2)
+    out.push(v / 256)
+    out.push(v % 256)
+    return out
+}
+
+@doc("Encodes an unsigned 16-bit integer in [0, 65535] as 2 Little-Endian bytes.")
+pub fn encodeUInt16LE(v: Int32) -> Bytes
+    requires v >= 0 && v <= 65535
+    ensures result.len() == 2
+{
+    let mut out = Bytes.withCapacity(2)
+    out.push(v % 256)
+    out.push(v / 256)
+    return out
+}
+
+@doc("Encodes a two's-complement 32-bit signed integer as 4 Big-Endian bytes.")
+pub fn encodeInt32BE(v: Int32) -> Bytes
+    ensures result.len() == 4
+{
+    let u = Int64.fromInt32Unsigned(v)
+    let hi = Int32.truncFrom(u / 65536)
+    let lo = Int32.truncFrom(u % 65536)
+    return encodeUInt16BE(hi).concat(encodeUInt16BE(lo))
+}
+
+@doc("Encodes a two's-complement 32-bit signed integer as 4 Little-Endian bytes.")
+pub fn encodeInt32LE(v: Int32) -> Bytes
+    ensures result.len() == 4
+{
+    let u = Int64.fromInt32Unsigned(v)
+    let hi = Int32.truncFrom(u / 65536)
+    let lo = Int32.truncFrom(u % 65536)
+    return encodeUInt16LE(lo).concat(encodeUInt16LE(hi))
+}
+
+@doc("Encodes a two's-complement 64-bit signed integer as 8 Big-Endian bytes.")
+pub fn encodeInt64BE(v: Int64) -> Bytes
+    ensures result.len() == 8
+{
+    let mut mag: Int64 = v
+    let mut hiSign: Int32 = 0
+    if v < 0 {
+        mag = (v + 4611686018427387904) + 4611686018427387904
+        hiSign = -2147483648
+    }
+    let hi = Int32.truncFrom(mag / 4294967296) + hiSign
+    let lo = Int32.truncFrom(mag % 4294967296)
+    return encodeInt32BE(hi).concat(encodeInt32BE(lo))
+}
+
+@doc("Encodes a two's-complement 64-bit signed integer as 8 Little-Endian bytes.")
+pub fn encodeInt64LE(v: Int64) -> Bytes
+    ensures result.len() == 8
+{
+    let mut mag: Int64 = v
+    let mut hiSign: Int32 = 0
+    if v < 0 {
+        mag = (v + 4611686018427387904) + 4611686018427387904
+        hiSign = -2147483648
+    }
+    let hi = Int32.truncFrom(mag / 4294967296) + hiSign
+    let lo = Int32.truncFrom(mag % 4294967296)
+    return encodeInt32LE(lo).concat(encodeInt32LE(hi))
+}
+
+@doc("Appends an unsigned 16-bit Big-Endian integer to buf.")
+pub fn appendUInt16BE(buf: Bytes, v: Int32) -> Bytes
+    requires buf.len() <= 2147483645 && v >= 0 && v <= 65535
+    ensures result.len() == buf.len() + 2
+{
+    return buf.concat(encodeUInt16BE(v))
+}
+
+@doc("Appends an unsigned 16-bit Little-Endian integer to buf.")
+pub fn appendUInt16LE(buf: Bytes, v: Int32) -> Bytes
+    requires buf.len() <= 2147483645 && v >= 0 && v <= 65535
+    ensures result.len() == buf.len() + 2
+{
+    return buf.concat(encodeUInt16LE(v))
+}
+
+@doc("Appends a 32-bit Big-Endian signed integer to buf.")
+pub fn appendInt32BE(buf: Bytes, v: Int32) -> Bytes
+    requires buf.len() <= 2147483643
+    ensures result.len() == buf.len() + 4
+{
+    return buf.concat(encodeInt32BE(v))
+}
+
+@doc("Appends a 32-bit Little-Endian signed integer to buf.")
+pub fn appendInt32LE(buf: Bytes, v: Int32) -> Bytes
+    requires buf.len() <= 2147483643
+    ensures result.len() == buf.len() + 4
+{
+    return buf.concat(encodeInt32LE(v))
+}
+
+@doc("Appends a 64-bit Big-Endian signed integer to buf.")
+pub fn appendInt64BE(buf: Bytes, v: Int64) -> Bytes
+    requires buf.len() <= 2147483639
+    ensures result.len() == buf.len() + 8
+{
+    return buf.concat(encodeInt64BE(v))
+}
+
+@doc("Appends a 64-bit Little-Endian signed integer to buf.")
+pub fn appendInt64LE(buf: Bytes, v: Int64) -> Bytes
+    requires buf.len() <= 2147483639
+    ensures result.len() == buf.len() + 8
+{
+    return buf.concat(encodeInt64LE(v))
+}
+
+@doc("Returns a copy of data with 4 bytes at offset replaced by v in Big-Endian order.")
+pub fn writeInt32BE(data: Bytes, offset: Int32, v: Int32) -> Result<Bytes, String>
+    ensures (offset < 0 || offset > data.len() - 4) implies result.isErr()
+    ensures (offset >= 0 && offset <= data.len() - 4) implies match result {
+        Ok(out) => out.len() == data.len(),
+        Err(_) => false,
+    }
+{
+    if offset < 0 || data.len() < 4 || offset > data.len() - 4 {
+        return Err("binary write out of bounds")
+    }
+    let prefix = data.slice(0..<offset)
+    let encoded = encodeInt32BE(v)
+    let suffix = data.slice((offset + 4)..<data.len())
+    return Ok(prefix.concat(encoded).concat(suffix))
+}
+
+@doc("Returns a copy of data with 4 bytes at offset replaced by v in Little-Endian order.")
+pub fn writeInt32LE(data: Bytes, offset: Int32, v: Int32) -> Result<Bytes, String>
+    ensures (offset < 0 || offset > data.len() - 4) implies result.isErr()
+    ensures (offset >= 0 && offset <= data.len() - 4) implies match result {
+        Ok(out) => out.len() == data.len(),
+        Err(_) => false,
+    }
+{
+    if offset < 0 || data.len() < 4 || offset > data.len() - 4 {
+        return Err("binary write out of bounds")
+    }
+    let prefix = data.slice(0..<offset)
+    let encoded = encodeInt32LE(v)
+    let suffix = data.slice((offset + 4)..<data.len())
+    return Ok(prefix.concat(encoded).concat(suffix))
+}
+
+@doc("Returns a copy of data with 8 bytes at offset replaced by v in Big-Endian order.")
+pub fn writeInt64BE(data: Bytes, offset: Int32, v: Int64) -> Result<Bytes, String>
+    ensures (offset < 0 || offset > data.len() - 8) implies result.isErr()
+    ensures (offset >= 0 && offset <= data.len() - 8) implies match result {
+        Ok(out) => out.len() == data.len(),
+        Err(_) => false,
+    }
+{
+    if offset < 0 || data.len() < 8 || offset > data.len() - 8 {
+        return Err("binary write out of bounds")
+    }
+    let prefix = data.slice(0..<offset)
+    let encoded = encodeInt64BE(v)
+    let suffix = data.slice((offset + 8)..<data.len())
+    return Ok(prefix.concat(encoded).concat(suffix))
+}
+
+@doc("Returns a copy of data with 8 bytes at offset replaced by v in Little-Endian order.")
+pub fn writeInt64LE(data: Bytes, offset: Int32, v: Int64) -> Result<Bytes, String>
+    ensures (offset < 0 || offset > data.len() - 8) implies result.isErr()
+    ensures (offset >= 0 && offset <= data.len() - 8) implies match result {
+        Ok(out) => out.len() == data.len(),
+        Err(_) => false,
+    }
+{
+    if offset < 0 || data.len() < 8 || offset > data.len() - 8 {
+        return Err("binary write out of bounds")
+    }
+    let prefix = data.slice(0..<offset)
+    let encoded = encodeInt64LE(v)
+    let suffix = data.slice((offset + 8)..<data.len())
+    return Ok(prefix.concat(encoded).concat(suffix))
+}

@@ -1,0 +1,255 @@
+@doc("Verified signed millisecond duration value type and total arithmetic.")
+module std.time.duration
+
+@doc("Number of milliseconds in one second.")
+pub const MILLIS_PER_SEC: Int64 = 1000
+
+@doc("Number of milliseconds in one minute.")
+pub const MILLIS_PER_MIN: Int64 = 60000
+
+@doc("Number of milliseconds in one hour.")
+pub const MILLIS_PER_HOUR: Int64 = 3600000
+
+@doc("Number of milliseconds in one day.")
+pub const MILLIS_PER_DAY: Int64 = 86400000
+
+@doc("Maximum whole seconds representable as Int64 milliseconds.")
+pub const MAX_SECS: Int64 = 9223372036854775
+
+@doc("Minimum whole seconds representable as Int64 milliseconds.")
+pub const MIN_SECS: Int64 = -9223372036854775
+
+@doc("Maximum whole minutes representable as Int64 milliseconds.")
+pub const MAX_MINUTES: Int64 = 153722867280912
+
+@doc("Minimum whole minutes representable as Int64 milliseconds.")
+pub const MIN_MINUTES: Int64 = -153722867280912
+
+@doc("Maximum whole hours representable as Int64 milliseconds.")
+pub const MAX_HOURS: Int64 = 2562047788015
+
+@doc("Minimum whole hours representable as Int64 milliseconds.")
+pub const MIN_HOURS: Int64 = -2562047788015
+
+@doc("A signed duration measured in milliseconds.")
+pub struct Duration {
+    millis: Int64,
+}
+
+@doc("Constructs a zero-length duration.")
+pub fn Duration.zero() -> Duration
+    ensures result.millis == 0
+{
+    return Duration { millis: 0 }
+}
+
+@doc("Constructs a duration from a signed millisecond count.")
+pub fn Duration.fromMillis(ms: Int64) -> Duration
+    ensures result.millis == ms
+{
+    return Duration { millis: ms }
+}
+
+@doc("Constructs a duration from a whole number of seconds within [MIN_SECS, MAX_SECS].")
+pub fn Duration.fromSecs(secs: Int64) -> Duration
+    requires secs >= MIN_SECS && secs <= MAX_SECS
+    ensures result.millis == secs * MILLIS_PER_SEC
+{
+    return Duration { millis: secs * MILLIS_PER_SEC }
+}
+
+@doc("Constructs a duration from a whole number of seconds, returning None on overflow.")
+pub fn Duration.checkedFromSecs(secs: Int64) -> Option<Duration>
+    ensures (secs < MIN_SECS || secs > MAX_SECS) implies result == None
+    ensures (secs >= MIN_SECS && secs <= MAX_SECS) implies match result {
+        Some(d) => d.millis == secs * MILLIS_PER_SEC,
+        None => false,
+    }
+{
+    if secs < MIN_SECS || secs > MAX_SECS {
+        return None
+    }
+    return Some(Duration { millis: secs * MILLIS_PER_SEC })
+}
+
+@doc("Constructs a duration from a whole number of minutes within [MIN_MINUTES, MAX_MINUTES].")
+pub fn Duration.fromMinutes(mins: Int64) -> Duration
+    requires mins >= MIN_MINUTES && mins <= MAX_MINUTES
+    ensures result.millis == mins * MILLIS_PER_MIN
+{
+    return Duration { millis: mins * MILLIS_PER_MIN }
+}
+
+@doc("Constructs a duration from a whole number of minutes, returning None on overflow.")
+pub fn Duration.checkedFromMinutes(mins: Int64) -> Option<Duration>
+    ensures (mins < MIN_MINUTES || mins > MAX_MINUTES) implies result == None
+    ensures (mins >= MIN_MINUTES && mins <= MAX_MINUTES) implies match result {
+        Some(d) => d.millis == mins * MILLIS_PER_MIN,
+        None => false,
+    }
+{
+    if mins < MIN_MINUTES || mins > MAX_MINUTES {
+        return None
+    }
+    return Some(Duration { millis: mins * MILLIS_PER_MIN })
+}
+
+@doc("Constructs a duration from a whole number of hours within [MIN_HOURS, MAX_HOURS].")
+pub fn Duration.fromHours(hours: Int64) -> Duration
+    requires hours >= MIN_HOURS && hours <= MAX_HOURS
+    ensures result.millis == hours * MILLIS_PER_HOUR
+{
+    return Duration { millis: hours * MILLIS_PER_HOUR }
+}
+
+@doc("Constructs a duration from a whole number of hours, returning None on overflow.")
+pub fn Duration.checkedFromHours(hours: Int64) -> Option<Duration>
+    ensures (hours < MIN_HOURS || hours > MAX_HOURS) implies result == None
+    ensures (hours >= MIN_HOURS && hours <= MAX_HOURS) implies match result {
+        Some(d) => d.millis == hours * MILLIS_PER_HOUR,
+        None => false,
+    }
+{
+    if hours < MIN_HOURS || hours > MAX_HOURS {
+        return None
+    }
+    return Some(Duration { millis: hours * MILLIS_PER_HOUR })
+}
+
+@doc("Returns the signed millisecond count of this duration.")
+pub fn asMillis(self: Duration) -> Int64
+    ensures result == self.millis
+{
+    return self.millis
+}
+
+@doc("Returns the whole seconds of this duration truncated toward zero.")
+pub fn asSecsTrunc(self: Duration) -> Int64
+    ensures result == self.millis / MILLIS_PER_SEC
+{
+    return self.millis / MILLIS_PER_SEC
+}
+
+@doc("Reports whether this duration is exactly zero.")
+pub fn isZero(self: Duration) -> Bool
+    ensures result == (self.millis == 0)
+{
+    return self.millis == 0
+}
+
+@doc("Reports whether this duration is strictly negative.")
+pub fn isNegative(self: Duration) -> Bool
+    ensures result == (self.millis < 0)
+{
+    return self.millis < 0
+}
+
+@doc("Reports whether this duration is strictly positive.")
+pub fn isPositive(self: Duration) -> Bool
+    ensures result == (self.millis > 0)
+{
+    return self.millis > 0
+}
+
+@doc("Returns the absolute magnitude of this duration, or None for Int64 minimum milliseconds.")
+pub fn checkedAbs(self: Duration) -> Option<Duration>
+    ensures self.millis == -9223372036854775808 implies result == None
+    ensures self.millis > -9223372036854775808 implies match result {
+        Some(d) => d.millis >= 0 && (d.millis == self.millis || d.millis == -self.millis),
+        None => false,
+    }
+{
+    if self.millis == -9223372036854775808 {
+        return None
+    }
+    if self.millis < 0 {
+        return Some(Duration { millis: -self.millis })
+    }
+    return Some(self)
+}
+
+@doc("Adds two durations whose millisecond sum stays within Int64.")
+pub fn add(self: Duration, other: Duration) -> Duration
+    requires (other.millis <= 0 || self.millis <= 9223372036854775807 - other.millis) && (other.millis >= 0 || self.millis >= -9223372036854775808 - other.millis)
+    ensures result.millis == self.millis + other.millis
+{
+    return Duration { millis: self.millis + other.millis }
+}
+
+@doc("Subtracts other from self when the millisecond difference stays within Int64.")
+pub fn sub(self: Duration, other: Duration) -> Duration
+    requires (other.millis >= 0 || self.millis <= 9223372036854775807 + other.millis) && (other.millis <= 0 || self.millis >= -9223372036854775808 + other.millis)
+    ensures result.millis == self.millis - other.millis
+{
+    return Duration { millis: self.millis - other.millis }
+}
+
+@doc("Adds two durations, returning None on Int64 overflow.")
+pub fn checkedAdd(self: Duration, other: Duration) -> Option<Duration>
+    ensures other.millis == 0 implies result == Some(self)
+{
+    if other.millis > 0 && self.millis > 9223372036854775807 - other.millis {
+        return None
+    }
+    if other.millis < 0 && self.millis < -9223372036854775808 - other.millis {
+        return None
+    }
+    return Some(Duration { millis: self.millis + other.millis })
+}
+
+@doc("Subtracts other from self, returning None on Int64 overflow.")
+pub fn checkedSub(self: Duration, other: Duration) -> Option<Duration>
+    ensures other.millis == 0 implies result == Some(self)
+    ensures self.millis == other.millis implies result == Some(Duration.zero())
+{
+    if other.millis < 0 && self.millis > 9223372036854775807 + other.millis {
+        return None
+    }
+    if other.millis > 0 && self.millis < -9223372036854775808 + other.millis {
+        return None
+    }
+    return Some(Duration { millis: self.millis - other.millis })
+}
+
+@doc("Adds two durations, saturating at Int64 bounds on overflow.")
+pub fn saturatingAdd(self: Duration, other: Duration) -> Duration
+    ensures other.millis >= 0 implies result.millis >= self.millis
+    ensures other.millis <= 0 implies result.millis <= self.millis
+{
+    if other.millis > 0 && self.millis > 9223372036854775807 - other.millis {
+        return Duration { millis: 9223372036854775807 }
+    }
+    if other.millis < 0 && self.millis < -9223372036854775808 - other.millis {
+        return Duration { millis: -9223372036854775808 }
+    }
+    return Duration { millis: self.millis + other.millis }
+}
+
+@doc("Subtracts other from self, saturating at Int64 bounds on overflow.")
+pub fn saturatingSub(self: Duration, other: Duration) -> Duration
+    ensures other.millis >= 0 implies result.millis <= self.millis
+    ensures other.millis <= 0 implies result.millis >= self.millis
+{
+    if other.millis < 0 && self.millis > 9223372036854775807 + other.millis {
+        return Duration { millis: 9223372036854775807 }
+    }
+    if other.millis > 0 && self.millis < -9223372036854775808 + other.millis {
+        return Duration { millis: -9223372036854775808 }
+    }
+    return Duration { millis: self.millis - other.millis }
+}
+
+@doc("Compares two durations, returning -1, 0, or 1.")
+pub fn cmp(self: Duration, other: Duration) -> Int32
+    ensures self.millis < other.millis implies result == -1
+    ensures self.millis == other.millis implies result == 0
+    ensures self.millis > other.millis implies result == 1
+{
+    if self.millis < other.millis {
+        return -1
+    }
+    if self.millis > other.millis {
+        return 1
+    }
+    return 0
+}

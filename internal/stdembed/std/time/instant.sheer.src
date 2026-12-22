@@ -1,0 +1,120 @@
+@doc("Verified Unix epoch millisecond instant value type and duration arithmetic.")
+module std.time.instant
+
+import std.time.duration.{Duration}
+
+@doc("A point in time represented as signed milliseconds since the Unix epoch.")
+pub struct Instant {
+    ms: Int64,
+}
+
+@doc("Constructs an instant from signed milliseconds since the Unix epoch.")
+pub fn Instant.fromEpochMillis(ms: Int64) -> Instant
+    ensures result.ms == ms
+{
+    return Instant { ms: ms }
+}
+
+@doc("Returns the signed milliseconds since the Unix epoch.")
+pub fn epochMillis(self: Instant) -> Int64
+    ensures result == self.ms
+{
+    return self.ms
+}
+
+@doc("Advances an instant by delta when the sum stays within Int64.")
+pub fn add(self: Instant, delta: Duration) -> Instant
+    requires (delta.asMillis() <= 0 || self.ms <= 9223372036854775807 - delta.asMillis()) && (delta.asMillis() >= 0 || self.ms >= -9223372036854775808 - delta.asMillis())
+    ensures result.ms == self.ms + delta.asMillis()
+{
+    return Instant { ms: self.ms + delta.asMillis() }
+}
+
+@doc("Shifts an instant backward by delta when the difference stays within Int64.")
+pub fn sub(self: Instant, delta: Duration) -> Instant
+    requires (delta.asMillis() >= 0 || self.ms <= 9223372036854775807 + delta.asMillis()) && (delta.asMillis() <= 0 || self.ms >= -9223372036854775808 + delta.asMillis())
+    ensures result.ms == self.ms - delta.asMillis()
+{
+    return Instant { ms: self.ms - delta.asMillis() }
+}
+
+@doc("Returns the signed duration from earlier to self when the difference stays within Int64.")
+pub fn diff(self: Instant, earlier: Instant) -> Duration
+    requires (earlier.ms >= 0 || self.ms <= 9223372036854775807 + earlier.ms) && (earlier.ms <= 0 || self.ms >= -9223372036854775808 + earlier.ms)
+    ensures result.asMillis() == self.ms - earlier.ms
+{
+    return Duration.fromMillis(self.ms - earlier.ms)
+}
+
+@doc("Advances an instant by delta, returning None on Int64 overflow.")
+pub fn checkedAdd(self: Instant, delta: Duration) -> Option<Instant>
+    ensures delta.asMillis() == 0 implies result == Some(self)
+{
+    let d = delta.asMillis()
+    if d > 0 && self.ms > 9223372036854775807 - d {
+        return None
+    }
+    if d < 0 && self.ms < -9223372036854775808 - d {
+        return None
+    }
+    return Some(Instant { ms: self.ms + d })
+}
+
+@doc("Shifts an instant backward by delta, returning None on Int64 overflow.")
+pub fn checkedSub(self: Instant, delta: Duration) -> Option<Instant>
+    ensures delta.asMillis() == 0 implies result == Some(self)
+{
+    let d = delta.asMillis()
+    if d < 0 && self.ms > 9223372036854775807 + d {
+        return None
+    }
+    if d > 0 && self.ms < -9223372036854775808 + d {
+        return None
+    }
+    return Some(Instant { ms: self.ms - d })
+}
+
+@doc("Returns the signed duration from earlier to self, or None on Int64 overflow.")
+pub fn checkedDiff(self: Instant, earlier: Instant) -> Option<Duration>
+    ensures self.ms == earlier.ms implies match result {
+        Some(d) => d.asMillis() == 0,
+        None => false,
+    }
+{
+    if earlier.ms < 0 && self.ms > 9223372036854775807 + earlier.ms {
+        return None
+    }
+    if earlier.ms > 0 && self.ms < -9223372036854775808 + earlier.ms {
+        return None
+    }
+    return Some(Duration.fromMillis(self.ms - earlier.ms))
+}
+
+@doc("Reports whether self is strictly earlier than other.")
+pub fn isBefore(self: Instant, other: Instant) -> Bool
+    ensures result == (self.ms < other.ms)
+{
+    return self.ms < other.ms
+}
+
+@doc("Reports whether self is strictly later than other.")
+pub fn isAfter(self: Instant, other: Instant) -> Bool
+    ensures result == (self.ms > other.ms)
+{
+    return self.ms > other.ms
+}
+
+@doc("Compares two instants, returning -1, 0, or 1.")
+pub fn cmp(self: Instant, other: Instant) -> Int32
+    ensures self.ms < other.ms implies result == -1
+    ensures self.ms == other.ms implies result == 0
+    ensures self.ms > other.ms implies result == 1
+{
+    if self.ms < other.ms {
+        return -1
+    }
+    if self.ms > other.ms {
+        return 1
+    }
+    return 0
+}

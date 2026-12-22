@@ -1,4 +1,4 @@
-@doc("Verified total integer math utilities.")
+@doc("Verified total integer and floating-point math utilities.")
 module std.math
 
 @doc("Returns the smaller of two 32-bit signed integers.")
@@ -99,4 +99,424 @@ pub fn absInt64(x: Int64) -> Int64
         return -x
     }
     return x
+}
+
+@doc("Returns -1, 0, or 1 representing the sign of a 32-bit signed integer.")
+pub fn signInt32(x: Int32) -> Int32
+    ensures x < 0 implies result == -1
+    ensures x == 0 implies result == 0
+    ensures x > 0 implies result == 1
+{
+    if x < 0 {
+        return -1
+    }
+    if x > 0 {
+        return 1
+    }
+    return 0
+}
+
+@doc("Returns -1, 0, or 1 representing the sign of a 64-bit signed integer.")
+pub fn signInt64(x: Int64) -> Int64
+    ensures x < 0 implies result == -1
+    ensures x == 0 implies result == 0
+    ensures x > 0 implies result == 1
+{
+    if x < 0 {
+        return -1
+    }
+    if x > 0 {
+        return 1
+    }
+    return 0
+}
+
+@doc("Returns the exact non-negative distance between two 32-bit signed integers as Int64.")
+pub fn absDiffInt32(a: Int32, b: Int32) -> Int64
+    ensures result >= 0 && result <= 4294967295
+    ensures result == Int64.fromInt32(a) - Int64.fromInt32(b) || result == Int64.fromInt32(b) - Int64.fromInt32(
+        a,
+    )
+{
+    let a64 = Int64.fromInt32(a)
+    let b64 = Int64.fromInt32(b)
+    if a64 >= b64 {
+        return a64 - b64
+    }
+    return b64 - a64
+}
+
+@doc("Returns the non-negative distance between two 64-bit signed integers, or None on Int64 overflow.")
+pub fn checkedAbsDiffInt64(a: Int64, b: Int64) -> Option<Int64>
+    ensures match result {
+        Some(d) => d >= 0,
+        None => true,
+    }
+    ensures a == b implies result == Some(0)
+{
+    if a >= b {
+        if b < 0 && a > 9223372036854775807 + b {
+            return None
+        }
+        return Some(a - b)
+    }
+    if a < 0 && b > 9223372036854775807 + a {
+        return None
+    }
+    return Some(b - a)
+}
+
+@doc("Computes a + b in Int32, returning None on overflow.")
+pub fn checkedAddInt32(a: Int32, b: Int32) -> Option<Int32>
+    ensures match result {
+        Some(s) => Int64.fromInt32(s) == Int64.fromInt32(a) + Int64.fromInt32(b),
+        None => Int64.fromInt32(a) + Int64.fromInt32(b) < -2147483648 || Int64.fromInt32(a) + Int64.fromInt32(
+            b,
+        ) > 2147483647,
+    }
+{
+    if b > 0 && a > 2147483647 - b {
+        return None
+    }
+    if b < 0 && a < -2147483648 - b {
+        return None
+    }
+    return Some(a + b)
+}
+
+@doc("Computes a - b in Int32, returning None on overflow.")
+pub fn checkedSubInt32(a: Int32, b: Int32) -> Option<Int32>
+    ensures match result {
+        Some(d) => Int64.fromInt32(d) == Int64.fromInt32(a) - Int64.fromInt32(b),
+        None => Int64.fromInt32(a) - Int64.fromInt32(b) < -2147483648 || Int64.fromInt32(a) - Int64.fromInt32(
+            b,
+        ) > 2147483647,
+    }
+{
+    if b < 0 && a > 2147483647 + b {
+        return None
+    }
+    if b > 0 && a < -2147483648 + b {
+        return None
+    }
+    return Some(a - b)
+}
+
+@doc("Computes a * b in Int32, returning None on overflow.")
+pub fn checkedMulInt32(a: Int32, b: Int32) -> Option<Int32>
+    ensures match result {
+        Some(p) => Int64.fromInt32(p) == Int64.fromInt32(a) * Int64.fromInt32(b),
+        None => Int64.fromInt32(a) * Int64.fromInt32(b) < -2147483648 || Int64.fromInt32(a) * Int64.fromInt32(
+            b,
+        ) > 2147483647,
+    }
+{
+    let prod = Int64.fromInt32(a) * Int64.fromInt32(b)
+    return Int32.tryFrom(prod)
+}
+
+@doc("Computes a + b in Int64, returning None on overflow.")
+pub fn checkedAddInt64(a: Int64, b: Int64) -> Option<Int64>
+    ensures b == 0 implies result == Some(a)
+    ensures a == 0 implies result == Some(b)
+    ensures (a >= 0 && b >= 0) implies match result {
+        Some(s) => s >= a && s >= b,
+        None => true,
+    }
+{
+    if b > 0 && a > 9223372036854775807 - b {
+        return None
+    }
+    if b < 0 && a < -9223372036854775808 - b {
+        return None
+    }
+    return Some(a + b)
+}
+
+@doc("Computes a - b in Int64, returning None on overflow.")
+pub fn checkedSubInt64(a: Int64, b: Int64) -> Option<Int64>
+    ensures b == 0 implies result == Some(a)
+    ensures a == b implies result == Some(0)
+{
+    if b < 0 && a > 9223372036854775807 + b {
+        return None
+    }
+    if b > 0 && a < -9223372036854775808 + b {
+        return None
+    }
+    return Some(a - b)
+}
+
+@doc("Computes a * b in Int64, returning None on overflow.")
+pub fn checkedMulInt64(a: Int64, b: Int64) -> Option<Int64>
+    ensures (a == 0 || b == 0) implies result == Some(0)
+    ensures a == 1 implies result == Some(b)
+    ensures b == 1 implies result == Some(a)
+{
+    if a == 0 || b == 0 {
+        return Some(0)
+    }
+    if a == 1 {
+        return Some(b)
+    }
+    if b == 1 {
+        return Some(a)
+    }
+    if a == -1 {
+        if b == -9223372036854775808 {
+            return None
+        }
+        return Some(-b)
+    }
+    if b == -1 {
+        if a == -9223372036854775808 {
+            return None
+        }
+        return Some(-a)
+    }
+    if a > 0 {
+        if b > 0 {
+            if a > 9223372036854775807 / b {
+                return None
+            }
+        } else {
+            if b < -9223372036854775808 / a {
+                return None
+            }
+        }
+    } else {
+        if b > 0 {
+            if a < -9223372036854775808 / b {
+                return None
+            }
+        } else {
+            if a < 9223372036854775807 / b {
+                return None
+            }
+        }
+    }
+    return Some(a * b)
+}
+
+@doc("Computes the Euclidean quotient of two 32-bit signed integers.")
+pub fn divEuclidInt32(a: Int32, b: Int32) -> Int32
+    requires b != 0 && !(a == -2147483648 && b == -1)
+    ensures a >= 0 implies result == a / b
+{
+    let q = a / b
+    let r = a % b
+    if r < 0 {
+        if b > 0 {
+            return q - 1
+        }
+        return q + 1
+    }
+    return q
+}
+
+@doc("Computes the non-negative Euclidean remainder of two 32-bit signed integers.")
+pub fn remEuclidInt32(a: Int32, b: Int32) -> Int32
+    requires b != 0 && !(a == -2147483648 && b == -1)
+    ensures result >= 0
+    ensures b > 0 implies result < b
+    ensures (b < 0 && b > -2147483648) implies result < -b
+{
+    let r = a % b
+    if r < 0 {
+        if b > 0 {
+            return r + b
+        }
+        return r - b
+    }
+    return r
+}
+
+@doc("Computes the Euclidean quotient of two 64-bit signed integers.")
+pub fn divEuclidInt64(a: Int64, b: Int64) -> Int64
+    requires b != 0 && !(a == -9223372036854775808 && b == -1)
+    ensures a >= 0 implies result == a / b
+{
+    let q = a / b
+    let r = a % b
+    if r < 0 {
+        if b > 0 {
+            return q - 1
+        }
+        return q + 1
+    }
+    return q
+}
+
+@doc("Computes the non-negative Euclidean remainder of two 64-bit signed integers.")
+pub fn remEuclidInt64(a: Int64, b: Int64) -> Int64
+    requires b != 0 && !(a == -9223372036854775808 && b == -1)
+    ensures result >= 0
+    ensures b > 0 implies result < b
+    ensures (b < 0 && b > -9223372036854775808) implies result < -b
+{
+    let r = a % b
+    if r < 0 {
+        if b > 0 {
+            return r + b
+        }
+        return r - b
+    }
+    return r
+}
+
+@doc("Computes the non-negative greatest common divisor of two 32-bit signed integers above Int32 minimum.")
+pub fn gcdInt32(a: Int32, b: Int32) -> Int32
+    requires a > -2147483648 && b > -2147483648
+    ensures result >= 0
+    ensures (a == 0 && b == 0) implies result == 0
+{
+    let mut x = absInt32(a)
+    let mut y = absInt32(b)
+    while y != 0
+        invariant x >= 0 && y >= 0
+        invariant (a == 0 && b == 0) implies (x == 0 && y == 0)
+        decreases y
+    {
+        let next = x % y
+        x = y
+        y = next
+    }
+    return x
+}
+
+@doc("Computes the non-negative greatest common divisor of two 64-bit signed integers above Int64 minimum.")
+pub fn gcdInt64(a: Int64, b: Int64) -> Int64
+    requires a > -9223372036854775808 && b > -9223372036854775808
+    ensures result >= 0
+    ensures (a == 0 && b == 0) implies result == 0
+{
+    let mut x = absInt64(a)
+    let mut y = absInt64(b)
+    while y != 0
+        invariant x >= 0 && y >= 0
+        invariant (a == 0 && b == 0) implies (x == 0 && y == 0)
+        decreases y
+    {
+        let next = x % y
+        x = y
+        y = next
+    }
+    return x
+}
+
+@doc("Computes base raised to exp in Int64 using binary exponentiation, returning None on overflow.")
+pub fn checkedPowInt64(base: Int64, exp: Int32) -> Option<Int64>
+    requires exp >= 0
+    ensures exp == 0 implies result == Some(1)
+{
+    if exp == 0 {
+        return Some(1)
+    }
+    let mut acc: Int64 = 1
+    let mut cur: Int64 = base
+    let mut e: Int32 = exp
+    while e > 0
+        invariant e >= 0
+        decreases e
+    {
+        if e % 2 == 1 {
+            match checkedMulInt64(a: acc, b: cur) {
+                Some(nextAcc) => {
+                    acc = nextAcc
+                },
+                None => {
+                    return None
+                },
+            }
+        }
+        e = e / 2
+        if e > 0 {
+            match checkedMulInt64(a: cur, b: cur) {
+                Some(nextCur) => {
+                    cur = nextCur
+                },
+                None => {
+                    return None
+                },
+            }
+        }
+    }
+    return Some(acc)
+}
+
+@doc("Returns the IEEE 754 absolute value of a Float64, normalizing -0.0 to +0.0 and preserving NaN.")
+pub fn absFloat64(x: Float64) -> Float64
+    ensures x.isNaN() implies result.isNaN()
+    ensures !x.isNaN() implies result >= 0.0
+{
+    if x.isNaN() {
+        return Float64.fromBits(9221120237041090560)
+    }
+    if x == 0.0 {
+        return 0.0
+    }
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+@doc("Returns the IEEE 754-2019 NaN-propagating minimum of two Float64 values with -0.0 ordered below +0.0.")
+pub fn minFloat64(a: Float64, b: Float64) -> Float64
+    ensures (a.isNaN() || b.isNaN()) implies result.isNaN()
+    ensures (!a.isNaN() && !b.isNaN()) implies (result <= a && result <= b)
+    ensures (!a.isNaN() && !b.isNaN()) implies (result == a || result == b)
+{
+    if a.isNaN() || b.isNaN() {
+        return Float64.fromBits(9221120237041090560)
+    }
+    if a < b {
+        return a
+    }
+    if b < a {
+        return b
+    }
+    if a == 0.0 && b == 0.0 {
+        if a.toBits() < 0 {
+            return a
+        }
+        return b
+    }
+    return a
+}
+
+@doc("Returns the IEEE 754-2019 NaN-propagating maximum of two Float64 values with +0.0 ordered above -0.0.")
+pub fn maxFloat64(a: Float64, b: Float64) -> Float64
+    ensures (a.isNaN() || b.isNaN()) implies result.isNaN()
+    ensures (!a.isNaN() && !b.isNaN()) implies (result >= a && result >= b)
+    ensures (!a.isNaN() && !b.isNaN()) implies (result == a || result == b)
+{
+    if a.isNaN() || b.isNaN() {
+        return Float64.fromBits(9221120237041090560)
+    }
+    if a > b {
+        return a
+    }
+    if b > a {
+        return b
+    }
+    if a == 0.0 && b == 0.0 {
+        if a.toBits() < 0 {
+            return b
+        }
+        return a
+    }
+    return a
+}
+
+@doc("Clamps a Float64 into the inclusive interval [lo, hi], propagating NaN from x.")
+pub fn clampFloat64(x: Float64, lo: Float64, hi: Float64) -> Float64
+    requires !lo.isNaN() && !hi.isNaN() && lo <= hi
+    ensures x.isNaN() implies result.isNaN()
+    ensures !x.isNaN() implies (result >= lo && result <= hi)
+{
+    if x.isNaN() {
+        return Float64.fromBits(9221120237041090560)
+    }
+    return minFloat64(a: maxFloat64(a: x, b: lo), b: hi)
 }

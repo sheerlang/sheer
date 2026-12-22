@@ -6,10 +6,9 @@ file = "std/collections.sheer"
 verify_level = "no_obligations"
 rationale = "Reserved pure standard collections namespace placeholder with no declarations."
 
-[modules."std.encoding"]
-file = "std/encoding.sheer"
-verify_level = "no_obligations"
-rationale = "Reserved pure standard encoding namespace placeholder with no declarations."
+[modules."std.encoding.binary"]
+file = "std/encoding/binary.sheer"
+verify_level = "l2_proved"
 
 [modules."std.math"]
 file = "std/math.sheer"
@@ -45,6 +44,10 @@ file = "std/random.sheer"
 verify_level = "l2_runtime_checked"
 rationale = "Root effect Random is backed by closed Host ABI v1 runtime bindings with runtime-checked postconditions."
 
+[modules."std.testing"]
+file = "std/testing.sheer"
+verify_level = "l2_proved"
+
 [modules."std.text"]
 file = "std/text.sheer"
 verify_level = "no_obligations"
@@ -54,3 +57,11 @@ rationale = "Reserved pure standard text utilities namespace placeholder with no
 file = "std/time/clock.sheer"
 verify_level = "l2_runtime_checked"
 rationale = "Root effect Clock is backed by closed Host ABI v1 runtime bindings."
+
+[modules."std.time.duration"]
+file = "std/time/duration.sheer"
+verify_level = "l2_proved"
+
+[modules."std.time.instant"]
+file = "std/time/instant.sheer"
+verify_level = "l2_proved"
