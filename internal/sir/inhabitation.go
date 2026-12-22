@@ -265,7 +265,7 @@ func (r *resolver) checkInductiveInhabitation(cycleReported map[*TypeDeclInfo]bo
 	// 1. Collect all nominal declarations in deterministic module / declaration order.
 	var allDecls []*TypeDeclInfo
 	declIdx := make(map[*TypeDeclInfo]int)
-	for _, mod := range r.prog.Modules {
+	for _, mod := range r.prog.allModules() {
 		if mod == nil {
 			continue
 		}
@@ -485,7 +485,7 @@ func (r *resolver) checkInductiveInhabitation(cycleReported map[*TypeDeclInfo]bo
 		}
 	}
 
-	for _, mod := range r.prog.Modules {
+	for _, mod := range r.prog.allModules() {
 		if mod == nil {
 			continue
 		}

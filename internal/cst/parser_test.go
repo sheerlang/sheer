@@ -1313,3 +1313,158 @@ type T(Empty) where Empty {} == value
 		}
 	})
 }
+
+func TestParseBodylessImplAndAssocFn(t *testing.T) {
+	t.Run("bodyless_impl_method_and_roundtrip", func(t *testing.T) {
+		src := `module std.net.http
+
+pub struct HttpRequest {
+    pub path: String,
+}
+
+pub struct HttpResponse {
+    pub status: Int32,
+}
+
+pub struct HttpServer {}
+
+pub fn HttpServer.default() -> HttpServer
+
+pub effect Http {
+    fn listen<effects E>(addr: String, handler: fn(HttpRequest) -> HttpResponse effects { suspends, E }) -> Result<Unit, String>
+        effects { suspends, E }
+}
+
+impl Http for HttpServer
+    effects { Net }
+{
+    fn listen<effects E>(self, addr: String, handler: fn(HttpRequest) -> HttpResponse effects { suspends, E }) -> Result<Unit, String>
+        effects { Net, suspends, E }
+}
+`
+		file, diags := Parse("http.sheer", src)
+		if len(diags) != 0 {
+			t.Fatalf("expected 0 diagnostics, got:\n%s", formatDiags(diags))
+		}
+		if len(file.Decls) != 6 {
+			t.Fatalf("expected 6 decls, got %d", len(file.Decls))
+		}
+
+		assocFn, ok := file.Decls[3].(*FnDecl)
+		if !ok || assocFn.ReceiverType != "HttpServer" || assocFn.Name != "default" {
+			t.Fatalf("expected HttpServer.default FnDecl, got %#v", file.Decls[3])
+		}
+		if assocFn.Body != nil {
+			t.Fatalf("expected nil body on HttpServer.default, got %#v", assocFn.Body)
+		}
+
+		implDecl, ok := file.Decls[5].(*ImplDecl)
+		if !ok || len(implDecl.Methods) != 1 {
+			t.Fatalf("expected ImplDecl with 1 method, got %#v", file.Decls[5])
+		}
+		if implDecl.Methods[0].Body != nil {
+			t.Fatalf("expected nil body on impl Http for HttpServer.listen, got %#v", implDecl.Methods[0].Body)
+		}
+
+		out1, fmtDiags1 := FormatSource("http.sheer", src)
+		if len(fmtDiags1) != 0 {
+			t.Fatalf("FormatSource failed: %s", formatDiags(fmtDiags1))
+		}
+		if out1 != src {
+			t.Fatalf("FormatSource mismatch:\n--- got ---\n%s\n--- want ---\n%s", out1, src)
+		}
+		out2, fmtDiags2 := FormatSource("http_fmt.sheer", out1)
+		if len(fmtDiags2) != 0 || out2 != out1 {
+			t.Fatalf("FormatSource not idempotent")
+		}
+	})
+
+	t.Run("bodyless_assoc_fn_at_eof", func(t *testing.T) {
+		src := `module t
+
+pub struct HttpServer {}
+
+pub fn HttpServer.default() -> HttpServer
+`
+		file, diags := Parse("eof.sheer", src)
+		if len(diags) != 0 {
+			t.Fatalf("expected 0 diagnostics, got:\n%s", formatDiags(diags))
+		}
+		fn := file.Decls[1].(*FnDecl)
+		if fn.Body != nil {
+			t.Fatalf("expected nil body, got %#v", fn.Body)
+		}
+		out1, d1 := FormatSource("eof.sheer", src)
+		if len(d1) != 0 || out1 != src {
+			t.Fatalf("FormatSource failed or mismatched: diags=%v\n%s", d1, out1)
+		}
+	})
+
+	t.Run("rejected_bodyless_forms", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			src  string
+		}{
+			{
+				name: "plain_top_level_fn_bodyless",
+				src: `module t
+
+pub fn foo() -> Int32
+`,
+			},
+			{
+				name: "plain_top_level_fn_bodyless_before_next_decl",
+				src: `module t
+
+pub fn foo() -> Int32
+
+pub fn bar() -> Int32 {
+    return 1
+}
+`,
+			},
+			{
+				name: "actor_method_bodyless",
+				src: `module t
+
+actor Counter() {
+    state n: Int32 = 0
+
+    pub fn get(self) -> Int32
+}
+`,
+			},
+			{
+				name: "same_line_garbage_after_bodyless_impl_method",
+				src: `module t
+
+impl I for T {
+    fn foo(self) -> Int32 = 1
+}
+`,
+			},
+			{
+				name: "same_line_garbage_after_bodyless_assoc_fn",
+				src: `module t
+
+pub fn T.default() -> T = 1
+`,
+			},
+			{
+				name: "same_line_second_decl_after_bodyless_assoc_fn",
+				src: `module t
+
+pub fn T.default() -> T pub fn bar() {}
+`,
+			},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, diags := Parse(tc.name+".sheer", tc.src)
+				if !hasDiagCode(diags, "SHR-PARSE-SYNTAX-001") {
+					t.Fatalf("expected SHR-PARSE-SYNTAX-001 for %s, got:\n%s", tc.name, formatDiags(diags))
+				}
+			})
+		}
+	})
+}

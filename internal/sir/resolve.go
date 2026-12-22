@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
 
 // FileInput describes a single Sheer source file submitted to ResolveProgram.
@@ -22,6 +23,7 @@ type FileInput struct {
 	Layer           string            // optional layer name override if PackageManifest == nil ("" = unlayered)
 	IsTestFile      bool              // auto-detected via IsTestFilePath(RelPath) if false
 	IsExternal      bool              // true for external dependency packages
+	embeddedStd     bool              // unexported: true ONLY for compiler-embedded std/*.sheer.src
 }
 
 // ResolveProgram executes deterministic multi-pass name, layer, signature, and
@@ -86,20 +88,45 @@ func ResolveProgramWithOptions(manifest *Manifest, inputs []*FileInput, opts Che
 		}, "SHR-MANIFEST-DEP", "`[overrides]` is forbidden in --as-dependency mode")
 	}
 
-	// Seed built-in std.* modules and standard impls.
-	for _, stdMod := range BuiltinStdModules() {
-		stdMod.program = prog
-		prog.moduleByPath[stdMod.Path] = stdMod
+	// L12: Force-clear embeddedStd on all caller-supplied inputs and reject any
+	// non-embedded input claiming Package == "std".
+	sanitizedInputs := make([]*FileInput, 0, len(inputs))
+	for _, in := range inputs {
+		if in == nil {
+			continue
+		}
+		cp := *in
+		cp.embeddedStd = false
+		if cp.Package == "std" {
+			displayPath := normalizeGlobPath(cp.DisplayPath)
+			if displayPath == "" {
+				displayPath = normalizeGlobPath(cp.RelPath)
+			}
+			span := cst.Span{Start: cst.Pos{Line: 1, Column: 1}, End: cst.Pos{Line: 1, Column: 1}}
+			if cp.File != nil && cp.File.Module != nil {
+				span = cp.File.Module.Span
+			}
+			r.errorf(displayPath, span, "SHR-RES-STD-RESERVED",
+				"package name \"std\" is reserved for compiler-embedded standard library")
+			continue
+		}
+		sanitizedInputs = append(sanitizedInputs, &cp)
 	}
-	for _, implRec := range BuiltinImpls() {
-		prog.Impls = append(prog.Impls, implRec)
-		if implRec.Target != nil && implRec.ForType != nil {
-			r.seenImplRecords = append(r.seenImplRecords, implRec)
+	for _, ext := range opts.ExternalInputs {
+		if ext != nil {
+			ext.embeddedStd = false
 		}
 	}
 
+	// Prepend fresh-CST embedded std.* files before user and external inputs (L13).
+	stdInputs, stdDiags := embeddedStdFileInputs()
+	prog.Diagnostics = append(prog.Diagnostics, stdDiags...)
+	allInputs := make([]*FileInput, 0, len(stdInputs)+len(sanitizedInputs))
+	allInputs = append(allInputs, stdInputs...)
+	allInputs = append(allInputs, sanitizedInputs...)
+
 	// Pass 1: Parse / Lint CST & Register Modules.
-	r.pass1RegisterModules(inputs)
+	r.pass1RegisterModules(allInputs)
 
 	// Pass 2: Collect Top-Level Declarations, Methods, Associated Fns & Layer Rules.
 	r.pass2CollectDecls()
@@ -611,7 +638,7 @@ func newTransientResolver(p *Program) *resolver {
 		memberSeen:    make(map[*Module]map[string]map[string]bool),
 		fnDeclsByMod:  make(map[*Module][]*resolvedFnBinding),
 	}
-	for _, mod := range p.Modules {
+	for _, mod := range p.allModules() {
 		if mod == nil {
 			continue
 		}
@@ -823,6 +850,26 @@ func (r *resolver) pass1RegisterModules(inputs []*FileInput) {
 		}
 
 		modPath := strings.Join(file.Module.Path, ".")
+		if in.embeddedStd {
+			if existing, dup := r.prog.moduleByPath[modPath]; dup {
+				r.errorf(displayPath, file.Module.Span, "SHR-RES-DUP-MOD",
+					"duplicate module path %q (already defined in %q)", modPath, existing.FilePath)
+				continue
+			}
+			mod := NewModule(modPath, "std", displayPath, "")
+			mod.SourceRelPath = relPath
+			mod.PublicBoundary = false
+			mod.IsTestFile = false
+			mod.IsExternal = false
+			mod.File = file
+			mod.origin = OriginEmbeddedStd
+			mod.program = r.prog
+
+			r.prog.moduleByPath[modPath] = mod
+			r.prog.StdModules = append(r.prog.StdModules, mod)
+			continue
+		}
+
 		if modPath == "std" || strings.HasPrefix(modPath, "std.") {
 			r.errorf(displayPath, file.Module.Span, "SHR-RES-STD-RESERVED",
 				"module path %q is reserved for the standard library", modPath)
@@ -966,12 +1013,20 @@ func (r *resolver) pass1RegisterModules(inputs []*FileInput) {
 		mod.Manifest = pkgManifest
 		mod.DepAliases = depAliases
 		mod.File = file
+		if in.IsExternal {
+			mod.origin = OriginExternalDep
+		} else {
+			mod.origin = OriginUserRoot
+		}
 		mod.program = r.prog
 
 		r.prog.moduleByPath[modPath] = mod
 		r.prog.Modules = append(r.prog.Modules, mod)
 	}
 
+	slices.SortFunc(r.prog.StdModules, func(a, b *Module) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
 	slices.SortFunc(r.prog.Modules, func(a, b *Module) int {
 		return cmp.Compare(a.Path, b.Path)
 	})
@@ -982,7 +1037,7 @@ func (r *resolver) pass1RegisterModules(inputs []*FileInput) {
 // -----------------------------------------------------------------------------
 
 func (r *resolver) pass2CollectDecls() {
-	for _, mod := range r.prog.Modules {
+	for _, mod := range r.prog.allModules() {
 		if mod == nil || mod.File == nil {
 			continue
 		}
@@ -1278,7 +1333,7 @@ type importRequest struct {
 }
 
 func (r *resolver) pass3ResolveImports() {
-	for _, mod := range r.prog.Modules {
+	for _, mod := range r.prog.allModules() {
 		if mod == nil || mod.File == nil {
 			continue
 		}
@@ -1430,7 +1485,7 @@ func (r *resolver) hasLocalTopSymbol(mod *Module, name string) bool {
 func (r *resolver) pass4ResolveSignatures() {
 	// Sub-pass 4a: Register type parameter lists on all nominal type declarations first
 	// so forward references across declarations and modules know exact generic arities.
-	for _, mod := range r.prog.Modules {
+	for _, mod := range r.prog.allModules() {
 		if mod == nil || mod.File == nil {
 			continue
 		}
@@ -1466,7 +1521,7 @@ func (r *resolver) pass4ResolveSignatures() {
 	}
 
 	// Sub-pass 4a-bounds: Resolve type parameter bounds on all nominal type declarations.
-	for _, mod := range r.prog.Modules {
+	for _, mod := range r.prog.allModules() {
 		if mod == nil || mod.File == nil {
 			continue
 		}
@@ -1497,7 +1552,7 @@ func (r *resolver) pass4ResolveSignatures() {
 	}
 
 	// Sub-pass 4b: Resolve all declaration bodies and function/method signatures.
-	for _, mod := range r.prog.Modules {
+	for _, mod := range r.prog.allModules() {
 		if mod == nil || mod.File == nil {
 			continue
 		}
@@ -1814,6 +1869,18 @@ func (r *resolver) resolveEffectOpSig(mod *Module, eff *TypeDeclInfo, op *cst.Fn
 		}
 	}
 
+	var hostOp stdembed.HostOpID
+	if mod.IsEmbeddedStd() && stdembed.IsRootEffectModule(mod.Path, eff.Name) {
+		entry, ok := stdembed.LookupEffectHostOp(mod.Path, eff.Name, op.Name)
+		if !ok {
+			r.errorf(mod.FilePath, op.Span, "SHR-HOST-ABI-UNKNOWN",
+				"root effect operation `%s.%s` in embedded std module %q is not registered in closed Host ABI v1",
+				eff.Name, op.Name, mod.Path)
+		} else {
+			hostOp = entry.ID
+		}
+	}
+
 	return &FnSig{
 		Module:       mod.Path,
 		ReceiverType: eff.Name,
@@ -1824,6 +1891,7 @@ func (r *resolver) resolveEffectOpSig(mod *Module, eff *TypeDeclInfo, op *cst.Fn
 		Effects:      effRow,
 		Pub:          eff.Pub,
 		IsIdempotent: hasAttr(op.Attrs, "idempotent"),
+		HostOp:       hostOp,
 		Decl:         op,
 	}
 }
@@ -2059,6 +2127,26 @@ func (r *resolver) resolveTopOrMemberFnSig(mod *Module, fb *resolvedFnBinding) {
 	sig.Return = ret
 
 	sig.Effects = r.resolveEffectClause(mod, tpMap, fn.Effects, params)
+
+	if fn.Body == nil {
+		if !mod.IsEmbeddedStd() {
+			r.errorf(mod.FilePath, fn.Span, "SHR-HOST-BODY-REQUIRED",
+				"bodyless declarations are restricted to compiler-embedded std modules")
+		} else if fb.owner != nil && !sig.HasSelf {
+			entry, ok := stdembed.LookupAssocHostOp(mod.Path, fb.owner.Name, sig.Name)
+			if !ok {
+				r.errorf(mod.FilePath, fn.Span, "SHR-HOST-ABI-UNKNOWN",
+					"bodyless associated function `%s.%s` in embedded std module %q is not registered in closed Host ABI v1",
+					fb.owner.Name, sig.Name, mod.Path)
+			} else {
+				sig.HostOp = entry.ID
+			}
+		} else {
+			r.errorf(mod.FilePath, fn.Span, "SHR-HOST-ABI-UNKNOWN",
+				"bodyless declaration `%s` in embedded std module %q is not registered in closed Host ABI v1",
+				sig.Name, mod.Path)
+		}
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -2407,7 +2495,7 @@ func (r *resolver) resolveEffectClause(mod *Module, tpMap map[string]*TypeParamI
 // -----------------------------------------------------------------------------
 
 func (r *resolver) pass5ResolveImpls() {
-	for _, mod := range r.prog.Modules {
+	for _, mod := range r.prog.allModules() {
 		if mod == nil || mod.File == nil {
 			continue
 		}
@@ -2417,6 +2505,54 @@ func (r *resolver) pass5ResolveImpls() {
 				continue
 			}
 			r.resolveImplDecl(mod, impDecl)
+		}
+	}
+
+	// Verify closed Host ABI v1 reverse completeness: every registered HostOpID
+	// (1..18) must be bound to an exact declaration in prog.StdModules.
+	boundOps := make(map[stdembed.HostOpID]bool, len(stdembed.AllHostABIOps()))
+	for _, mod := range r.prog.StdModules {
+		if mod == nil {
+			continue
+		}
+		for _, fnName := range mod.FnOrder {
+			if sig := mod.Fns[fnName]; sig != nil && sig.HostOp != stdembed.HostOpNone {
+				boundOps[sig.HostOp] = true
+			}
+		}
+		for _, typeName := range mod.TypeOrder {
+			td := mod.Types[typeName]
+			if td == nil {
+				continue
+			}
+			for _, op := range td.Ops {
+				if op != nil && op.HostOp != stdembed.HostOpNone {
+					boundOps[op.HostOp] = true
+				}
+			}
+			for _, meth := range td.Methods {
+				if meth != nil && meth.HostOp != stdembed.HostOpNone {
+					boundOps[meth.HostOp] = true
+				}
+			}
+		}
+		for _, rec := range mod.Impls {
+			if rec == nil {
+				continue
+			}
+			for _, meth := range rec.Methods {
+				if meth != nil && meth.HostOp != stdembed.HostOpNone {
+					boundOps[meth.HostOp] = true
+				}
+			}
+		}
+	}
+	for _, entry := range stdembed.AllHostABIOps() {
+		if !boundOps[entry.ID] {
+			r.errorf("<std:"+entry.Module+">", cst.Span{Start: cst.Pos{Line: 1, Column: 1}, End: cst.Pos{Line: 1, Column: 1}},
+				"SHR-HOST-ABI-UNKNOWN",
+				"closed Host ABI v1 operation %s (%s.%s.%s) is not bound by any embedded std declaration",
+				entry.ID.String(), entry.Module, entry.Owner, entry.OpName)
 		}
 	}
 }
@@ -2614,6 +2750,23 @@ func (r *resolver) resolveImplDecl(mod *Module, d *cst.ImplDecl) {
 
 		effRow := r.resolveEffectClause(mod, tpMap, m.Effects, nil)
 
+		var hostOp stdembed.HostOpID
+		if m.Body == nil {
+			if !mod.IsEmbeddedStd() {
+				r.errorf(mod.FilePath, m.Span, "SHR-HOST-BODY-REQUIRED",
+					"bodyless declarations are restricted to compiler-embedded std modules")
+			} else {
+				entry, ok := stdembed.LookupImplHostOp(mod.Path, targetNT.Name, forNT.Name, m.Name)
+				if !ok {
+					r.errorf(mod.FilePath, m.Span, "SHR-HOST-ABI-UNKNOWN",
+						"bodyless impl method `%s.%s` for `%s` in embedded std module %q is not registered in closed Host ABI v1",
+						targetNT.Name, m.Name, forNT.Name, mod.Path)
+				} else {
+					hostOp = entry.ID
+				}
+			}
+		}
+
 		mSig := &FnSig{
 			Module:       mod.Path,
 			ReceiverType: forNT.Name,
@@ -2626,6 +2779,7 @@ func (r *resolver) resolveImplDecl(mod *Module, d *cst.ImplDecl) {
 			Effects:      effRow,
 			IsExclusive:  isExcl,
 			IsIdempotent: hasAttr(m.Attrs, "idempotent"),
+			HostOp:       hostOp,
 			Decl:         m,
 		}
 		resolvedMethods = append(resolvedMethods, mSig)
@@ -3008,7 +3162,7 @@ func (r *resolver) checkValueTypeCycles() map[*TypeDeclInfo]bool {
 		state[td] = 2
 	}
 
-	for _, mod := range r.prog.Modules {
+	for _, mod := range r.prog.allModules() {
 		if mod == nil {
 			continue
 		}
@@ -3136,12 +3290,13 @@ type constCycleChecker struct {
 }
 
 func newConstCycleChecker(prog *Program) *constCycleChecker {
+	allMods := prog.allModules()
 	c := &constCycleChecker{
 		prog:       prog,
-		constDecls: make(map[*Module]map[string]*cst.ConstDecl, len(prog.Modules)),
-		typeDecls:  make(map[*Module]map[string]*cst.TypeDecl, len(prog.Modules)),
+		constDecls: make(map[*Module]map[string]*cst.ConstDecl, len(allMods)),
+		typeDecls:  make(map[*Module]map[string]*cst.TypeDecl, len(allMods)),
 	}
-	for _, mod := range prog.Modules {
+	for _, mod := range allMods {
 		if mod == nil {
 			continue
 		}
@@ -3236,7 +3391,7 @@ func checkConstCycles(prog *Program) {
 		state[node] = 2
 	}
 
-	for _, mod := range prog.Modules {
+	for _, mod := range prog.allModules() {
 		if mod == nil {
 			continue
 		}

@@ -1,0 +1,15 @@
+@doc("Standard random number and byte generation effect.")
+module std.random
+
+@doc("Generates random integers and byte sequences.")
+pub effect Random {
+    @doc("Returns a random 32-bit signed integer.")
+    fn nextInt32() -> Int32
+
+    @doc("Returns a random 64-bit signed integer.")
+    fn nextInt64() -> Int64
+
+    @doc("Returns a byte sequence of length bytes for bounded non-negative lengths.")
+    fn nextBytes(length: Int32) -> Bytes
+        ensures (length >= 0 && length <= 67108864) implies result.len() == length
+}

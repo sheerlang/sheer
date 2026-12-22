@@ -24,6 +24,7 @@ type fnParseMode int
 const (
 	fnModeTopLevel fnParseMode = iota
 	fnModeMethod
+	fnModeImplMethod
 	fnModeSigOnly
 )
 
@@ -1034,7 +1035,7 @@ func (p *parser) parseImplDecl(attrs []*Attr, pub bool, startSpan Span) *ImplDec
 		}
 
 		if p.cur().Kind == TokFn {
-			method := p.parseFnDecl(mAttrs, mPub, mStart, fnModeMethod)
+			method := p.parseFnDecl(mAttrs, mPub, mStart, fnModeImplMethod)
 			decl.Methods = append(decl.Methods, method)
 		} else {
 			p.errorf("SHR-PARSE-SYNTAX-001", p.cur().Span, "expected `fn` method inside `impl`, got %s", formatToken(p.cur()))
@@ -1213,7 +1214,7 @@ func (p *parser) parseFnDecl(attrs []*Attr, pub bool, startSpan Span, mode fnPar
 			nameTok = first
 			decl.Name = first.Literal
 			decl.Span = decl.Span.Merge(first.Span)
-			if mode == fnModeMethod || mode == fnModeSigOnly {
+			if mode == fnModeMethod || mode == fnModeImplMethod || mode == fnModeSigOnly {
 				p.checkForbiddenMemberName(first, "method")
 			}
 		}
@@ -1292,11 +1293,61 @@ doneClauses:
 		return decl
 	}
 
+	allowBodyless := mode == fnModeImplMethod || (mode == fnModeTopLevel && decl.ReceiverType != "")
+	if allowBodyless && p.peekNonNL(0).Kind != TokLBrace && p.canEndBodylessFn(mode) {
+		return decl
+	}
+
 	p.skipNewlines()
 	body := p.parseBlock()
 	decl.Body = body
 	decl.Span = mergeNodeSpan(decl.Span, body)
 	return decl
+}
+
+func isTopLevelDeclStart(tok Token) bool {
+	if tok.Kind == TokAttr || tok.Kind == TokFn {
+		return true
+	}
+	if tok.Kind != TokIdent {
+		return false
+	}
+	switch tok.Literal {
+	case "pub", "struct", "enum", "type", "const", "effect", "interface", "impl", "actor", "import", "module":
+		return true
+	default:
+		return false
+	}
+}
+
+func isImplMemberStart(tok Token) bool {
+	return tok.Kind == TokAttr || tok.Kind == TokFn || tok.IsContextual("pub")
+}
+
+func (p *parser) canEndBodylessFn(mode fnParseMode) bool {
+	cur := p.cur()
+	switch mode {
+	case fnModeImplMethod:
+		if cur.Kind == TokRBrace || cur.Kind == TokEOF {
+			return true
+		}
+		if cur.Kind == TokNewline {
+			next := p.peekNonNL(0)
+			return next.Kind == TokRBrace || next.Kind == TokEOF || isImplMemberStart(next)
+		}
+		return false
+	case fnModeTopLevel:
+		if cur.Kind == TokEOF {
+			return true
+		}
+		if cur.Kind == TokNewline {
+			next := p.peekNonNL(0)
+			return next.Kind == TokEOF || isTopLevelDeclStart(next)
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 // -----------------------------------------------------------------------------

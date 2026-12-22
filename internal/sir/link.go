@@ -3,7 +3,6 @@ package sir
 import (
 	"cmp"
 	"slices"
-	"strings"
 
 	"github.com/sheerlang/sheer/internal/cst"
 )
@@ -15,7 +14,8 @@ type LinkOptions struct {
 }
 
 // LinkedModules computes the deterministic least-fixed-point reachability closure
-// of non-std modules reachable from root-package modules (or opts.TargetRoots).
+// of modules (including reached embedded std.* modules per L10) reachable from
+// root-package modules (or opts.TargetRoots).
 // Shared by verifier, interpreter, and codegen so the verified set equals the linked set.
 func LinkedModules(prog *Program, opts LinkOptions) []*Module {
 	if prog == nil {
@@ -39,7 +39,7 @@ func LinkedModules(prog *Program, opts LinkOptions) []*Module {
 		}
 	} else {
 		for _, m := range prog.Modules {
-			if m == nil || m.IsExternal || m.Package == "std" {
+			if m == nil || m.IsExternal || m.IsEmbeddedStd() {
 				continue
 			}
 			if m.IsTestFile && !opts.IncludeTests {
@@ -51,6 +51,8 @@ func LinkedModules(prog *Program, opts LinkOptions) []*Module {
 
 	// 2. Least-fixed-point expansion: alternate draining the module worklist and
 	// activating all coherent ImplRecords whose Target & ForType modules are in R ∪ {"", std.*}.
+	// Embedded std impls (e.g. impl Http for HttpServer) are only activated once at least
+	// one of their target/forType std modules is actually reached (L10).
 	for {
 		for len(lc.worklist) > 0 {
 			m := lc.worklist[0]
@@ -70,6 +72,11 @@ func LinkedModules(prog *Program, opts LinkOptions) []*Module {
 				continue
 			}
 			if lc.inClosureOrStd(rec.Target.Module) && lc.inClosureOrStd(rec.ForType.Module) {
+				recMod := lc.prog.CanonicalModule(rec.Module)
+				if recMod != nil && recMod.IsEmbeddedStd() &&
+					!lc.reached[rec.Target.Module] && !lc.reached[rec.ForType.Module] {
+					continue
+				}
 				lc.visitImplRecord(rec)
 				if len(lc.worklist) > 0 {
 					added = true
@@ -97,19 +104,25 @@ type linkClosure struct {
 	visitedSigs  map[*FnSig]bool
 }
 
-func isStdOrBuiltinModPath(modPath string) bool {
-	return modPath == "" || modPath == "std" || strings.HasPrefix(modPath, "std.")
+func (lc *linkClosure) isBuiltinOrStdMod(modPath string) bool {
+	if modPath == "" {
+		return true
+	}
+	if m := lc.prog.CanonicalModule(modPath); m != nil && m.IsEmbeddedStd() {
+		return true
+	}
+	return false
 }
 
 func (lc *linkClosure) inClosureOrStd(modPath string) bool {
-	if isStdOrBuiltinModPath(modPath) {
+	if lc.isBuiltinOrStdMod(modPath) {
 		return true
 	}
 	return lc.reached[modPath]
 }
 
 func (lc *linkClosure) enqueueModPath(modPath string) {
-	if isStdOrBuiltinModPath(modPath) {
+	if modPath == "" {
 		return
 	}
 	target := lc.prog.CanonicalModule(modPath)
@@ -120,7 +133,7 @@ func (lc *linkClosure) enqueueModPath(modPath string) {
 }
 
 func (lc *linkClosure) enqueueMod(m *Module) {
-	if m == nil || m.Path == "" || m.Package == "std" || isStdOrBuiltinModPath(m.Path) {
+	if m == nil || m.Path == "" {
 		return
 	}
 	if m.IsTestFile && !lc.opts.IncludeTests {

@@ -1,0 +1,2 @@
+@doc("Reserved pure standard encoding namespace.")
+module std.encoding

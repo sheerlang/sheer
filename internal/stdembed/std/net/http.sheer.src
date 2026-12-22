@@ -1,0 +1,39 @@
+@doc("Standard HTTP server types and effect.")
+module std.net.http
+
+import std.os.net.{Net}
+
+@doc("Incoming HTTP request value.")
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub body: String,
+    pub headers: Map<String, String>,
+}
+
+@doc("Outgoing HTTP response value.")
+pub struct HttpResponse {
+    pub status: Int32,
+    pub contentType: String,
+    pub body: String,
+}
+
+@doc("Opaque standard HTTP server handle.")
+pub struct HttpServer {}
+
+@doc("Returns the default standard HTTP server handle.")
+pub fn HttpServer.default() -> HttpServer
+
+@doc("Serves incoming HTTP requests on a network address.")
+pub effect Http {
+    @doc("Binds addr and serves requests using handler.")
+    fn listen<effects E>(addr: String, handler: fn(HttpRequest) -> HttpResponse effects { suspends, E }) -> Result<Unit, String>
+        effects { suspends, E }
+}
+
+impl Http for HttpServer
+    effects { Net }
+{
+    fn listen<effects E>(self, addr: String, handler: fn(HttpRequest) -> HttpResponse effects { suspends, E }) -> Result<Unit, String>
+        effects { Net, suspends, E }
+}

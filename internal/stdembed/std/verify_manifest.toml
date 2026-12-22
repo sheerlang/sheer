@@ -1,0 +1,56 @@
+schema = "sheer.std-verify-manifest/v1"
+spec_version = "0.0.3"
+
+[modules."std.collections"]
+file = "std/collections.sheer"
+verify_level = "no_obligations"
+rationale = "Reserved pure standard collections namespace placeholder with no declarations."
+
+[modules."std.encoding"]
+file = "std/encoding.sheer"
+verify_level = "no_obligations"
+rationale = "Reserved pure standard encoding namespace placeholder with no declarations."
+
+[modules."std.math"]
+file = "std/math.sheer"
+verify_level = "l2_proved"
+
+[modules."std.net.http"]
+file = "std/net/http.sheer"
+verify_level = "l2_runtime_checked"
+rationale = "HttpServer.default and impl Http for HttpServer.listen are backed by closed Host ABI v1 runtime bindings."
+
+[modules."std.os.env"]
+file = "std/os/env.sheer"
+verify_level = "l2_runtime_checked"
+rationale = "Root effect Env is backed by closed Host ABI v1 runtime bindings."
+
+[modules."std.os.fs"]
+file = "std/os/fs.sheer"
+verify_level = "l2_runtime_checked"
+rationale = "Root effect Fs is backed by closed Host ABI v1 runtime bindings."
+
+[modules."std.os.io"]
+file = "std/os/io.sheer"
+verify_level = "l2_runtime_checked"
+rationale = "Root effect Stdio is backed by closed Host ABI v1 runtime bindings."
+
+[modules."std.os.net"]
+file = "std/os/net.sheer"
+verify_level = "l2_runtime_checked"
+rationale = "Root effect Net is backed by closed Host ABI v1 runtime bindings."
+
+[modules."std.random"]
+file = "std/random.sheer"
+verify_level = "l2_runtime_checked"
+rationale = "Root effect Random is backed by closed Host ABI v1 runtime bindings with runtime-checked postconditions."
+
+[modules."std.text"]
+file = "std/text.sheer"
+verify_level = "no_obligations"
+rationale = "Reserved pure standard text utilities namespace placeholder with no declarations."
+
+[modules."std.time.clock"]
+file = "std/time/clock.sheer"
+verify_level = "l2_runtime_checked"
+rationale = "Root effect Clock is backed by closed Host ABI v1 runtime bindings."

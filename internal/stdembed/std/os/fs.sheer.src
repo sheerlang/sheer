@@ -1,0 +1,25 @@
+@doc("Standard filesystem access effect.")
+module std.os.fs
+
+@doc("Reads, writes, and inspects files on the host filesystem.")
+pub effect Fs {
+    @doc("Reads a UTF-8 text file at path.")
+    fn readText(path: String) -> Result<String, String>
+        effects { suspends }
+
+    @doc("Writes UTF-8 text content to path.")
+    fn writeText(path: String, content: String) -> Result<Unit, String>
+        effects { suspends }
+
+    @doc("Reads raw bytes from path.")
+    fn readBytes(path: String) -> Result<Bytes, String>
+        effects { suspends }
+
+    @doc("Writes raw bytes content to path.")
+    fn writeBytes(path: String, content: Bytes) -> Result<Unit, String>
+        effects { suspends }
+
+    @doc("Reports whether a file or directory exists at path.")
+    fn exists(path: String) -> Result<Bool, String>
+        effects { suspends }
+}

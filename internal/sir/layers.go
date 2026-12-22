@@ -25,7 +25,7 @@ func checkProgramLayers(prog *Program) {
 	}
 
 	for _, mod := range prog.Modules {
-		if mod == nil || mod.IsTestFile || mod.Package == "std" {
+		if mod == nil || mod.IsTestFile || mod.IsEmbeddedStd() {
 			continue
 		}
 		m := mod.Manifest
@@ -397,7 +397,8 @@ func (lc *layerChecker) checkLayerModuleUse(mod *Module, rule *LayerRule, target
 		return
 	}
 	// Standard library modules: checked directly against allow_std ONLY (P1-1).
-	if targetModPath == "std" || strings.HasPrefix(targetModPath, "std.") {
+	targetMod := lc.prog.CanonicalModule(targetModPath)
+	if (targetMod != nil && targetMod.IsEmbeddedStd()) || targetModPath == "std" || strings.HasPrefix(targetModPath, "std.") {
 		if !MatchStdPattern(rule.AllowStd, targetModPath) {
 			lc.errorf(mod, span,
 				"layer `%s` cannot use standard library module `%s` (not permitted by `allow_std`)",
@@ -406,7 +407,6 @@ func (lc *layerChecker) checkLayerModuleUse(mod *Module, rule *LayerRule, target
 		return
 	}
 
-	targetMod := lc.prog.CanonicalModule(targetModPath)
 	if targetMod == nil {
 		return
 	}
@@ -582,8 +582,8 @@ func (lc *layerChecker) matchNamedEffect(mod *Module, patterns []string, effMod,
 		return true
 	}
 
-	isStd := effMod == "std" || strings.HasPrefix(effMod, "std.")
 	effModObj := lc.prog.CanonicalModule(effMod)
+	isStd := (effModObj != nil && effModObj.IsEmbeddedStd()) || effMod == "std" || strings.HasPrefix(effMod, "std.")
 	// Fail closed when effModObj is unknown rather than treating it as same-package (Opus P2-2).
 	isSamePkg := !isStd && effModObj != nil && effModObj.Package == mod.Package && effModObj.IsExternal == mod.IsExternal
 

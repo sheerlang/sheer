@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
 
 // -----------------------------------------------------------------------------
@@ -1333,6 +1334,15 @@ type ParamInfo struct {
 	Type    Type
 }
 
+// FileOrigin classifies the provenance of a resolved Module.
+type FileOrigin uint8
+
+const (
+	OriginUserRoot FileOrigin = iota
+	OriginExternalDep
+	OriginEmbeddedStd
+)
+
 // FnSig represents the resolved signature of a function, method, associated function,
 // actor method, impl method, effect operation, or interface method.
 type FnSig struct {
@@ -1350,6 +1360,7 @@ type FnSig struct {
 	IsExclusive  bool
 	IsIdempotent bool
 	IsBuiltin    bool
+	HostOp       stdembed.HostOpID
 	Decl         *cst.FnDecl
 }
 
@@ -1435,7 +1446,22 @@ type Module struct {
 	FnOrder        []string
 	ConstOrder     []string
 	UsesTargets    map[int]*NamedType
+	origin         FileOrigin
 	program        *Program
+}
+
+// Origin returns the provenance classification of m.
+func (m *Module) Origin() FileOrigin {
+	if m == nil {
+		return OriginUserRoot
+	}
+	return m.origin
+}
+
+// IsEmbeddedStd reports whether m was loaded from the compiler-embedded
+// standard library (internal/stdembed).
+func (m *Module) IsEmbeddedStd() bool {
+	return m != nil && m.origin == OriginEmbeddedStd
 }
 
 // NewModule initializes an empty Module with allocated symbol maps.
@@ -1642,7 +1668,8 @@ type PackageRecord struct {
 type Program struct {
 	Manifest         *Manifest
 	Packages         []*PackageRecord // deterministically sorted by CanonicalName
-	Modules          []*Module
+	StdModules       []*Module        // compiler-embedded std.* modules (sorted by Path)
+	Modules          []*Module        // user root & external dependency modules (sorted by Path)
 	moduleByPath     map[string]*Module
 	Impls            []*ImplRecord
 	ExprTypes        map[cst.Expr]Type
@@ -1692,6 +1719,18 @@ func (p *Program) CanonicalModule(canonicalModPath string) *Module {
 		return nil
 	}
 	return p.moduleByPath[canonicalModPath]
+}
+
+// allModules returns all embedded std modules followed by all user/external
+// modules in deterministic order.
+func (p *Program) allModules() []*Module {
+	if p == nil {
+		return nil
+	}
+	out := make([]*Module, 0, len(p.StdModules)+len(p.Modules))
+	out = append(out, p.StdModules...)
+	out = append(out, p.Modules...)
+	return out
 }
 
 // LookupUsesTarget resolves the named effect type referenced by a `uses(...)` atom.

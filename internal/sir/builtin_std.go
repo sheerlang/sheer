@@ -1,54 +1,78 @@
 package sir
 
-import "strings"
+import (
+	"cmp"
+	"slices"
+	"strings"
+	"sync"
 
-var knownStdModules = []string{
-	"std.collections",
-	"std.encoding",
-	"std.net.http",
-	"std.os.env",
-	"std.os.fs",
-	"std.os.io",
-	"std.os.net",
-	"std.random",
-	"std.text",
-	"std.time.clock",
-}
+	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/stdembed"
+)
 
 type stdEffectIdentity struct {
 	mod  string
 	name string
 }
 
-var knownStdEffects = []stdEffectIdentity{
-	{mod: "std.net.http", name: "Http"},
-	{mod: "std.os.env", name: "Env"},
-	{mod: "std.os.fs", name: "Fs"},
-	{mod: "std.os.io", name: "Stdio"},
-	{mod: "std.os.net", name: "Net"},
-	{mod: "std.random", name: "Random"},
-	{mod: "std.time.clock", name: "Clock"},
+var (
+	stdMetaOnce            sync.Once
+	stdPlaceholderRoots    []string
+	stdDeclaredEffects     []stdEffectIdentity
+)
+
+func loadStdMetadataOnce() {
+	stdMetaOnce.Do(func() {
+		if manifest, err := stdembed.LoadVerifyManifest(); err == nil && manifest != nil {
+			for _, spec := range manifest.Modules {
+				if spec.VerifyLevel == stdembed.VerifyLevelNoObligations {
+					stdPlaceholderRoots = append(stdPlaceholderRoots, spec.Module)
+				}
+			}
+			slices.Sort(stdPlaceholderRoots)
+		}
+
+		// Derive known std effects directly from embedded std/*.sheer.src declarations
+		// (caching only immutable string identities, never CST pointers).
+		files, err := stdembed.Files()
+		if err != nil {
+			return
+		}
+		var effects []stdEffectIdentity
+		for _, ef := range files {
+			parsed, parseDiags := cst.Parse(ef.VirtualURI, ef.Source)
+			if parsed == nil || cst.HasErrors(parseDiags) {
+				continue
+			}
+			for _, decl := range parsed.Decls {
+				if ed, ok := decl.(*cst.EffectDecl); ok && ed != nil && ed.Name != "" {
+					effects = append(effects, stdEffectIdentity{mod: ef.ModulePath, name: ed.Name})
+				}
+			}
+		}
+		slices.SortFunc(effects, func(a, b stdEffectIdentity) int {
+			if c := cmp.Compare(a.mod, b.mod); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.name, b.name)
+		})
+		stdDeclaredEffects = effects
+	})
 }
 
 // IsKnownStdModule reports whether modPath is a recognized hierarchical `std.*`
-// standard library module path.
+// standard library module path derived from internal/stdembed.
 func IsKnownStdModule(modPath string) bool {
-	switch {
-	case modPath == "std.text" || strings.HasPrefix(modPath, "std.text."),
-		modPath == "std.collections" || strings.HasPrefix(modPath, "std.collections."),
-		modPath == "std.encoding" || strings.HasPrefix(modPath, "std.encoding."):
+	if stdembed.IsKnownStdModule(modPath) {
 		return true
-	case modPath == "std.time.clock",
-		modPath == "std.random",
-		modPath == "std.os.env",
-		modPath == "std.os.io",
-		modPath == "std.os.fs",
-		modPath == "std.os.net",
-		modPath == "std.net.http":
-		return true
-	default:
-		return false
 	}
+	loadStdMetadataOnce()
+	for _, root := range stdPlaceholderRoots {
+		if strings.HasPrefix(modPath, root+".") {
+			return true
+		}
+	}
+	return false
 }
 
 // MatchStdPattern reports whether a standard library module path matches any
@@ -78,7 +102,7 @@ func matchSingleStdPattern(pat, modPath string) bool {
 
 // IsKnownStdNamespacePattern reports whether pat is a valid `allow_std` pattern
 // (`"*"`, `"std.*"`, exact known `std.*` module, or prefix matching at least one
-// known `std.*` module).
+// known `std.*` module derived from internal/stdembed).
 func IsKnownStdNamespacePattern(pat string) bool {
 	if pat == "*" || pat == "std.*" {
 		return true
@@ -91,12 +115,12 @@ func IsKnownStdNamespacePattern(pat string) bool {
 		if prefix == "" || strings.Contains(prefix, "*") {
 			return false
 		}
-		for _, m := range knownStdModules {
+		for _, m := range stdembed.ModulePaths() {
 			if m == prefix || strings.HasPrefix(m, prefix+".") {
 				return true
 			}
 		}
-		// Allow sub-prefixes under pure std.* namespaces (e.g. "std.text.unicode.*").
+		// Allow sub-prefixes under reserved pure std.* namespaces (e.g. "std.text.unicode.*").
 		return IsKnownStdModule(prefix)
 	}
 	if strings.Contains(pat, "*") {
@@ -106,18 +130,19 @@ func IsKnownStdNamespacePattern(pat string) bool {
 }
 
 // IsKnownStdEffectPattern reports whether pat is a valid `std.<pat>` pattern
-// for `allow_effects` matching at least one known standard library effect
+// for `allow_effects` matching at least one embedded standard library effect
 // (`std.time.clock.Clock`, `std.random.Random`, `std.os.*`, `std.net.http.Http`).
 func IsKnownStdEffectPattern(pat string) bool {
 	if !strings.HasPrefix(pat, "std.") {
 		return false
 	}
+	loadStdMetadataOnce()
 	if strings.HasSuffix(pat, ".*") {
 		prefix := strings.TrimSuffix(pat, ".*")
 		if prefix == "" || strings.Contains(prefix, "*") {
 			return false
 		}
-		for _, eff := range knownStdEffects {
+		for _, eff := range stdDeclaredEffects {
 			if eff.mod == prefix || strings.HasPrefix(eff.mod, prefix+".") {
 				return true
 			}
@@ -127,7 +152,7 @@ func IsKnownStdEffectPattern(pat string) bool {
 	if strings.Contains(pat, "*") {
 		return false
 	}
-	for _, eff := range knownStdEffects {
+	for _, eff := range stdDeclaredEffects {
 		if pat == eff.mod+"."+eff.name {
 			return true
 		}
@@ -139,26 +164,11 @@ func IsKnownStdEffectPattern(pat string) bool {
 // effects automatically supplied by the runtime when declared on `pub fn main()`.
 // `std.net.http.Http` is explicitly NOT a root effect (it must be wired via `with`).
 func IsMainRootEffect(modPath, name string) bool {
-	switch modPath {
-	case "std.os.env":
-		return name == "Env"
-	case "std.os.io":
-		return name == "Stdio"
-	case "std.os.fs":
-		return name == "Fs"
-	case "std.os.net":
-		return name == "Net"
-	case "std.time.clock":
-		return name == "Clock"
-	case "std.random":
-		return name == "Random"
-	default:
-		return false
-	}
+	return stdembed.IsRootEffectModule(modPath, name)
 }
 
 // -----------------------------------------------------------------------------
-// Built-in std.* Modules & Standard Impls
+// Embedded std.* Compatibility Shims (Wave-1 boundary, B7)
 // -----------------------------------------------------------------------------
 
 func namedResult(ok, err Type) *NamedType {
@@ -217,396 +227,19 @@ func namedRange(elem Type) *NamedType {
 	}
 }
 
-func buildStdModulesAndImpls() ([]*Module, []*ImplRecord) {
-	// Pure std.* utility stubs.
-	modText := NewModule("std.text", "std", "<std:std.text>", "")
-	modCollections := NewModule("std.collections", "std", "<std:std.collections>", "")
-	modEncoding := NewModule("std.encoding", "std", "<std:std.encoding>", "")
-
-	// std.time.clock
-	modClock := NewModule("std.time.clock", "std", "<std:std.time.clock>", "")
-	modClock.AddType(&TypeDeclInfo{
-		Module:  "std.time.clock",
-		Package: "std",
-		Name:    "Clock",
-		Kind:    SymEffect,
-		Pub:     true,
-		Ops: []*FnSig{
-			{
-				Module:       "std.time.clock",
-				ReceiverType: "Clock",
-				Name:         "nowMillis",
-				Return:       TypeInt64,
-				Effects:      EmptyEffectRow(),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-		},
-	})
-
-	// std.random
-	modRandom := NewModule("std.random", "std", "<std:std.random>", "")
-	modRandom.AddType(&TypeDeclInfo{
-		Module:  "std.random",
-		Package: "std",
-		Name:    "Random",
-		Kind:    SymEffect,
-		Pub:     true,
-		Ops: []*FnSig{
-			{
-				Module:       "std.random",
-				ReceiverType: "Random",
-				Name:         "nextInt32",
-				Return:       TypeInt32,
-				Effects:      EmptyEffectRow(),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-			{
-				Module:       "std.random",
-				ReceiverType: "Random",
-				Name:         "nextInt64",
-				Return:       TypeInt64,
-				Effects:      EmptyEffectRow(),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-			{
-				Module:       "std.random",
-				ReceiverType: "Random",
-				Name:         "nextBytes",
-				Params:       []*ParamInfo{{Name: "length", Type: TypeInt32}},
-				Return:       TypeBytes,
-				Effects:      EmptyEffectRow(),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-		},
-	})
-
-	// std.os.env
-	modEnv := NewModule("std.os.env", "std", "<std:std.os.env>", "")
-	modEnv.AddType(&TypeDeclInfo{
-		Module:  "std.os.env",
-		Package: "std",
-		Name:    "Env",
-		Kind:    SymEffect,
-		Pub:     true,
-		Ops: []*FnSig{
-			{
-				Module:       "std.os.env",
-				ReceiverType: "Env",
-				Name:         "get",
-				Params:       []*ParamInfo{{Name: "name", Type: TypeString}},
-				Return:       namedResult(TypeString, TypeString),
-				Effects:      EmptyEffectRow(),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-		},
-	})
-
-	// std.os.io
-	modIO := NewModule("std.os.io", "std", "<std:std.os.io>", "")
-	modIO.AddType(&TypeDeclInfo{
-		Module:  "std.os.io",
-		Package: "std",
-		Name:    "Stdio",
-		Kind:    SymEffect,
-		Pub:     true,
-		Ops: []*FnSig{
-			{
-				Module:       "std.os.io",
-				ReceiverType: "Stdio",
-				Name:         "println",
-				Params:       []*ParamInfo{{Name: "line", Type: TypeString}},
-				Return:       TypeUnit,
-				Effects:      EmptyEffectRow(),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-			{
-				Module:       "std.os.io",
-				ReceiverType: "Stdio",
-				Name:         "print",
-				Params:       []*ParamInfo{{Name: "text", Type: TypeString}},
-				Return:       TypeUnit,
-				Effects:      EmptyEffectRow(),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-			{
-				Module:       "std.os.io",
-				ReceiverType: "Stdio",
-				Name:         "eprintln",
-				Params:       []*ParamInfo{{Name: "line", Type: TypeString}},
-				Return:       TypeUnit,
-				Effects:      EmptyEffectRow(),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-			{
-				Module:       "std.os.io",
-				ReceiverType: "Stdio",
-				Name:         "readLine",
-				Return:       namedResult(TypeString, TypeString),
-				Effects:      NewEffectRow(SuspendsAtom()),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-		},
-	})
-
-	// std.os.fs
-	modFS := NewModule("std.os.fs", "std", "<std:std.os.fs>", "")
-	modFS.AddType(&TypeDeclInfo{
-		Module:  "std.os.fs",
-		Package: "std",
-		Name:    "Fs",
-		Kind:    SymEffect,
-		Pub:     true,
-		Ops: []*FnSig{
-			{
-				Module:       "std.os.fs",
-				ReceiverType: "Fs",
-				Name:         "readText",
-				Params:       []*ParamInfo{{Name: "path", Type: TypeString}},
-				Return:       namedResult(TypeString, TypeString),
-				Effects:      NewEffectRow(SuspendsAtom()),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-			{
-				Module:       "std.os.fs",
-				ReceiverType: "Fs",
-				Name:         "writeText",
-				Params: []*ParamInfo{
-					{Name: "path", Type: TypeString},
-					{Name: "content", Type: TypeString},
-				},
-				Return:    namedResult(TypeUnit, TypeString),
-				Effects:   NewEffectRow(SuspendsAtom()),
-				Pub:       true,
-				IsBuiltin: true,
-			},
-			{
-				Module:       "std.os.fs",
-				ReceiverType: "Fs",
-				Name:         "readBytes",
-				Params:       []*ParamInfo{{Name: "path", Type: TypeString}},
-				Return:       namedResult(TypeBytes, TypeString),
-				Effects:      NewEffectRow(SuspendsAtom()),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-			{
-				Module:       "std.os.fs",
-				ReceiverType: "Fs",
-				Name:         "writeBytes",
-				Params: []*ParamInfo{
-					{Name: "path", Type: TypeString},
-					{Name: "content", Type: TypeBytes},
-				},
-				Return:    namedResult(TypeUnit, TypeString),
-				Effects:   NewEffectRow(SuspendsAtom()),
-				Pub:       true,
-				IsBuiltin: true,
-			},
-			{
-				Module:       "std.os.fs",
-				ReceiverType: "Fs",
-				Name:         "exists",
-				Params:       []*ParamInfo{{Name: "path", Type: TypeString}},
-				Return:       namedResult(TypeBool, TypeString),
-				Effects:      NewEffectRow(SuspendsAtom()),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-		},
-	})
-
-	// std.os.net
-	modNet := NewModule("std.os.net", "std", "<std:std.os.net>", "")
-	modNet.AddType(&TypeDeclInfo{
-		Module:  "std.os.net",
-		Package: "std",
-		Name:    "Net",
-		Kind:    SymEffect,
-		Pub:     true,
-		Ops: []*FnSig{
-			{
-				Module:       "std.os.net",
-				ReceiverType: "Net",
-				Name:         "connect",
-				Params:       []*ParamInfo{{Name: "addr", Type: TypeString}},
-				Return:       namedResult(TypeUnit, TypeString),
-				Effects:      NewEffectRow(SuspendsAtom()),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-			{
-				Module:       "std.os.net",
-				ReceiverType: "Net",
-				Name:         "send",
-				Params: []*ParamInfo{
-					{Name: "addr", Type: TypeString},
-					{Name: "payload", Type: TypeBytes},
-				},
-				Return:    namedResult(TypeBytes, TypeString),
-				Effects:   NewEffectRow(SuspendsAtom()),
-				Pub:       true,
-				IsBuiltin: true,
-			},
-		},
-	})
-
-	// std.net.http
-	modHTTP := NewModule("std.net.http", "std", "<std:std.net.http>", "")
-	httpReqType := &NamedType{Module: "std.net.http", Name: "HttpRequest", Kind: SymStruct}
-	httpRespType := &NamedType{Module: "std.net.http", Name: "HttpResponse", Kind: SymStruct}
-	httpServerType := &NamedType{Module: "std.net.http", Name: "HttpServer", Kind: SymStruct}
-	httpEffectType := &NamedType{Module: "std.net.http", Name: "Http", Kind: SymEffect}
-
-	modHTTP.AddType(&TypeDeclInfo{
-		Module:  "std.net.http",
-		Package: "std",
-		Name:    "HttpRequest",
-		Kind:    SymStruct,
-		Pub:     true,
-		Fields: []*FieldInfo{
-			{Name: "method", Type: TypeString, Pub: true},
-			{Name: "path", Type: TypeString, Pub: true},
-			{Name: "body", Type: TypeString, Pub: true},
-			{Name: "headers", Type: namedMap(TypeString, TypeString), Pub: true},
-		},
-	})
-	modHTTP.AddType(&TypeDeclInfo{
-		Module:  "std.net.http",
-		Package: "std",
-		Name:    "HttpResponse",
-		Kind:    SymStruct,
-		Pub:     true,
-		Fields: []*FieldInfo{
-			{Name: "status", Type: TypeInt32, Pub: true},
-			{Name: "contentType", Type: TypeString, Pub: true},
-			{Name: "body", Type: TypeString, Pub: true},
-		},
-	})
-	modHTTP.AddType(&TypeDeclInfo{
-		Module:  "std.net.http",
-		Package: "std",
-		Name:    "HttpServer",
-		Kind:    SymStruct,
-		Pub:     true,
-		Methods: []*FnSig{
-			{
-				Module:       "std.net.http",
-				ReceiverType: "HttpServer",
-				Name:         "default",
-				Return:       httpServerType,
-				Effects:      EmptyEffectRow(),
-				Pub:          true,
-				IsBuiltin:    true,
-			},
-		},
-	})
-
-	httpListenSig := &FnSig{
-		Module:       "std.net.http",
-		ReceiverType: "Http",
-		Name:         "listen",
-		TypeParams: []*TypeParamInfo{
-			{Name: "E", IsEffectRow: true},
-		},
-		Params: []*ParamInfo{
-			{Name: "addr", Type: TypeString},
-			{
-				Name: "handler",
-				Type: &FnType{
-					Params:  []FnParamType{{Name: "req", Type: httpReqType}},
-					Return:  httpRespType,
-					Effects: NewEffectRow(SuspendsAtom(), RowVarAtom("E")),
-				},
-			},
-		},
-		Return:    namedResult(TypeUnit, TypeString),
-		Effects:   NewEffectRow(SuspendsAtom(), RowVarAtom("E")),
-		Pub:       true,
-		IsBuiltin: true,
-	}
-
-	modHTTP.AddType(&TypeDeclInfo{
-		Module:  "std.net.http",
-		Package: "std",
-		Name:    "Http",
-		Kind:    SymEffect,
-		Pub:     true,
-		Ops:     []*FnSig{httpListenSig},
-	})
-
-	httpImplListen := &FnSig{
-		Module:       "std.net.http",
-		ReceiverType: "HttpServer",
-		HasSelf:      true,
-		Name:         "listen",
-		TypeParams: []*TypeParamInfo{
-			{Name: "E", IsEffectRow: true},
-		},
-		Params: []*ParamInfo{
-			{Name: "self", IsSelf: true, Type: httpServerType},
-			{Name: "addr", Type: TypeString},
-			{
-				Name: "handler",
-				Type: &FnType{
-					Params:  []FnParamType{{Name: "req", Type: httpReqType}},
-					Return:  httpRespType,
-					Effects: NewEffectRow(SuspendsAtom(), RowVarAtom("E")),
-				},
-			},
-		},
-		Return:    namedResult(TypeUnit, TypeString),
-		Effects:   NewEffectRow(NamedEffectAtom("std.os.net", "Net"), SuspendsAtom(), RowVarAtom("E")),
-		IsBuiltin: true,
-	}
-
-	httpImpl := &ImplRecord{
-		Package:           "std",
-		Module:            "std.net.http",
-		Target:            httpEffectType,
-		ForType:           httpServerType,
-		BackgroundEffects: NewEffectRow(NamedEffectAtom("std.os.net", "Net")),
-		Methods:           []*FnSig{httpImplListen},
-	}
-	modHTTP.Impls = append(modHTTP.Impls, httpImpl)
-
-	modules := []*Module{
-		modCollections,
-		modEncoding,
-		modHTTP,
-		modEnv,
-		modFS,
-		modIO,
-		modNet,
-		modRandom,
-		modText,
-		modClock,
-	}
-	impls := []*ImplRecord{httpImpl}
-	return modules, impls
-}
-
-// BuiltinStdModules returns fresh deterministic built-in *Module definitions for
-// all standard library namespaces in canonical order.
+// BuiltinStdModules returns fresh deterministic embedded std.* *Module definitions
+// in canonical order. Retained as a Wave-1 compatibility shim (B7).
 func BuiltinStdModules() []*Module {
-	mods, _ := buildStdModulesAndImpls()
-	return mods
+	prog := ResolveProgramWithOptions(nil, nil, CheckOptions{})
+	return prog.StdModules
 }
 
-// BuiltinImpls returns fresh deterministic built-in *ImplRecord definitions
+// BuiltinImpls returns fresh deterministic embedded std.* *ImplRecord definitions
 // (such as `impl Http for HttpServer effects { std.os.net.Net }`).
+// Retained as a Wave-1 compatibility shim (B7).
 func BuiltinImpls() []*ImplRecord {
-	_, impls := buildStdModulesAndImpls()
-	return impls
+	prog := ResolveProgramWithOptions(nil, nil, CheckOptions{})
+	return prog.Impls
 }
 
 // -----------------------------------------------------------------------------

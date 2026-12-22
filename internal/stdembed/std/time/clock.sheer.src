@@ -1,0 +1,8 @@
+@doc("Standard wall-clock time effect.")
+module std.time.clock
+
+@doc("Provides wall-clock timestamps.")
+pub effect Clock {
+    @doc("Returns the current Unix timestamp in milliseconds.")
+    fn nowMillis() -> Int64
+}

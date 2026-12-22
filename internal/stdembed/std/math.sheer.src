@@ -1,0 +1,102 @@
+@doc("Verified total integer math utilities.")
+module std.math
+
+@doc("Returns the smaller of two 32-bit signed integers.")
+pub fn minInt32(a: Int32, b: Int32) -> Int32
+    ensures result <= a && result <= b
+    ensures result == a || result == b
+{
+    if a <= b {
+        return a
+    }
+    return b
+}
+
+@doc("Returns the larger of two 32-bit signed integers.")
+pub fn maxInt32(a: Int32, b: Int32) -> Int32
+    ensures result >= a && result >= b
+    ensures result == a || result == b
+{
+    if a >= b {
+        return a
+    }
+    return b
+}
+
+@doc("Clamps a 32-bit signed integer into the inclusive interval [lo, hi].")
+pub fn clampInt32(x: Int32, lo: Int32, hi: Int32) -> Int32
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+    ensures (x >= lo && x <= hi) implies result == x
+    ensures x < lo implies result == lo
+    ensures x > hi implies result == hi
+{
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+@doc("Returns the absolute value of a 32-bit signed integer above Int32 minimum.")
+pub fn absInt32(x: Int32) -> Int32
+    requires x > -2147483648
+    ensures result >= 0 && (result == x || result == -x)
+{
+    if x < 0 {
+        return -x
+    }
+    return x
+}
+
+@doc("Returns the smaller of two 64-bit signed integers.")
+pub fn minInt64(a: Int64, b: Int64) -> Int64
+    ensures result <= a && result <= b
+    ensures result == a || result == b
+{
+    if a <= b {
+        return a
+    }
+    return b
+}
+
+@doc("Returns the larger of two 64-bit signed integers.")
+pub fn maxInt64(a: Int64, b: Int64) -> Int64
+    ensures result >= a && result >= b
+    ensures result == a || result == b
+{
+    if a >= b {
+        return a
+    }
+    return b
+}
+
+@doc("Clamps a 64-bit signed integer into the inclusive interval [lo, hi].")
+pub fn clampInt64(x: Int64, lo: Int64, hi: Int64) -> Int64
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+    ensures (x >= lo && x <= hi) implies result == x
+    ensures x < lo implies result == lo
+    ensures x > hi implies result == hi
+{
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+@doc("Returns the absolute value of a 64-bit signed integer above Int64 minimum.")
+pub fn absInt64(x: Int64) -> Int64
+    requires x > -9223372036854775808
+    ensures result >= 0 && (result == x || result == -x)
+{
+    if x < 0 {
+        return -x
+    }
+    return x
+}

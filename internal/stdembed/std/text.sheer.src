@@ -1,0 +1,2 @@
+@doc("Reserved pure standard text utilities namespace.")
+module std.text

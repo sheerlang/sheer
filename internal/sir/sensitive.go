@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
 
 // DiagCodeSensitiveLeak is the diagnostic code emitted when @sensitive data
@@ -299,7 +300,7 @@ func CheckSensitiveBoundaries(prog *Program) []cst.Diagnostic {
 	var diags []cst.Diagnostic
 
 	for _, mod := range prog.Modules {
-		if mod == nil || mod.IsTestFile || mod.Package == "std" {
+		if mod == nil || mod.IsTestFile || mod.IsEmbeddedStd() {
 			continue
 		}
 		diags = append(diags, checkModuleSensitiveBoundaries(prog, mod)...)
@@ -354,7 +355,7 @@ func checkModuleSensitiveBoundaries(prog *Program, mod *Module) []cst.Diagnostic
 				}
 			}
 			for _, m := range td.Methods {
-				if m == nil || m.IsBuiltin || !m.Pub {
+				if m == nil || m.IsBuiltin || m.HostOp != stdembed.HostOpNone || !m.Pub {
 					continue
 				}
 				diags = append(diags, checkCallableSensitive(prog, mod, m)...)
@@ -377,7 +378,7 @@ func checkModuleSensitiveBoundaries(prog *Program, mod *Module) []cst.Diagnostic
 				}
 			}
 			for _, m := range td.Methods {
-				if m == nil || m.IsBuiltin || !m.Pub {
+				if m == nil || m.IsBuiltin || m.HostOp != stdembed.HostOpNone || !m.Pub {
 					continue
 				}
 				diags = append(diags, checkCallableSensitive(prog, mod, m)...)
@@ -390,7 +391,7 @@ func checkModuleSensitiveBoundaries(prog *Program, mod *Module) []cst.Diagnostic
 					td.Name, formatSensitiveTypeName(td.InnerType))
 			}
 			for _, m := range td.Methods {
-				if m == nil || m.IsBuiltin || !m.Pub {
+				if m == nil || m.IsBuiltin || m.HostOp != stdembed.HostOpNone || !m.Pub {
 					continue
 				}
 				diags = append(diags, checkCallableSensitive(prog, mod, m)...)
@@ -417,7 +418,7 @@ func checkModuleSensitiveBoundaries(prog *Program, mod *Module) []cst.Diagnostic
 				}
 			}
 			for _, m := range td.Methods {
-				if m == nil || m.IsBuiltin || !m.Pub {
+				if m == nil || m.IsBuiltin || m.HostOp != stdembed.HostOpNone || !m.Pub {
 					continue
 				}
 				diags = append(diags, checkCallableSensitive(prog, mod, m)...)
@@ -462,7 +463,7 @@ func checkModuleSensitiveBoundaries(prog *Program, mod *Module) []cst.Diagnostic
 	// 3. Check top-level pub functions.
 	for _, fnName := range mod.FnOrder {
 		sig := mod.Fns[fnName]
-		if sig == nil || sig.IsBuiltin || !sig.Pub || sig.IsTest {
+		if sig == nil || sig.IsBuiltin || sig.HostOp != stdembed.HostOpNone || !sig.Pub || sig.IsTest {
 			continue
 		}
 		diags = append(diags, checkCallableSensitive(prog, mod, sig)...)
@@ -476,7 +477,7 @@ func checkModuleSensitiveBoundaries(prog *Program, mod *Module) []cst.Diagnostic
 			continue
 		}
 		for _, m := range imp.Methods {
-			if m == nil || m.IsBuiltin || m.IsTest {
+			if m == nil || m.IsBuiltin || m.HostOp != stdembed.HostOpNone || m.IsTest {
 				continue
 			}
 			diags = append(diags, checkCallableSensitiveWithOpts(prog, mod, m, true)...)

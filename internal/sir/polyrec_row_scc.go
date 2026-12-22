@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
 
 // -----------------------------------------------------------------------------
@@ -14,11 +15,15 @@ import (
 // -----------------------------------------------------------------------------
 
 func sortedProgramModules(prog *Program) []*Module {
-	if prog == nil || len(prog.Modules) == 0 {
+	if prog == nil {
 		return nil
 	}
-	mods := make([]*Module, 0, len(prog.Modules))
-	for _, m := range prog.Modules {
+	all := prog.allModules()
+	if len(all) == 0 {
+		return nil
+	}
+	mods := make([]*Module, 0, len(all))
+	for _, m := range all {
 		if m != nil {
 			mods = append(mods, m)
 		}
@@ -437,7 +442,7 @@ func checkPolymorphicRecursion(prog *Program) {
 	}
 
 	registerFnSig := func(sig *FnSig) {
-		if sig == nil || sig.IsBuiltin {
+		if sig == nil || sig.IsBuiltin || sig.HostOp != stdembed.HostOpNone {
 			return
 		}
 		prefix := sig.Name
@@ -589,7 +594,7 @@ func checkPolymorphicRecursion(prog *Program) {
 				ownerActor = td
 			}
 			for _, m := range td.Methods {
-				if m == nil || m.IsBuiltin || m.Decl == nil || m.Decl.Body == nil {
+				if m == nil || m.IsBuiltin || m.HostOp != stdembed.HostOpNone || m.Decl == nil || m.Decl.Body == nil {
 					continue
 				}
 				srcMap := buildFnSrcMap(ownerActor, m)
@@ -700,7 +705,7 @@ func computeRowSCCBoxing(prog *Program) {
 	}
 
 	registerCallable := func(sig *FnSig) {
-		if sig == nil || sig.IsBuiltin {
+		if sig == nil || sig.IsBuiltin || sig.HostOp != stdembed.HostOpNone {
 			return
 		}
 		for _, tp := range sig.TypeParams {
@@ -829,7 +834,7 @@ func computeRowSCCBoxing(prog *Program) {
 				continue
 			}
 			for _, m := range td.Methods {
-				if m != nil && !m.IsBuiltin && m.Decl != nil {
+				if m != nil && !m.IsBuiltin && m.HostOp == stdembed.HostOpNone && m.Decl != nil {
 					collectFromBody(m, m.Decl.Body)
 				}
 			}
@@ -1565,7 +1570,7 @@ func checkActorRepresentationAdapt(prog *Program) {
 				continue
 			}
 			for _, m := range td.Methods {
-				if m != nil && !m.IsBuiltin && m.Decl != nil && m.Decl.Body != nil {
+				if m != nil && !m.IsBuiltin && m.HostOp == stdembed.HostOpNone && m.Decl != nil && m.Decl.Body != nil {
 					c.checkBlock(mod, m.Decl.Body, m.Return, nil)
 				}
 			}

@@ -1,0 +1,13 @@
+@doc("Standard low-level networking effect.")
+module std.os.net
+
+@doc("Establishes network connections and sends payloads.")
+pub effect Net {
+    @doc("Connects to the given network address.")
+    fn connect(addr: String) -> Result<Unit, String>
+        effects { suspends }
+
+    @doc("Sends payload bytes to the given network address and returns the response bytes.")
+    fn send(addr: String, payload: Bytes) -> Result<Bytes, String>
+        effects { suspends }
+}

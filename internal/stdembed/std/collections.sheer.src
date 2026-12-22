@@ -1,0 +1,2 @@
+@doc("Reserved pure standard collections namespace.")
+module std.collections

@@ -1,1 +1,3 @@
 *.sheer text eol=lf
+*.toml text eol=lf
+*.sheer.src text eol=lf

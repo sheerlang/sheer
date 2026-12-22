@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
 
 // -----------------------------------------------------------------------------
@@ -231,7 +232,7 @@ func checkProgram(prog *Program) {
 	if prog == nil {
 		return
 	}
-	for _, mod := range prog.Modules {
+	for _, mod := range prog.allModules() {
 		if mod == nil || mod.File == nil {
 			continue
 		}
@@ -2332,6 +2333,9 @@ func (tc *typeChecker) checkEffectDecl(d *cst.EffectDecl) {
 			}
 		}
 		tc.checkFnContracts(op.Contracts, sig.Return)
+		if sig.HostOp != stdembed.HostOpNone {
+			validateHostABIContracts(tc.prog, tc.mod, sig, op.Contracts)
+		}
 		tc.popScope()
 		tc.popFn()
 	}
@@ -2500,6 +2504,9 @@ func (tc *typeChecker) checkImplDecl(d *cst.ImplDecl) {
 		ctx.declaredEffects = declaredEff
 
 		tc.checkFnContracts(m.Contracts, mSig.Return)
+		if mSig.HostOp != stdembed.HostOpNone {
+			validateHostABIContracts(tc.prog, tc.mod, mSig, m.Contracts)
+		}
 
 		if m.Body != nil {
 			ctx.inContract = contractNone
@@ -2716,6 +2723,9 @@ func (tc *typeChecker) checkTopOrMemberFnDecl(d *cst.FnDecl) {
 	ctx.declaredEffects = declaredEff
 
 	tc.checkFnContracts(d.Contracts, sig.Return)
+	if sig.HostOp != stdembed.HostOpNone {
+		validateHostABIContracts(tc.prog, tc.mod, sig, d.Contracts)
+	}
 
 	if d.Body != nil {
 		ctx.inContract = contractNone
@@ -4062,6 +4072,19 @@ func (tc *typeChecker) checkStructLit(e *cst.StructLit, expected Type) (Type, *E
 	if td.Kind != SymStruct {
 		tc.errorf(e.Span, "SHR-TYPE-MISMATCH", "`%s` is a `%s`, not a `struct`", td.Name, td.Kind)
 		return tc.recordExpr(e, TypeError, EmptyEffectRow())
+	}
+
+	// B5: Reject struct literals constructing host-opaque embedded std structs
+	// (e.g. std.net.http.HttpServer) outside their defining std module.
+	if td.Module != tc.mod.Path {
+		if targetMod := tc.prog.CanonicalModule(td.Module); targetMod != nil && targetMod.IsEmbeddedStd() {
+			if ctorName, isOpaque := embeddedStdHostOpaqueStructCtor(td.Module, td.Name); isOpaque {
+				tc.errorf(e.Span, "SHR-TYPE-HOST-STRUCT",
+					"cannot construct host-opaque type %s via struct literal; use %s.%s()",
+					td.Name, td.Name, ctorName)
+				return tc.recordExpr(e, TypeError, EmptyEffectRow())
+			}
+		}
 	}
 
 	subst := tc.freshSubstForTypeParams(td.TypeParams)
