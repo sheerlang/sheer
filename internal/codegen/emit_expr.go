@@ -192,7 +192,11 @@ func (e *fnEmitter) exprType(expr cst.Expr) sir.Type {
 	// checkFieldCall resolves the field directly on `fe.X` without recording `ExprTypes[fe]`.
 	if fe, ok := inner.(*cst.FieldExpr); ok && fe != nil {
 		if nt, ok := sir.Prune(e.exprType(fe.X)).(*sir.NamedType); ok && nt != nil {
-			if td := LookupTypeDecl(e.pe.prog, nt.Module, nt.Name); td != nil && td.Kind == sir.SymStruct {
+			td := LookupTypeDecl(e.pe.prog, nt.Module, nt.Name)
+			if td == nil && nt.Module == "" {
+				td, _ = sir.LookupBuiltinType(nt.Name)
+			}
+			if td != nil && td.Kind == sir.SymStruct {
 				for _, f := range td.Fields {
 					if f != nil && f.Name == fe.Field {
 						return sir.Prune(substituteDeclTypeParamsLocal(f.Type, td.TypeParams, nt.Args))
@@ -1160,31 +1164,30 @@ func (e *fnEmitter) emitExprRaw(expr cst.Expr, expectedType sir.Type) (string, s
 // -----------------------------------------------------------------------------
 
 func emitIntLitExpr(raw string, negative bool, targetType sir.Type) (string, error) {
-	clean := strings.ReplaceAll(raw, "_", "")
-	if negative {
-		clean = "-" + clean
+	v, ok := cst.ParseIntLitValue(raw, negative)
+	if !ok || v == nil {
+		return "", fmt.Errorf("codegen: invalid integer literal %q", raw)
 	}
 	isI64 := false
 	if pt, ok := sir.Prune(targetType).(*sir.PrimType); ok && pt.Kind == sir.PrimInt64 {
 		isI64 = true
 	}
 	if isI64 {
-		n, err := strconv.ParseInt(clean, 10, 64)
-		if err != nil {
-			return "", fmt.Errorf("codegen: Int64 literal %q: %w", clean, err)
+		if !v.IsInt64() {
+			return "", fmt.Errorf("codegen: Int64 literal %q out of range", raw)
 		}
-		return fmt.Sprintf("int64(%d)", n), nil
+		return fmt.Sprintf("int64(%d)", v.Int64()), nil
 	}
-	n, err := strconv.ParseInt(clean, 10, 32)
-	if err != nil {
+	if v.IsInt64() {
+		n := v.Int64()
+		if n >= math.MinInt32 && n <= math.MaxInt32 {
+			return fmt.Sprintf("int32(%d)", n), nil
+		}
 		if targetType == nil {
-			if n64, err64 := strconv.ParseInt(clean, 10, 64); err64 == nil {
-				return fmt.Sprintf("int64(%d)", n64), nil
-			}
+			return fmt.Sprintf("int64(%d)", n), nil
 		}
-		return "", fmt.Errorf("codegen: Int32 literal %q: %w", clean, err)
 	}
-	return fmt.Sprintf("int32(%d)", n), nil
+	return "", fmt.Errorf("codegen: Int32 literal %q out of range", raw)
 }
 
 func (e *fnEmitter) emitFloatLitExpr(raw string, negative bool) (string, error) {
@@ -1231,27 +1234,13 @@ func (e *fnEmitter) emitStringLit(s *cst.StringLit) (string, error) {
 	}
 
 	for i := 0; i < len(raw); {
-		if raw[i] == '\\' && i+1 < len(raw) {
-			i++
-			switch raw[i] {
-			case '"':
-				litBuf.WriteByte('"')
-			case '\\':
-				litBuf.WriteByte('\\')
-			case 'n':
-				litBuf.WriteByte('\n')
-			case 'r':
-				litBuf.WriteByte('\r')
-			case 't':
-				litBuf.WriteByte('\t')
-			case '0':
-				litBuf.WriteByte(0)
-			case '$':
-				litBuf.WriteByte('$')
-			default:
-				litBuf.WriteByte(raw[i])
+		if raw[i] == '\\' {
+			r, nextIdx, ok := cst.DecodeStringEscape(raw, i)
+			if !ok {
+				return "", fmt.Errorf("codegen: invalid string escape in %q", s.Raw)
 			}
-			i++
+			litBuf.WriteRune(r)
+			i = nextIdx
 			continue
 		}
 		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
@@ -1410,6 +1399,9 @@ func (e *fnEmitter) emitStructLit(n *cst.StructLit, structType sir.Type) (string
 		return "", fmt.Errorf("codegen: struct literal missing NamedType (got %v)", structType)
 	}
 	td := LookupTypeDecl(e.pe.prog, nt.Module, nt.Name)
+	if td == nil && nt.Module == "" {
+		td, _ = sir.LookupBuiltinType(nt.Name)
+	}
 	fieldExpected := make(map[string]sir.Type)
 	if td != nil {
 		for _, df := range td.Fields {
@@ -1596,8 +1588,7 @@ func (e *fnEmitter) emitFieldExpr(n *cst.FieldExpr, actualType sir.Type) (string
 
 func (e *fnEmitter) emitUnaryExpr(n *cst.UnaryExpr, actualType sir.Type) (string, sir.Type, error) {
 	if n.Op == cst.TokMinus {
-		inner := unwrapParens(n.Operand)
-		if intLit, ok := inner.(*cst.IntLit); ok {
+		if intLit, ok := n.Operand.(*cst.IntLit); ok {
 			t := actualType
 			if t == nil {
 				t = e.exprType(intLit)
@@ -1605,7 +1596,7 @@ func (e *fnEmitter) emitUnaryExpr(n *cst.UnaryExpr, actualType sir.Type) (string
 			lit, err := emitIntLitExpr(intLit.Raw, true, t)
 			return lit, t, err
 		}
-		if fltLit, ok := inner.(*cst.FloatLit); ok {
+		if fltLit, ok := unwrapParens(n.Operand).(*cst.FloatLit); ok {
 			lit, err := e.emitFloatLitExpr(fltLit.Raw, true)
 			return lit, sir.TypeFloat64, err
 		}
@@ -2866,9 +2857,42 @@ func (e *fnEmitter) emitFnRef(expr cst.Expr, sig *sir.FnSig) (string, error) {
 
 	var targetCall string
 	if sig.Module == "" && sig.ReceiverType != "" {
-		// Prelude associated function ref (`List.new`, `Map.new`, `Set.new`, `List.withCapacity`).
+		// Prelude associated function refs (`Int32.*`, `Int64.*`, `Float64.*`, `String.*`, `Bytes.*`, `List.*`, `Map.*`, `Set.*`).
 		sp := formatSpanLiteral(e.filePath(), expr.NodeSpan())
 		switch sig.ReceiverType {
+		case "Int32":
+			switch sig.Name {
+			case "truncFrom":
+				targetCall = fmt.Sprintf("shrI32TruncFrom(%s)", pVars[0])
+			case "tryFrom":
+				targetCall = fmt.Sprintf("shrI32TryFrom(%s)", pVars[0])
+			}
+		case "Int64":
+			switch sig.Name {
+			case "fromInt32":
+				targetCall = fmt.Sprintf("shrI64FromI32(%s)", pVars[0])
+			case "fromInt32Unsigned":
+				targetCall = fmt.Sprintf("shrI64FromI32Unsigned(%s)", pVars[0])
+			case "fromHiLo":
+				targetCall = fmt.Sprintf("shrI64FromHiLo(%s, %s)", pVars[0], pVars[1])
+			}
+		case "Float64":
+			if sig.Name == "fromBits" {
+				targetCall = fmt.Sprintf("shrF64FromBits(%s)", pVars[0])
+			}
+		case "String":
+			if sig.Name == "fromUtf8" {
+				targetCall = fmt.Sprintf("shrStringFromUtf8(%s)", pVars[0])
+			}
+		case "Bytes":
+			switch sig.Name {
+			case "new":
+				targetCall = "shrBytesNew()"
+			case "withCapacity":
+				targetCall = fmt.Sprintf("shrBytesWithCapacity(%s, %s.spanOr(%s))", pVars[0], ctxVar, sp)
+			case "fromList":
+				targetCall = fmt.Sprintf("shrBytesFromList(%s)", pVars[0])
+			}
 		case "List":
 			elemGo := e.lowerType(typeInsts[0])
 			if sig.Name == "withCapacity" {
@@ -2880,12 +2904,9 @@ func (e *fnEmitter) emitFnRef(expr cst.Expr, sig *sir.FnSig) (string, error) {
 			targetCall = fmt.Sprintf("shrMapNew[%s, %s]()", e.lowerType(typeInsts[0]), e.lowerType(typeInsts[1]))
 		case "Set":
 			targetCall = fmt.Sprintf("shrSetNew[%s]()", e.lowerType(typeInsts[0]))
-		case "Bytes":
-			if sig.Name == "fromList" {
-				targetCall = fmt.Sprintf("shrBytesFromList(%s, %s.spanOr(%s))", pVars[0], ctxVar, sp)
-			} else {
-				targetCall = "shrBytesNew()"
-			}
+		}
+		if targetCall == "" {
+			return "", fmt.Errorf("codegen: unsupported Prelude FnRef %s.%s", sig.ReceiverType, sig.Name)
 		}
 	} else if sig.Module == "std.net.http" && sig.ReceiverType == "HttpServer" && sig.Name == "default" {
 		targetCall = "shrNewHostHttpServer()"
@@ -3150,32 +3171,129 @@ func (e *fnEmitter) emitCallActorCtor(call *cst.CallExpr, res *sir.CallResolutio
 }
 
 func (e *fnEmitter) emitCallAssocFn(call *cst.CallExpr, res *sir.CallResolution, actualRetType sir.Type) (string, sir.Type, error) {
-	// Prelude associated functions (`List.new`, `List.withCapacity`, `Map.new`, `Set.new`).
+	// Prelude associated functions (`Int32.*`, `Int64.*`, `Float64.*`, `String.*`, `Bytes.*`, `List.*`, `Map.*`, `Set.*`).
 	if res.Module == "" {
 		sp := formatSpanLiteral(e.filePath(), call.Span)
+		evalArg := func(idx int, exp sir.Type, prevTemps ...string) (string, bool, error) {
+			if idx >= len(call.Args) || call.Args[idx] == nil {
+				return "", false, fmt.Errorf("codegen: missing arg %d for %s.%s", idx, res.ReceiverType, res.Name)
+			}
+			if e.exprDiverges(call.Args[idx].Value) {
+				for _, pt := range prevTemps {
+					e.emitLine("_ = " + pt)
+				}
+				_, err := e.emitExpr(call.Args[idx].Value, nil)
+				return "", true, err
+			}
+			v, err := e.emitExpr(call.Args[idx].Value, exp)
+			if err != nil {
+				return "", false, err
+			}
+			tv := e.freshTemp("_aa")
+			e.emitLine(fmt.Sprintf("%s := %s", tv, v))
+			return tv, false, nil
+		}
+
 		switch res.ReceiverType {
+		case "Int32":
+			switch res.Name {
+			case "truncFrom":
+				a0, div, err := evalArg(0, sir.TypeInt64)
+				if err != nil || div {
+					return "shrUnit{}", actualRetType, err
+				}
+				return fmt.Sprintf("shrI32TruncFrom(%s)", a0), actualRetType, nil
+			case "tryFrom":
+				a0, div, err := evalArg(0, sir.TypeInt64)
+				if err != nil || div {
+					return "shrUnit{}", actualRetType, err
+				}
+				return fmt.Sprintf("shrI32TryFrom(%s)", a0), actualRetType, nil
+			}
+		case "Int64":
+			switch res.Name {
+			case "fromInt32":
+				a0, div, err := evalArg(0, sir.TypeInt32)
+				if err != nil || div {
+					return "shrUnit{}", actualRetType, err
+				}
+				return fmt.Sprintf("shrI64FromI32(%s)", a0), actualRetType, nil
+			case "fromInt32Unsigned":
+				a0, div, err := evalArg(0, sir.TypeInt32)
+				if err != nil || div {
+					return "shrUnit{}", actualRetType, err
+				}
+				return fmt.Sprintf("shrI64FromI32Unsigned(%s)", a0), actualRetType, nil
+			case "fromHiLo":
+				a0, div, err := evalArg(0, sir.TypeInt32)
+				if err != nil || div {
+					return "shrUnit{}", actualRetType, err
+				}
+				a1, div, err := evalArg(1, sir.TypeInt32, a0)
+				if err != nil || div {
+					return "shrUnit{}", actualRetType, err
+				}
+				return fmt.Sprintf("shrI64FromHiLo(%s, %s)", a0, a1), actualRetType, nil
+			}
+		case "Float64":
+			if res.Name == "fromBits" {
+				a0, div, err := evalArg(0, sir.TypeInt64)
+				if err != nil || div {
+					return "shrUnit{}", actualRetType, err
+				}
+				return fmt.Sprintf("shrF64FromBits(%s)", a0), actualRetType, nil
+			}
+		case "String":
+			if res.Name == "fromUtf8" {
+				a0, div, err := evalArg(0, sir.TypeBytes)
+				if err != nil || div {
+					return "shrUnit{}", actualRetType, err
+				}
+				return fmt.Sprintf("shrStringFromUtf8(%s)", a0), actualRetType, nil
+			}
+		case "Bytes":
+			switch res.Name {
+			case "new":
+				return "shrBytesNew()", actualRetType, nil
+			case "withCapacity":
+				a0, div, err := evalArg(0, sir.TypeInt32)
+				if err != nil || div {
+					return "shrUnit{}", actualRetType, err
+				}
+				return fmt.Sprintf("shrBytesWithCapacity(%s, %s)", a0, sp), actualRetType, nil
+			case "fromList":
+				listI32 := &sir.NamedType{Name: "List", Kind: sir.SymBuiltin, Args: []sir.Type{sir.TypeInt32}}
+				a0, div, err := evalArg(0, listI32)
+				if err != nil || div {
+					return "shrUnit{}", actualRetType, err
+				}
+				return fmt.Sprintf("shrBytesFromList(%s)", a0), actualRetType, nil
+			}
 		case "List":
 			elemT, _ := sir.IsListType(actualRetType)
 			elemGo := e.lowerType(elemT)
-			if res.Name == "withCapacity" && len(call.Args) == 1 {
-				if e.exprDiverges(call.Args[0].Value) {
-					_, err := e.emitExpr(call.Args[0].Value, nil)
+			if res.Name == "withCapacity" {
+				a0, div, err := evalArg(0, sir.TypeInt32)
+				if err != nil || div {
 					return "shrUnit{}", actualRetType, err
 				}
-				capExpr, err := e.emitExpr(call.Args[0].Value, sir.TypeInt32)
-				if err != nil {
-					return "", nil, err
-				}
-				return fmt.Sprintf("shrListWithCapacity[%s](%s, %s)", elemGo, capExpr, sp), actualRetType, nil
+				return fmt.Sprintf("shrListWithCapacity[%s](%s, %s)", elemGo, a0, sp), actualRetType, nil
 			}
-			return fmt.Sprintf("shrListNew[%s]()", elemGo), actualRetType, nil
+			if res.Name == "new" {
+				return fmt.Sprintf("shrListNew[%s]()", elemGo), actualRetType, nil
+			}
 		case "Map":
-			kT, vT, _ := sir.IsMapType(actualRetType)
-			return fmt.Sprintf("shrMapNew[%s, %s]()", e.lowerType(kT), e.lowerType(vT)), actualRetType, nil
+			if res.Name == "new" {
+				kT, vT, _ := sir.IsMapType(actualRetType)
+				return fmt.Sprintf("shrMapNew[%s, %s]()", e.lowerType(kT), e.lowerType(vT)), actualRetType, nil
+			}
 		case "Set":
-			elemT, _ := sir.IsSetType(actualRetType)
-			return fmt.Sprintf("shrSetNew[%s]()", e.lowerType(elemT)), actualRetType, nil
+			if res.Name == "new" {
+				elemT, _ := sir.IsSetType(actualRetType)
+				return fmt.Sprintf("shrSetNew[%s]()", e.lowerType(elemT)), actualRetType, nil
+			}
 		}
+		return "", nil, fmt.Errorf("codegen: unsupported Prelude associated function %s.%s", res.ReceiverType, res.Name)
 	}
 
 	// std.net.http.HttpServer.default()
@@ -3427,13 +3545,56 @@ func (e *fnEmitter) emitCallPreludeMethod(call *cst.CallExpr, fe *cst.FieldExpr,
 		e.emitLine(fmt.Sprintf("%s := %s", recvVar, rv))
 	}
 
-	// Determine expected argument types for widening on Prelude containers (`List.push`, `Map.insert`, `Set.insert`, etc.).
+	// Determine expected argument types for widening on Prelude types & containers.
 	argExpected := make([]sir.Type, len(call.Args))
-	if nt, ok := recvType.(*sir.NamedType); ok && nt != nil && nt.Module == "" {
+	if res.ReceiverType == "Int32" && len(argExpected) >= 1 {
+		switch res.Name {
+		case "wrappingAdd", "wrappingSub", "wrappingMul", "bitAnd", "bitOr", "bitXor", "shl", "shrU", "shrS", "rotl", "rotr":
+			argExpected[0] = sir.TypeInt32
+		}
+	} else if res.ReceiverType == "Int64" && len(argExpected) >= 1 {
+		switch res.Name {
+		case "wrappingAdd", "wrappingSub", "wrappingMul", "mulHiU", "bitAnd", "bitOr", "bitXor":
+			argExpected[0] = sir.TypeInt64
+		case "shl", "shrU", "shrS", "rotl", "rotr":
+			argExpected[0] = sir.TypeInt32
+		}
+	} else if res.ReceiverType == "String" && len(argExpected) >= 1 {
+		switch res.Name {
+		case "byteAt", "getByte":
+			argExpected[0] = sir.TypeInt32
+		case "slice":
+			argExpected[0] = &sir.NamedType{Name: "Range", Kind: sir.SymBuiltin, Args: []sir.Type{sir.TypeInt32}}
+		case "startsWith", "endsWith", "contains", "indexOf", "split":
+			argExpected[0] = sir.TypeString
+		case "replace":
+			argExpected[0] = sir.TypeString
+			if len(argExpected) >= 2 {
+				argExpected[1] = sir.TypeString
+			}
+		}
+	} else if res.ReceiverType == "Bytes" && len(argExpected) >= 1 {
+		switch res.Name {
+		case "get", "byteAt", "push":
+			argExpected[0] = sir.TypeInt32
+		case "slice":
+			argExpected[0] = &sir.NamedType{Name: "Range", Kind: sir.SymBuiltin, Args: []sir.Type{sir.TypeInt32}}
+		case "append", "concat":
+			argExpected[0] = sir.TypeBytes
+		}
+	} else if nt, ok := recvType.(*sir.NamedType); ok && nt != nil && nt.Module == "" {
 		switch nt.Name {
 		case "List":
-			if len(nt.Args) == 1 && res.Name == "push" && len(argExpected) >= 1 {
-				argExpected[0] = nt.Args[0]
+			if len(nt.Args) == 1 && len(argExpected) >= 1 {
+				if res.Name == "push" {
+					argExpected[0] = nt.Args[0]
+				} else if res.Name == "append" || res.Name == "concat" {
+					argExpected[0] = nt
+				} else if res.Name == "get" {
+					argExpected[0] = sir.TypeInt32
+				} else if res.Name == "slice" {
+					argExpected[0] = &sir.NamedType{Name: "Range", Kind: sir.SymBuiltin, Args: []sir.Type{sir.TypeInt32}}
+				}
 			}
 		case "Map":
 			if len(nt.Args) == 2 {
@@ -3453,6 +3614,14 @@ func (e *fnEmitter) emitCallPreludeMethod(call *cst.CallExpr, fe *cst.FieldExpr,
 				} else if res.Name == "sameElements" && len(argExpected) >= 1 {
 					argExpected[0] = nt
 				}
+			}
+		case "Option":
+			if len(nt.Args) == 1 && res.Name == "unwrapOr" && len(argExpected) >= 1 {
+				argExpected[0] = nt.Args[0]
+			}
+		case "Result":
+			if len(nt.Args) == 2 && res.Name == "unwrapOr" && len(argExpected) >= 1 {
+				argExpected[0] = nt.Args[0]
 			}
 		}
 	}
@@ -3494,24 +3663,132 @@ func (e *fnEmitter) emitCallPreludeMethod(call *cst.CallExpr, fe *cst.FieldExpr,
 	}
 
 	switch res.ReceiverType {
+	case "Int32":
+		switch res.Name {
+		case "wrappingAdd":
+			return fmt.Sprintf("shrI32WrappingAdd(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "wrappingSub":
+			return fmt.Sprintf("shrI32WrappingSub(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "wrappingMul":
+			return fmt.Sprintf("shrI32WrappingMul(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "toFloat64":
+			return fmt.Sprintf("shrI32ToF64(%s)", recvVar), actualRetType, nil
+		case "bitAnd":
+			return fmt.Sprintf("shrI32BitAnd(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "bitOr":
+			return fmt.Sprintf("shrI32BitOr(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "bitXor":
+			return fmt.Sprintf("shrI32BitXor(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "bitNot":
+			return fmt.Sprintf("shrI32BitNot(%s)", recvVar), actualRetType, nil
+		case "shl":
+			return fmt.Sprintf("shrI32Shl(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "shrU":
+			return fmt.Sprintf("shrI32ShrU(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "shrS":
+			return fmt.Sprintf("shrI32ShrS(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "rotl":
+			return fmt.Sprintf("shrI32Rotl(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "rotr":
+			return fmt.Sprintf("shrI32Rotr(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		}
+
+	case "Int64":
+		switch res.Name {
+		case "wrappingAdd":
+			return fmt.Sprintf("shrI64WrappingAdd(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "wrappingSub":
+			return fmt.Sprintf("shrI64WrappingSub(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "wrappingMul":
+			return fmt.Sprintf("shrI64WrappingMul(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "mulHiU":
+			return fmt.Sprintf("shrI64MulHiU(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "toFloat64":
+			return fmt.Sprintf("shrI64ToF64(%s)", recvVar), actualRetType, nil
+		case "bitAnd":
+			return fmt.Sprintf("shrI64BitAnd(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "bitOr":
+			return fmt.Sprintf("shrI64BitOr(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "bitXor":
+			return fmt.Sprintf("shrI64BitXor(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "bitNot":
+			return fmt.Sprintf("shrI64BitNot(%s)", recvVar), actualRetType, nil
+		case "shl":
+			return fmt.Sprintf("shrI64Shl(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "shrU":
+			return fmt.Sprintf("shrI64ShrU(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "shrS":
+			return fmt.Sprintf("shrI64ShrS(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "rotl":
+			return fmt.Sprintf("shrI64Rotl(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "rotr":
+			return fmt.Sprintf("shrI64Rotr(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		}
+
+	case "Float64":
+		switch res.Name {
+		case "toBits":
+			return fmt.Sprintf("shrF64ToBits(%s)", recvVar), actualRetType, nil
+		case "isNaN":
+			return fmt.Sprintf("shrF64IsNaN(%s)", recvVar), actualRetType, nil
+		case "isInfinite":
+			return fmt.Sprintf("shrF64IsInfinite(%s)", recvVar), actualRetType, nil
+		case "isFinite":
+			return fmt.Sprintf("shrF64IsFinite(%s)", recvVar), actualRetType, nil
+		}
+
 	case "String":
 		switch res.Name {
 		case "len":
 			return fmt.Sprintf("shrStringLen(%s, %s)", recvVar, sp), actualRetType, nil
 		case "startsWith":
 			return fmt.Sprintf("shrStringStartsWith(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "endsWith":
+			return fmt.Sprintf("shrStringEndsWith(%s, %s)", recvVar, argVars[0]), actualRetType, nil
 		case "contains":
 			return fmt.Sprintf("shrStringContains(%s, %s)", recvVar, argVars[0]), actualRetType, nil
 		case "isEmpty":
 			return fmt.Sprintf("shrStringIsEmpty(%s)", recvVar), actualRetType, nil
 		case "trim":
 			return fmt.Sprintf("shrStringTrim(%s)", recvVar), actualRetType, nil
+		case "byteAt":
+			return fmt.Sprintf("shrStringByteAt(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "getByte":
+			return fmt.Sprintf("shrStringGetByte(%s, %s)", recvVar, argVars[0]), actualRetType, nil
+		case "slice":
+			return fmt.Sprintf("shrStringSlice(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "toBytes":
+			return fmt.Sprintf("shrStringToBytes(%s)", recvVar), actualRetType, nil
+		case "indexOf":
+			return fmt.Sprintf("shrStringIndexOf(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "split":
+			return fmt.Sprintf("shrStringSplit(%s, %s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "replace":
+			return fmt.Sprintf("shrStringReplace(%s, %s, %s, %s)", recvVar, argVars[0], argVars[1], sp), actualRetType, nil
 		}
 
 	case "Bytes":
 		switch res.Name {
 		case "len":
 			return fmt.Sprintf("%s.len(%s)", recvVar, sp), actualRetType, nil
+		case "isEmpty":
+			return fmt.Sprintf("%s.isEmpty()", recvVar), actualRetType, nil
+		case "get":
+			return fmt.Sprintf("%s.get(%s)", recvVar, argVars[0]), actualRetType, nil
+		case "byteAt":
+			return fmt.Sprintf("%s.byteAt(%s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "push":
+			upd := e.freshTemp("_bupd")
+			e.emitLine(fmt.Sprintf("%s := %s.push(%s, %s)", upd, recvVar, argVars[0], sp))
+			e.writePlaceExpr(recvPlace, upd)
+			return "shrUnit{}", sir.TypeUnit, nil
+		case "append":
+			upd := e.freshTemp("_bupd")
+			e.emitLine(fmt.Sprintf("%s := %s.append(%s, %s)", upd, recvVar, argVars[0], sp))
+			e.writePlaceExpr(recvPlace, upd)
+			return "shrUnit{}", sir.TypeUnit, nil
+		case "concat":
+			return fmt.Sprintf("%s.concat(%s, %s)", recvVar, argVars[0], sp), actualRetType, nil
 		case "slice":
 			return fmt.Sprintf("%s.slice(%s, %s)", recvVar, argVars[0], sp), actualRetType, nil
 		case "compact":
@@ -3526,7 +3803,25 @@ func (e *fnEmitter) emitCallPreludeMethod(call *cst.CallExpr, fe *cst.FieldExpr,
 			return fmt.Sprintf("%s.isEmpty()", recvVar), actualRetType, nil
 		case "push":
 			upd := e.freshTemp("_lupd")
-			e.emitLine(fmt.Sprintf("%s := %s.push(%s)", upd, recvVar, argVars[0]))
+			e.emitLine(fmt.Sprintf("%s := %s.push(%s, %s)", upd, recvVar, argVars[0], sp))
+			e.writePlaceExpr(recvPlace, upd)
+			return "shrUnit{}", sir.TypeUnit, nil
+		case "pop":
+			upd := e.freshTemp("_lupd")
+			popped := e.freshTemp("_lpop")
+			e.emitLine(fmt.Sprintf("%s, %s := %s.pop()", upd, popped, recvVar))
+			e.writePlaceExpr(recvPlace, upd)
+			return popped, actualRetType, nil
+		case "append":
+			upd := e.freshTemp("_lupd")
+			e.emitLine(fmt.Sprintf("%s := %s.append(%s, %s)", upd, recvVar, argVars[0], sp))
+			e.writePlaceExpr(recvPlace, upd)
+			return "shrUnit{}", sir.TypeUnit, nil
+		case "concat":
+			return fmt.Sprintf("%s.concat(%s, %s)", recvVar, argVars[0], sp), actualRetType, nil
+		case "clear":
+			upd := e.freshTemp("_lupd")
+			e.emitLine(fmt.Sprintf("%s := %s.clear()", upd, recvVar))
 			e.writePlaceExpr(recvPlace, upd)
 			return "shrUnit{}", sir.TypeUnit, nil
 		case "slice":
@@ -3563,6 +3858,12 @@ func (e *fnEmitter) emitCallPreludeMethod(call *cst.CallExpr, fe *cst.FieldExpr,
 			return rem, actualRetType, nil
 		case "sameEntries":
 			return fmt.Sprintf("%s.sameEntries(%s, %s, %s)", recvVar, argVars[0], kRep, vRep), actualRetType, nil
+		case "keys":
+			return fmt.Sprintf("%s.keys()", recvVar), actualRetType, nil
+		case "values":
+			return fmt.Sprintf("%s.values()", recvVar), actualRetType, nil
+		case "entries":
+			return fmt.Sprintf("%s.entries()", recvVar), actualRetType, nil
 		}
 
 	case "Set":
@@ -3588,6 +3889,30 @@ func (e *fnEmitter) emitCallPreludeMethod(call *cst.CallExpr, fe *cst.FieldExpr,
 			return rem, actualRetType, nil
 		case "sameElements":
 			return fmt.Sprintf("%s.sameElements(%s, %s)", recvVar, argVars[0], tRep), actualRetType, nil
+		}
+
+	case "Option":
+		switch res.Name {
+		case "isSome":
+			return fmt.Sprintf("%s.isSome()", recvVar), actualRetType, nil
+		case "isNone":
+			return fmt.Sprintf("%s.isNone()", recvVar), actualRetType, nil
+		case "unwrapOr":
+			return fmt.Sprintf("%s.unwrapOr(%s)", recvVar, argVars[0]), actualRetType, nil
+		}
+
+	case "Result":
+		switch res.Name {
+		case "isOk":
+			return fmt.Sprintf("(%s.isOk)", recvVar), actualRetType, nil
+		case "isErr":
+			return fmt.Sprintf("%s.isErr()", recvVar), actualRetType, nil
+		case "ok":
+			return fmt.Sprintf("%s.okOpt()", recvVar), actualRetType, nil
+		case "err":
+			return fmt.Sprintf("%s.errOpt()", recvVar), actualRetType, nil
+		case "unwrapOr":
+			return fmt.Sprintf("%s.unwrapOr(%s)", recvVar, argVars[0]), actualRetType, nil
 		}
 	}
 

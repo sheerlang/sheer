@@ -401,11 +401,24 @@ func StrContains(s, sub Expr) Expr {
 func StrPrefixOf(p, s Expr) Expr {
 	return CallExpr("str.prefixof", sir.TypeBool, p, s)
 }
+func StrSuffixOf(suf, s Expr) Expr {
+	return CallExpr("str.suffixof", sir.TypeBool, suf, s)
+}
+func StrReplaceAll(s, old, repl Expr) Expr {
+	return CallExpr("str.replace_all", sir.TypeString, s, old, repl)
+}
+func StrIndexOf(s, sub, off Expr) Expr {
+	return CallExpr("str.indexof", sir.TypeInt32, s, sub, off)
+}
 func StrAt(s, i Expr) Expr           { return CallExpr("str.at", sir.TypeString, s, i) }
 func StrSubstr(s, off, ln Expr) Expr { return CallExpr("str.substr", sir.TypeString, s, off, ln) }
 func StrToCode(s Expr) Expr          { return CallExpr("str.to_code", sir.TypeInt32, s) }
+func StrFromCode(c Expr) Expr        { return CallExpr("str.from_code", sir.TypeString, c) }
 func StrInByteRe(s Expr) Expr {
 	return CallExpr("str.in_re", sir.TypeBool, s, SymExpr("shr_byte_re", nil))
+}
+func StrInUtf8Re(s Expr) Expr {
+	return CallExpr("str.in_re", sir.TypeBool, s, SymExpr("shr_utf8_re", nil))
 }
 
 // And combines boolean expressions into a conjunction.
@@ -519,6 +532,13 @@ func FormatBigInt(v *big.Int) string {
 	return v.String()
 }
 
+// CollQuantAccessors supplies datatype selector/constructor names needed when
+// serializing non-Skolemized collection quantifiers over Set<T> and Map<K, V>.
+type CollQuantAccessors struct {
+	SetSeq    func(sir.Type) string
+	MapAccess func(collType, elemType sir.Type) (keysSel, valsSel, entryCtor string)
+}
+
 // SMT serializes e into canonical SMT-LIB2 syntax.
 func (e Expr) SMT() string {
 	var b strings.Builder
@@ -529,12 +549,24 @@ func (e Expr) SMT() string {
 // SMTWithSeqAccessor serializes e into canonical SMT-LIB2 syntax, using setSeqAccessor
 // to extract the underlying `(Seq ...)` from a `Set` term inside non-Skolemized quantifiers.
 func (e Expr) SMTWithSeqAccessor(setSeqAccessor func(sir.Type) string) string {
+	var acc *CollQuantAccessors
+	if setSeqAccessor != nil {
+		acc = &CollQuantAccessors{SetSeq: setSeqAccessor}
+	}
 	var b strings.Builder
-	e.writeSMT(&b, setSeqAccessor)
+	e.writeSMT(&b, acc)
 	return b.String()
 }
 
-func (e Expr) writeSMT(b *strings.Builder, setSeqAccessor func(sir.Type) string) {
+// SMTWithCollAccessors serializes e into canonical SMT-LIB2 syntax using acc for
+// Set and Map collection quantifiers.
+func (e Expr) SMTWithCollAccessors(acc *CollQuantAccessors) string {
+	var b strings.Builder
+	e.writeSMT(&b, acc)
+	return b.String()
+}
+
+func (e Expr) writeSMT(b *strings.Builder, acc *CollQuantAccessors) {
 	switch e.Kind {
 	case ExprBool:
 		if e.BoolVal {
@@ -559,13 +591,13 @@ func (e Expr) writeSMT(b *strings.Builder, setSeqAccessor func(sir.Type) string)
 		b.WriteString(e.Op)
 		for _, arg := range e.Args {
 			b.WriteByte(' ')
-			arg.writeSMT(b, setSeqAccessor)
+			arg.writeSMT(b, acc)
 		}
 		b.WriteByte(')')
 	case ExprLet:
 		if len(e.Bindings) == 0 {
 			if e.Body != nil {
-				e.Body.writeSMT(b, setSeqAccessor)
+				e.Body.writeSMT(b, acc)
 			}
 			return
 		}
@@ -577,12 +609,12 @@ func (e Expr) writeSMT(b *strings.Builder, setSeqAccessor func(sir.Type) string)
 			b.WriteByte('(')
 			b.WriteString(bind.Name)
 			b.WriteByte(' ')
-			bind.Value.writeSMT(b, setSeqAccessor)
+			bind.Value.writeSMT(b, acc)
 			b.WriteByte(')')
 		}
 		b.WriteString(") ")
 		if e.Body != nil {
-			e.Body.writeSMT(b, setSeqAccessor)
+			e.Body.writeSMT(b, acc)
 		}
 		b.WriteByte(')')
 	case ExprForall, ExprExists:
@@ -601,7 +633,7 @@ func (e Expr) writeSMT(b *strings.Builder, setSeqAccessor func(sir.Type) string)
 			b.WriteString(comb)
 			b.WriteString(" (and (<= ")
 			if e.QLo != nil {
-				e.QLo.writeSMT(b, setSeqAccessor)
+				e.QLo.writeSMT(b, acc)
 			} else {
 				b.WriteByte('0')
 			}
@@ -611,28 +643,68 @@ func (e Expr) writeSMT(b *strings.Builder, setSeqAccessor func(sir.Type) string)
 			b.WriteString(e.QVar)
 			b.WriteByte(' ')
 			if e.QHi != nil {
-				e.QHi.writeSMT(b, setSeqAccessor)
+				e.QHi.writeSMT(b, acc)
 			} else {
 				b.WriteByte('0')
 			}
 			b.WriteString(")) ")
 			if e.Body != nil {
-				e.Body.writeSMT(b, setSeqAccessor)
+				e.Body.writeSMT(b, acc)
 			} else {
 				b.WriteString("true")
 			}
 			b.WriteString("))")
 			return
 		}
-		// Collection quantifier: iterate index __qi over underlying (Seq ...).
+		// Collection quantifier: iterate index __qi over underlying (Seq ...), or Map keys/vals.
 		idxVar := "__qi_" + e.QVar
-		seqExpr := Expr{}
+		collExpr := Expr{}
 		if e.QColl != nil {
-			seqExpr = *e.QColl
+			collExpr = *e.QColl
 		}
-		if _, isSet := sir.IsSetType(e.QCollType); isSet && setSeqAccessor != nil {
-			if acc := setSeqAccessor(e.QCollType); acc != "" {
-				seqExpr = CallExpr(acc, nil, seqExpr)
+		if _, _, isMap := sir.IsMapType(e.QCollType); isMap && acc != nil && acc.MapAccess != nil {
+			keysSel, valsSel, entryCtor := acc.MapAccess(e.QCollType, e.QElemType)
+			if keysSel != "" && valsSel != "" && entryCtor != "" {
+				ksExpr := CallExpr(keysSel, nil, collExpr)
+				vsExpr := CallExpr(valsSel, nil, collExpr)
+				b.WriteByte('(')
+				b.WriteString(qOp)
+				b.WriteString(" ((")
+				b.WriteString(idxVar)
+				b.WriteString(" Int)) (")
+				b.WriteString(comb)
+				b.WriteString(" (and (<= 0 ")
+				b.WriteString(idxVar)
+				b.WriteString(") (< ")
+				b.WriteString(idxVar)
+				b.WriteString(" (seq.len ")
+				ksExpr.writeSMT(b, acc)
+				b.WriteString("))) (let ((")
+				b.WriteString(e.QVar)
+				b.WriteString(" (")
+				b.WriteString(entryCtor)
+				b.WriteString(" (seq.nth ")
+				ksExpr.writeSMT(b, acc)
+				b.WriteByte(' ')
+				b.WriteString(idxVar)
+				b.WriteString(") (seq.nth ")
+				vsExpr.writeSMT(b, acc)
+				b.WriteByte(' ')
+				b.WriteString(idxVar)
+				b.WriteString(")))) ")
+				if e.Body != nil {
+					e.Body.writeSMT(b, acc)
+				} else {
+					b.WriteString("true")
+				}
+				b.WriteString(")))")
+				return
+			}
+		}
+		seqExpr := collExpr
+		if _, isSet := sir.IsSetType(e.QCollType); isSet && acc != nil && acc.SetSeq != nil {
+			if sAcc := acc.SetSeq(e.QCollType); sAcc != "" {
+				seqExpr = CallExpr(sAcc, nil, seqExpr)
 			}
 		}
 		b.WriteByte('(')
@@ -646,16 +718,16 @@ func (e Expr) writeSMT(b *strings.Builder, setSeqAccessor func(sir.Type) string)
 		b.WriteString(") (< ")
 		b.WriteString(idxVar)
 		b.WriteString(" (seq.len ")
-		seqExpr.writeSMT(b, setSeqAccessor)
+		seqExpr.writeSMT(b, acc)
 		b.WriteString("))) (let ((")
 		b.WriteString(e.QVar)
 		b.WriteString(" (seq.nth ")
-		seqExpr.writeSMT(b, setSeqAccessor)
+		seqExpr.writeSMT(b, acc)
 		b.WriteByte(' ')
 		b.WriteString(idxVar)
 		b.WriteString("))) ")
 		if e.Body != nil {
-			e.Body.writeSMT(b, setSeqAccessor)
+			e.Body.writeSMT(b, acc)
 		} else {
 			b.WriteString("true")
 		}

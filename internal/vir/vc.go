@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/sir"
@@ -40,6 +41,13 @@ type recordedSameOp struct {
 	call  Expr
 }
 
+// recordedUtf8Term tracks a String-producing term guaranteed to be valid UTF-8
+// (such as String.slice after boundary AoRTE, String.replace, String.trim, interpolation).
+type recordedUtf8Term struct {
+	term  Expr
+	guard Expr
+}
+
 // trackedTerm associates a lowered VIR expression with its semantic type and
 // whether it carries ParamInv (includes <= MaxInt32 length bounds) or only StructuralInv.
 type trackedTerm struct {
@@ -69,6 +77,7 @@ type vcBuildInput struct {
 	mapOps                   []recordedMapOp
 	setOps                   []recordedSetOp
 	sameOps                  []recordedSameOp
+	utf8Terms                []recordedUtf8Term
 	invBuilder               func(term Expr, t sir.Type, isParam bool, truncated *bool) []Expr
 	hasTruncatedRecursiveInv bool
 	env                      *progEnv
@@ -111,16 +120,28 @@ func finalizeVC(in vcBuildInput) *VC {
 	tracked = append(tracked, in.tracked...)
 	skCounter := 0
 
-	// Helper to get sequence expression for a List or Set.
-	seqOfColl := func(coll Expr, collType sir.Type) (Expr, *TypeEntry, bool) {
+	// Helper to get sequence length & element expression for List, Set, or Map.
+	collLenAndElem := func(coll Expr, collType, elemType sir.Type, idx Expr) (lenSeq Expr, elem Expr, elemEntry *TypeEntry) {
 		if elemT, ok := sir.IsListType(collType); ok {
-			return coll, reg.Register(elemT, in.env.lookupType), false
+			return coll, SeqNth(coll, idx, elemT), reg.Register(elemT, in.env.lookupType)
 		}
 		if elemT, ok := sir.IsSetType(collType); ok {
 			setEntry := reg.Register(collType, in.env.lookupType)
-			return CallExpr(setEntry.SetSeqSel, nil, coll), reg.Register(elemT, in.env.lookupType), true
+			q := CallExpr(setEntry.SetSeqSel, nil, coll)
+			return q, SeqNth(q, idx, elemT), reg.Register(elemT, in.env.lookupType)
 		}
-		return coll, nil, false
+		if kT, vT, ok := sir.IsMapType(collType); ok {
+			mapEntry := reg.Register(collType, in.env.lookupType)
+			ks := CallExpr(mapEntry.MapKeysSel, nil, coll)
+			vs := CallExpr(mapEntry.MapValsSel, nil, coll)
+			et := elemType
+			if et == nil {
+				et = &sir.NamedType{Module: "", Name: "MapEntry", Kind: sir.SymStruct, Args: []sir.Type{kT, vT}}
+			}
+			entryEn := reg.Register(et, in.env.lookupType)
+			return ks, CallExpr(entryEn.Ctor, et, SeqNth(ks, idx, kT), SeqNth(vs, idx, vT)), entryEn
+		}
+		return coll, SeqNth(coll, idx, elemType), nil
 	}
 
 	// Skolemize an existential assertion (or negated universal goal) per M5.
@@ -156,9 +177,8 @@ func finalizeVC(in vcBuildInput) *VC {
 						skolemizePositive(Not(inst), out)
 					}
 				} else if inner.QColl != nil {
-					seqExpr, elemEntry, _ := seqOfColl(*inner.QColl, inner.QCollType)
-					*out = append(*out, Le(IntExpr(0), skSym), Lt(skSym, SeqLen(seqExpr)))
-					nthExpr := SeqNth(seqExpr, skSym, inner.QElemType)
+					lenSeq, nthExpr, elemEntry := collLenAndElem(*inner.QColl, inner.QCollType, inner.QElemType, skSym)
+					*out = append(*out, Le(IntExpr(0), skSym), Lt(skSym, SeqLen(lenSeq)))
 					if elemEntry != nil {
 						isParam := isTrackedAsParam(*inner.QColl, tracked)
 						tracked = append(tracked, trackedTerm{expr: nthExpr, typ: inner.QElemType, isParam: isParam})
@@ -203,9 +223,8 @@ func finalizeVC(in vcBuildInput) *VC {
 					skolemizePositive(inst, out)
 				}
 			} else if e.QColl != nil {
-				seqExpr, elemEntry, _ := seqOfColl(*e.QColl, e.QCollType)
-				*out = append(*out, Le(IntExpr(0), skSym), Lt(skSym, SeqLen(seqExpr)))
-				nthExpr := SeqNth(seqExpr, skSym, e.QElemType)
+				lenSeq, nthExpr, elemEntry := collLenAndElem(*e.QColl, e.QCollType, e.QElemType, skSym)
+				*out = append(*out, Le(IntExpr(0), skSym), Lt(skSym, SeqLen(lenSeq)))
 				if elemEntry != nil {
 					isParam := isTrackedAsParam(*e.QColl, tracked)
 					tracked = append(tracked, trackedTerm{expr: nthExpr, typ: e.QElemType, isParam: isParam})
@@ -246,23 +265,39 @@ func finalizeVC(in vcBuildInput) *VC {
 	baseAssertions := append([]Expr(nil), assertions...)
 
 	// -------------------------------------------------------------------------
-	// Ground Term Harvesting & Quantifier-Free Ground Instantiation (P0-4, M2, M5)
+	// Ground Term Harvesting & Quantifier-Free Ground Instantiation (P0-4, M2, M5, M1)
 	// -------------------------------------------------------------------------
-	extraLemmas := buildGroundLemmas(in.env, decls, assertions, tracked, in.mapOps, in.setOps, in.sameOps, in.invBuilder, &invTruncated)
+	extraLemmas, rawAxioms := buildGroundLemmas(in.env, in.polarity, decls, assertions, tracked, in.mapOps, in.setOps, in.sameOps, in.utf8Terms, in.invBuilder, &invTruncated)
 	for _, l := range extraLemmas {
 		fl := Fold(l)
 		if fl.IsValid() && !(fl.Kind == ExprBool && fl.BoolVal) {
 			assertions = append(assertions, fl)
 		}
 	}
-
-	// Emit SMT-LIB2 script (inside push/pop).
-	setSeqAcc := func(t sir.Type) string {
-		e := reg.Register(t, in.env.lookupType)
-		return e.SetSeqSel
+	for _, ax := range rawAxioms {
+		if ax.IsValid() {
+			assertions = append(assertions, ax)
+		}
 	}
 
-	script := formatVCScript(decls, assertions, setSeqAcc)
+	// Emit SMT-LIB2 script (inside push/pop).
+	collAcc := &CollQuantAccessors{
+		SetSeq: func(t sir.Type) string {
+			e := reg.Register(t, in.env.lookupType)
+			return e.SetSeqSel
+		},
+		MapAccess: func(collType, elemType sir.Type) (string, string, string) {
+			me := reg.Register(collType, in.env.lookupType)
+			et := elemType
+			if et == nil && me.Key != nil && me.Val != nil {
+				et = &sir.NamedType{Module: "", Name: "MapEntry", Kind: sir.SymStruct, Args: []sir.Type{me.Key.Type, me.Val.Type}}
+			}
+			ee := reg.Register(et, in.env.lookupType)
+			return me.MapKeysSel, me.MapValsSel, ee.Ctor
+		},
+	}
+
+	script := formatVCScript(decls, assertions, collAcc)
 
 	vc := &VC{
 		ID:           in.id,
@@ -272,22 +307,22 @@ func finalizeVC(in vcBuildInput) *VC {
 		Package:      in.pkgName,
 		IsDependency: in.isDependency,
 		DeclName:     in.declName,
-		File:        in.file,
-		Span:        in.span,
-		Message:     in.message,
-		Clause:      in.clause,
-		Decls:       decls,
-		Hypotheses:  hyps,
-		Goal:        goal,
-		WitnessSyms: in.witnessSyms,
-		Script:      script,
+		File:         in.file,
+		Span:         in.span,
+		Message:      in.message,
+		Clause:       in.clause,
+		Decls:        decls,
+		Hypotheses:   hyps,
+		Goal:         goal,
+		WitnessSyms:  in.witnessSyms,
+		Script:       script,
 	}
 
 	// -------------------------------------------------------------------------
 	// M3: VC-VACUITY ExactForSat / ExactUnderCap / CappedRetryScript
 	// -------------------------------------------------------------------------
 	if in.polarity == VCPolaritySat {
-		computeVacuityExactnessAndRetry(vc, in, decls, baseAssertions, setSeqAcc, invTruncated)
+		computeVacuityExactnessAndRetry(vc, in, decls, baseAssertions, collAcc, invTruncated)
 	}
 
 	return vc
@@ -303,7 +338,7 @@ func isTrackedAsParam(coll Expr, tracked []trackedTerm) bool {
 	return false
 }
 
-func formatVCScript(decls []SymDecl, assertions []Expr, setSeqAcc func(sir.Type) string) string {
+func formatVCScript(decls []SymDecl, assertions []Expr, collAcc *CollQuantAccessors) string {
 	var b strings.Builder
 	for _, d := range decls {
 		fmt.Fprintf(&b, "(declare-const %s %s)\n", d.Name, d.Sort)
@@ -316,7 +351,7 @@ func formatVCScript(decls []SymDecl, assertions []Expr, setSeqAcc func(sir.Type)
 		if a.Kind == ExprBool && a.BoolVal {
 			continue
 		}
-		s := a.SMTWithSeqAccessor(setSeqAcc)
+		s := a.SMTWithCollAccessors(collAcc)
 		if seen[s] {
 			continue
 		}
@@ -346,19 +381,22 @@ type groundTerm struct {
 
 func buildGroundLemmas(
 	env *progEnv,
+	polarity VCPolarity,
 	decls []SymDecl,
 	assertions []Expr,
 	tracked []trackedTerm,
 	mapOps []recordedMapOp,
 	setOps []recordedSetOp,
 	sameOps []recordedSameOp,
+	utf8Terms []recordedUtf8Term,
 	invBuilder func(term Expr, t sir.Type, isParam bool, truncated *bool) []Expr,
 	invTruncated *bool,
-) []Expr {
+) ([]Expr, []Expr) {
 	reg := env.reg
 	var lemmas []Expr
+	var rawAxioms []Expr
 
-	// Collect ground collections, indices, typed ground terms, trim calls, fmt calls, seq_eq calls.
+	// Collect ground collections, indices, typed ground terms, trim/fmt/seq_eq/M1 UF calls, string literals.
 	var colls []groundColl
 	collSeen := make(map[string]bool)
 	var intIndices []Expr
@@ -374,6 +412,11 @@ func buildGroundLemmas(
 	fmtSeen := make(map[string]bool)
 	var seqEqCalls []Expr
 	seqEqSeen := make(map[string]bool)
+	var m1Calls []Expr
+	m1Seen := make(map[string]bool)
+	var strLits []Expr
+	strLitSeen := make(map[string]bool)
+	hasUtf8Valid := false
 
 	addIndex := func(e Expr) {
 		s := e.SMT()
@@ -473,6 +516,10 @@ func buildGroundLemmas(
 			addTerm(e, "Bool")
 		case ExprString:
 			addTerm(e, "String")
+			if !strLitSeen[e.StrVal] {
+				strLitSeen[e.StrVal] = true
+				strLits = append(strLits, e)
+			}
 		case ExprFloat:
 			addTerm(e, "Float64")
 		case ExprSym:
@@ -521,6 +568,16 @@ func buildGroundLemmas(
 				if !seqEqSeen[s] {
 					seqEqSeen[s] = true
 					seqEqCalls = append(seqEqCalls, e)
+				}
+			}
+			if e.Op == "shr_utf8_valid" {
+				hasUtf8Valid = true
+			}
+			if isM1GroundLemmaOp(e.Op) && !exprMentionsAny(e, boundVars) {
+				s := e.SMT()
+				if !m1Seen[s] {
+					m1Seen[s] = true
+					m1Calls = append(m1Calls, e)
 				}
 			}
 			if e.Type != nil && !exprMentionsAny(e, boundVars) {
@@ -916,8 +973,529 @@ func buildGroundLemmas(
 		}
 	}
 
+	// 9. M1 Opus B4/B5/B3/B2 Guarded Ground Lemmas.
+	for _, mc := range m1Calls {
+		lemmas = append(lemmas, buildM1CallGroundLemmas(env, mc, intIndices, hasUtf8Valid)...)
+	}
+
+	// 10. Opus B2: Safe UTF-8 validity assertions ONLY when `shr_utf8_valid` is referenced in this VC!
+	// NEVER assert shr_utf8_valid on Bytes / bytes_raw or arbitrary ite arms!
+	if hasUtf8Valid {
+		// Concrete string literals (including raw bytes inside mk_bytes!) get exact utf8.ValidString truth values.
+		// Placed in rawAxioms so Fold does not simplify `(shr_utf8_valid lit)` to `true` and drop the axiom!
+		for _, lit := range strLits {
+			if utf8.ValidString(lit.StrVal) {
+				rawAxioms = append(rawAxioms, CallExpr("shr_utf8_valid", sir.TypeBool, lit))
+			} else {
+				rawAxioms = append(rawAxioms, Not(CallExpr("shr_utf8_valid", sir.TypeBool, lit)))
+			}
+		}
+		// String-typed decls & tracked terms (recursively traversing composites, NEVER descending into Bytes!).
+		utf8TermSeen := make(map[string]bool)
+		emitUtf8ForTyped := func(term Expr, t sir.Type) {
+			if !term.IsValid() || t == nil {
+				return
+			}
+			key := term.SMT()
+			if utf8TermSeen[key] {
+				return
+			}
+			utf8TermSeen[key] = true
+			lemmas = append(lemmas, buildUtf8ValidForTypedTerm(env, term, t, intIndices, nil)...)
+		}
+		for _, d := range decls {
+			if d.Type != nil {
+				sym := SymExpr(d.Name, d.Type)
+				emitUtf8ForTyped(sym, d.Type)
+				if polarity == VCPolaritySat && isStringType(d.Type) {
+					lemmas = append(lemmas, StrInUtf8Re(sym))
+				}
+			}
+		}
+		for _, tr := range tracked {
+			if tr.typ != nil {
+				emitUtf8ForTyped(tr.expr, tr.typ)
+			}
+		}
+		for _, ut := range utf8Terms {
+			if ut.term.IsValid() {
+				emitGuarded(ut.guard, CallExpr("shr_utf8_valid", sir.TypeBool, ut.term))
+			}
+		}
+		for _, tc := range trimCalls {
+			lemmas = append(lemmas, CallExpr("shr_utf8_valid", sir.TypeBool, tc))
+		}
+		for _, fc := range fmtCalls {
+			lemmas = append(lemmas, CallExpr("shr_utf8_valid", sir.TypeBool, fc))
+		}
+	}
+
 	_ = termsBySortOrder
-	return lemmas
+	return lemmas, rawAxioms
+}
+
+func isM1GroundLemmaOp(op string) bool {
+	switch op {
+	case "shr_wmul_i32", "shr_wmul_i64",
+		"shr_band_i32", "shr_band_i64",
+		"shr_bor_i32", "shr_bor_i64",
+		"shr_bxor_i32", "shr_bxor_i64",
+		"shr_shl_i32", "shr_shl_i64",
+		"shr_shru_i32", "shr_shru_i64",
+		"shr_shrs_i32", "shr_shrs_i64",
+		"shr_rotl_i32", "shr_rotl_i64",
+		"shr_rotr_i32", "shr_rotr_i64",
+		"shr_mul_hi_u64",
+		"shr_i64_to_f64",
+		"shr_f64_to_bits", "shr_f64_from_bits",
+		"shr_is_utf8_boundary",
+		"shr_str_split",
+		"shr_bytes_from_list":
+		return true
+	}
+	return strings.HasPrefix(op, "shr_map_entries_")
+}
+
+func isStringType(t sir.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = sir.Prune(t)
+	if pt, ok := t.(*sir.PrimType); ok {
+		return pt.Kind == sir.PrimString
+	}
+	if nt, ok := t.(*sir.NamedType); ok {
+		return nt.Module == "" && nt.Name == "String"
+	}
+	return false
+}
+
+// buildUtf8ValidForTypedTerm emits `(shr_utf8_valid ...)` ONLY for String-typed leaves
+// reachable from a typed Sheer value, strictly skipping TEBytes so Bytes raw data
+// NEVER leaks shr_utf8_valid (Opus B2).
+func buildUtf8ValidForTypedTerm(env *progEnv, term Expr, t sir.Type, intIndices []Expr, visited []string) []Expr {
+	if !term.IsValid() || t == nil {
+		return nil
+	}
+	t = sir.Prune(t)
+	if t == nil || sir.IsErrorType(t) {
+		return nil
+	}
+	en := env.reg.Register(t, env.lookupType)
+	if slices.Contains(visited, en.ShapeKey) {
+		return nil
+	}
+	nextVisited := append(visited, en.ShapeKey)
+
+	switch en.Kind {
+	case TEPrim:
+		if isStringType(t) {
+			return []Expr{CallExpr("shr_utf8_valid", sir.TypeBool, term)}
+		}
+		return nil
+	case TEBytes:
+		// CRITICAL (Opus B2): NEVER assert shr_utf8_valid on Bytes!
+		return nil
+	case TEList:
+		var out []Expr
+		for _, idx := range intIndices {
+			sub := buildUtf8ValidForTypedTerm(env, SeqNth(term, idx, en.Elem.Type), en.Elem.Type, intIndices, nextVisited)
+			if len(sub) > 0 {
+				out = append(out, Implies(And(Le(IntExpr(0), idx), Lt(idx, SeqLen(term))), And(sub...)))
+			}
+		}
+		return out
+	case TESet:
+		var out []Expr
+		q := CallExpr(en.SetSeqSel, nil, term)
+		for _, idx := range intIndices {
+			sub := buildUtf8ValidForTypedTerm(env, SeqNth(q, idx, en.Elem.Type), en.Elem.Type, intIndices, nextVisited)
+			if len(sub) > 0 {
+				out = append(out, Implies(And(Le(IntExpr(0), idx), Lt(idx, SeqLen(q))), And(sub...)))
+			}
+		}
+		return out
+	case TEMap:
+		var out []Expr
+		ks := CallExpr(en.MapKeysSel, nil, term)
+		vs := CallExpr(en.MapValsSel, nil, term)
+		for _, idx := range intIndices {
+			var conj []Expr
+			conj = append(conj, buildUtf8ValidForTypedTerm(env, SeqNth(ks, idx, en.Key.Type), en.Key.Type, intIndices, nextVisited)...)
+			conj = append(conj, buildUtf8ValidForTypedTerm(env, SeqNth(vs, idx, en.Val.Type), en.Val.Type, intIndices, nextVisited)...)
+			if len(conj) > 0 {
+				out = append(out, Implies(And(Le(IntExpr(0), idx), Lt(idx, SeqLen(ks))), And(conj...)))
+			}
+		}
+		return out
+	case TEOption:
+		sub := buildUtf8ValidForTypedTerm(env, CallExpr(en.SomeSel, en.Elem.Type, term), en.Elem.Type, intIndices, nextVisited)
+		if len(sub) > 0 {
+			return []Expr{Implies(CallExpr("(_ is "+en.SomeCtor+")", sir.TypeBool, term), And(sub...))}
+		}
+		return nil
+	case TEResult:
+		var out []Expr
+		subOk := buildUtf8ValidForTypedTerm(env, CallExpr(en.OkSel, en.Key.Type, term), en.Key.Type, intIndices, nextVisited)
+		if len(subOk) > 0 {
+			out = append(out, Implies(CallExpr("(_ is "+en.OkCtor+")", sir.TypeBool, term), And(subOk...)))
+		}
+		subErr := buildUtf8ValidForTypedTerm(env, CallExpr(en.ErrSel, en.Val.Type, term), en.Val.Type, intIndices, nextVisited)
+		if len(subErr) > 0 {
+			out = append(out, Implies(CallExpr("(_ is "+en.ErrCtor+")", sir.TypeBool, term), And(subErr...)))
+		}
+		return out
+	case TEWrapper:
+		return buildUtf8ValidForTypedTerm(env, CallExpr(en.WrapValSel, en.Elem.Type, term), en.Elem.Type, intIndices, nextVisited)
+	case TETask:
+		return buildUtf8ValidForTypedTerm(env, CallExpr(en.TaskValSel, en.Elem.Type, term), en.Elem.Type, intIndices, nextVisited)
+	case TEStruct, TEActor:
+		var out []Expr
+		for _, f := range en.Fields {
+			sub := buildUtf8ValidForTypedTerm(env, CallExpr(f.Selector, f.Type, term), f.Type, intIndices, nextVisited)
+			if en.NeedsBottom && len(sub) > 0 {
+				out = append(out, Implies(CallExpr("(_ is "+en.Ctor+")", sir.TypeBool, term), And(sub...)))
+			} else {
+				out = append(out, sub...)
+			}
+		}
+		return out
+	case TEEnum:
+		var out []Expr
+		for _, vr := range en.Variants {
+			var conj []Expr
+			for pi, sel := range vr.Selectors {
+				conj = append(conj, buildUtf8ValidForTypedTerm(env, CallExpr(sel, vr.Types[pi], term), vr.Types[pi], intIndices, nextVisited)...)
+			}
+			if len(conj) > 0 {
+				out = append(out, Implies(CallExpr("(_ is "+vr.Ctor+")", sir.TypeBool, term), And(conj...)))
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func buildM1CallGroundLemmas(env *progEnv, t Expr, intIndices []Expr, hasUtf8Valid bool) []Expr {
+	reg := env.reg
+	var out []Expr
+
+	switch t.Op {
+	case "shr_wmul_i32", "shr_wmul_i64":
+		if len(t.Args) != 2 {
+			return nil
+		}
+		a, b := t.Args[0], t.Args[1]
+		inW, wsub, typ := InI32, "shr_wsub_i32", sir.TypeInt32
+		if t.Op == "shr_wmul_i64" {
+			inW, wsub, typ = InI64, "shr_wsub_i64", sir.TypeInt64
+		}
+		g := And(inW(a), inW(b))
+		out = append(out,
+			Implies(g, inW(t)),
+			Implies(And(g, Eq(a, IntExpr(0))), Eq(t, IntExpr(0))),
+			Implies(And(g, Eq(b, IntExpr(0))), Eq(t, IntExpr(0))),
+			Implies(And(g, Eq(a, IntExpr(1))), Eq(t, b)),
+			Implies(And(g, Eq(b, IntExpr(1))), Eq(t, a)),
+			Implies(And(g, Eq(a, IntExpr(-1))), Eq(t, CallExpr(wsub, typ, IntExpr(0), b))),
+			Implies(And(g, Eq(b, IntExpr(-1))), Eq(t, CallExpr(wsub, typ, IntExpr(0), a))),
+			Implies(g, Eq(t, CallExpr(t.Op, typ, b, a))),
+		)
+
+	case "shr_band_i32", "shr_band_i64":
+		if len(t.Args) != 2 {
+			return nil
+		}
+		a, b := t.Args[0], t.Args[1]
+		inW, typ := InI32, sir.TypeInt32
+		if t.Op == "shr_band_i64" {
+			inW, typ = InI64, sir.TypeInt64
+		}
+		g := And(inW(a), inW(b))
+		out = append(out,
+			Implies(g, inW(t)),
+			Implies(And(g, Or(Ge(a, IntExpr(0)), Ge(b, IntExpr(0)))), Ge(t, IntExpr(0))),
+			Implies(And(g, Lt(a, IntExpr(0)), Lt(b, IntExpr(0))), Lt(t, IntExpr(0))),
+			Implies(And(g, Ge(a, IntExpr(0))), Le(t, a)),
+			Implies(And(g, Ge(b, IntExpr(0))), Le(t, b)),
+			Implies(And(g, Lt(a, IntExpr(0)), Lt(b, IntExpr(0))), And(Le(t, a), Le(t, b))),
+			Implies(And(g, Eq(a, b)), Eq(t, a)),
+			Implies(And(g, Or(Eq(a, IntExpr(0)), Eq(b, IntExpr(0)))), Eq(t, IntExpr(0))),
+			Implies(And(g, Eq(a, IntExpr(-1))), Eq(t, b)),
+			Implies(And(g, Eq(b, IntExpr(-1))), Eq(t, a)),
+			Implies(g, Eq(t, CallExpr(t.Op, typ, b, a))),
+		)
+
+	case "shr_bor_i32", "shr_bor_i64":
+		if len(t.Args) != 2 {
+			return nil
+		}
+		a, b := t.Args[0], t.Args[1]
+		inW, typ := InI32, sir.TypeInt32
+		if t.Op == "shr_bor_i64" {
+			inW, typ = InI64, sir.TypeInt64
+		}
+		g := And(inW(a), inW(b))
+		out = append(out,
+			Implies(g, inW(t)),
+			Implies(And(g, Or(Lt(a, IntExpr(0)), Lt(b, IntExpr(0)))), Lt(t, IntExpr(0))),
+			Implies(And(g, Ge(a, IntExpr(0)), Ge(b, IntExpr(0))), And(Ge(t, a), Ge(t, b), Le(t, Add(a, b)))),
+			Implies(And(g, Lt(a, IntExpr(0))), Ge(t, a)),
+			Implies(And(g, Lt(b, IntExpr(0))), Ge(t, b)),
+			Implies(And(g, Eq(a, b)), Eq(t, a)),
+			Implies(And(g, Eq(a, IntExpr(0))), Eq(t, b)),
+			Implies(And(g, Eq(b, IntExpr(0))), Eq(t, a)),
+			Implies(And(g, Or(Eq(a, IntExpr(-1)), Eq(b, IntExpr(-1)))), Eq(t, IntExpr(-1))),
+			Implies(g, Eq(t, CallExpr(t.Op, typ, b, a))),
+		)
+
+	case "shr_bxor_i32", "shr_bxor_i64":
+		if len(t.Args) != 2 {
+			return nil
+		}
+		a, b := t.Args[0], t.Args[1]
+		inW, typ := InI32, sir.TypeInt32
+		if t.Op == "shr_bxor_i64" {
+			inW, typ = InI64, sir.TypeInt64
+		}
+		g := And(inW(a), inW(b))
+		out = append(out,
+			Implies(g, inW(t)),
+			Implies(g, Eq(Lt(t, IntExpr(0)), CallExpr("xor", sir.TypeBool, Lt(a, IntExpr(0)), Lt(b, IntExpr(0))))),
+			Implies(And(g, Eq(a, IntExpr(0))), Eq(t, b)),
+			Implies(And(g, Eq(b, IntExpr(0))), Eq(t, a)),
+			Implies(And(g, Eq(a, IntExpr(-1))), Eq(t, Sub(IntExpr(-1), b))),
+			Implies(And(g, Eq(b, IntExpr(-1))), Eq(t, Sub(IntExpr(-1), a))),
+			Implies(And(g, Eq(a, b)), Eq(t, IntExpr(0))),
+			Implies(g, Eq(t, CallExpr(t.Op, typ, b, a))),
+		)
+
+	case "shr_shl_i32", "shr_shl_i64":
+		if len(t.Args) != 2 {
+			return nil
+		}
+		a, k := t.Args[0], t.Args[1]
+		inW, width := InI32, int64(32)
+		if t.Op == "shr_shl_i64" {
+			inW, width = InI64, 64
+		}
+		g := And(inW(a), Le(IntExpr(0), k), Lt(k, IntExpr(width)))
+		out = append(out,
+			Implies(g, inW(t)),
+			Implies(And(g, Eq(k, IntExpr(0))), Eq(t, a)),
+			Implies(And(g, Eq(a, IntExpr(0))), Eq(t, IntExpr(0))),
+		)
+
+	case "shr_shru_i32", "shr_shru_i64":
+		if len(t.Args) != 2 {
+			return nil
+		}
+		a, k := t.Args[0], t.Args[1]
+		inW, width := InI32, int64(32)
+		if t.Op == "shr_shru_i64" {
+			inW, width = InI64, 64
+		}
+		g := And(inW(a), Le(IntExpr(0), k), Lt(k, IntExpr(width)))
+		out = append(out,
+			Implies(g, inW(t)),
+			Implies(And(g, Eq(k, IntExpr(0))), Eq(t, a)),
+			Implies(And(g, Ge(k, IntExpr(1))), Ge(t, IntExpr(0))),
+			Implies(And(g, Ge(k, IntExpr(1)), Ge(a, IntExpr(0))), Le(t, a)),
+			Implies(And(g, Eq(a, IntExpr(0))), Eq(t, IntExpr(0))),
+		)
+
+	case "shr_shrs_i32", "shr_shrs_i64":
+		if len(t.Args) != 2 {
+			return nil
+		}
+		a, k := t.Args[0], t.Args[1]
+		inW, width := InI32, int64(32)
+		if t.Op == "shr_shrs_i64" {
+			inW, width = InI64, 64
+		}
+		g := And(inW(a), Le(IntExpr(0), k), Lt(k, IntExpr(width)))
+		out = append(out,
+			Implies(g, inW(t)),
+			Implies(And(g, Eq(k, IntExpr(0))), Eq(t, a)),
+			Implies(And(g, Ge(a, IntExpr(0))), And(Le(IntExpr(0), t), Le(t, a))),
+			Implies(And(g, Lt(a, IntExpr(0))), And(Le(a, t), Le(t, IntExpr(-1)))),
+		)
+
+	case "shr_rotl_i32", "shr_rotl_i64", "shr_rotr_i32", "shr_rotr_i64":
+		if len(t.Args) != 2 {
+			return nil
+		}
+		a, k := t.Args[0], t.Args[1]
+		inW, width := InI32, int64(32)
+		if strings.HasSuffix(t.Op, "_i64") {
+			inW, width = InI64, 64
+		}
+		g := And(inW(a), Le(IntExpr(0), k), Lt(k, IntExpr(width)))
+		out = append(out,
+			Implies(g, inW(t)),
+			Implies(And(g, Eq(k, IntExpr(0))), Eq(t, a)),
+			Implies(And(g, Eq(a, IntExpr(0))), Eq(t, IntExpr(0))),
+			Implies(And(g, Eq(a, IntExpr(-1))), Eq(t, IntExpr(-1))),
+		)
+
+	case "shr_mul_hi_u64":
+		if len(t.Args) != 2 {
+			return nil
+		}
+		a, b := t.Args[0], t.Args[1]
+		g := And(InI64(a), InI64(b))
+		out = append(out,
+			Implies(g, InI64(t)),
+			Implies(And(g, Or(Ge(a, IntExpr(0)), Ge(b, IntExpr(0)))), Ge(t, IntExpr(0))),
+			Implies(And(g, Ge(a, IntExpr(0))), Le(t, a)),
+			Implies(And(g, Ge(b, IntExpr(0))), Le(t, b)),
+			Implies(And(g, Or(Eq(a, IntExpr(0)), Eq(a, IntExpr(1)), Eq(b, IntExpr(0)), Eq(b, IntExpr(1)))), Eq(t, IntExpr(0))),
+			Implies(g, Eq(t, CallExpr("shr_mul_hi_u64", sir.TypeInt64, b, a))),
+		)
+
+	case "shr_i64_to_f64":
+		if len(t.Args) != 1 {
+			return nil
+		}
+		a := t.Args[0]
+		g := InI64(a)
+		exactFP := CallExpr("(_ to_fp 11 53)", sir.TypeFloat64, SymExpr("RNE", nil), CallExpr("to_real", nil, a))
+		out = append(out,
+			Implies(g, Not(CallExpr("fp.isNaN", sir.TypeBool, t))),
+			Implies(g, Not(CallExpr("fp.isInfinite", sir.TypeBool, t))),
+			Implies(And(g, Ge(a, IntExpr(-9007199254740992)), Le(a, IntExpr(9007199254740992))), Eq(t, exactFP)),
+			Implies(And(g, Eq(a, IntExpr(0))), Eq(t, RawExpr("(_ +zero 11 53)", sir.TypeFloat64))),
+			Implies(And(g, Gt(a, IntExpr(0))), And(CallExpr("fp.isPositive", sir.TypeBool, t), Not(CallExpr("fp.isZero", sir.TypeBool, t)))),
+			Implies(And(g, Lt(a, IntExpr(0))), And(CallExpr("fp.isNegative", sir.TypeBool, t), Not(CallExpr("fp.isZero", sir.TypeBool, t)))),
+		)
+
+	case "shr_f64_to_bits":
+		if len(t.Args) != 1 {
+			return nil
+		}
+		x := t.Args[0]
+		out = append(out,
+			InI64(t),
+			Eq(CallExpr("fp.isNaN", sir.TypeBool, x), Eq(t, IntExpr(9221120237041090560))),
+			Implies(Not(CallExpr("fp.isNaN", sir.TypeBool, x)), Not(CallExpr("shr_is_f64_nan_bits", sir.TypeBool, t))),
+			Eq(CallExpr("fp.isInfinite", sir.TypeBool, x), Or(Eq(t, IntExpr(9218868437227405312)), Eq(t, IntExpr(-4503599627370496)))),
+			Eq(Eq(x, RawExpr("(_ +zero 11 53)", sir.TypeFloat64)), Eq(t, IntExpr(0))),
+			Eq(Eq(x, RawExpr("(_ -zero 11 53)", sir.TypeFloat64)), Eq(t, IntExpr(minInt64Val))),
+			Eq(CallExpr("shr_f64_from_bits", sir.TypeFloat64, t), x),
+		)
+
+	case "shr_f64_from_bits":
+		if len(t.Args) != 1 {
+			return nil
+		}
+		b := t.Args[0]
+		isNanBits := CallExpr("shr_is_f64_nan_bits", sir.TypeBool, b)
+		out = append(out,
+			Implies(
+				InI64(b),
+				And(
+					Eq(CallExpr("fp.isNaN", sir.TypeBool, t), isNanBits),
+					Eq(CallExpr("fp.isInfinite", sir.TypeBool, t), Or(Eq(b, IntExpr(9218868437227405312)), Eq(b, IntExpr(-4503599627370496)))),
+					Eq(Eq(t, RawExpr("(_ +zero 11 53)", sir.TypeFloat64)), Eq(b, IntExpr(0))),
+					Eq(Eq(t, RawExpr("(_ -zero 11 53)", sir.TypeFloat64)), Eq(b, IntExpr(minInt64Val))),
+					Eq(CallExpr("shr_f64_to_bits", sir.TypeInt64, t), Ite(isNanBits, IntExpr(9221120237041090560), b)),
+				),
+			),
+		)
+
+	case "shr_is_utf8_boundary":
+		if len(t.Args) != 2 {
+			return nil
+		}
+		str, idx := t.Args[0], t.Args[1]
+		code := StrToCode(StrAt(str, idx))
+		isCont := And(Le(IntExpr(128), code), Le(code, IntExpr(191)))
+		out = append(out,
+			Implies(Or(Lt(idx, IntExpr(0)), Gt(idx, StrLen(str))), Not(t)),
+			Implies(Eq(idx, IntExpr(0)), t),
+			Implies(Eq(idx, StrLen(str)), t),
+			Implies(And(Le(IntExpr(0), idx), Lt(idx, StrLen(str))), Eq(t, Not(isCont))),
+		)
+
+	case "shr_str_split":
+		if len(t.Args) != 2 {
+			return nil
+		}
+		s, sep := t.Args[0], t.Args[1]
+		sepPos := Gt(StrLen(sep), IntExpr(0))
+		out = append(out,
+			Implies(sepPos, And(Ge(SeqLen(t), IntExpr(1)), Le(SeqLen(t), Add(StrLen(s), IntExpr(1))))),
+			Implies(And(sepPos, Not(StrContains(s, sep))), Eq(t, SeqUnit(s))),
+		)
+		for _, idx := range intIndices {
+			el := SeqNth(t, idx, sir.TypeString)
+			inB := And(Le(IntExpr(0), idx), Lt(idx, SeqLen(t)))
+			out = append(out, Implies(inB, StrInByteRe(el)))
+			if hasUtf8Valid {
+				out = append(out, Implies(inB, CallExpr("shr_utf8_valid", sir.TypeBool, el)))
+			}
+		}
+
+	case "shr_bytes_from_list":
+		if len(t.Args) != 1 {
+			return nil
+		}
+		items := t.Args[0]
+		resID := reg.BytesFromListResID()
+		if resID < 0 {
+			return nil
+		}
+		resEn := reg.ByID(resID)
+		if resEn == nil {
+			return nil
+		}
+		isOk := CallExpr("(_ is "+resEn.OkCtor+")", sir.TypeBool, t)
+		isErr := CallExpr("(_ is "+resEn.ErrCtor+")", sir.TypeBool, t)
+		okRaw := CallExpr("bytes_raw", sir.TypeString, CallExpr(resEn.OkSel, sir.TypeBytes, t))
+		out = append(out,
+			Implies(Eq(SeqLen(items), IntExpr(0)), Eq(t, CallExpr(resEn.OkCtor, resEn.Type, CallExpr("mk_bytes", sir.TypeBytes, StringExpr(""))))),
+			Implies(isOk, And(Eq(StrLen(okRaw), SeqLen(items)), StrInByteRe(okRaw))),
+		)
+		for _, idx := range intIndices {
+			el := SeqNth(items, idx, sir.TypeInt32)
+			inB := And(Le(IntExpr(0), idx), Lt(idx, SeqLen(items)))
+			out = append(out,
+				Implies(And(isOk, inB), And(Le(IntExpr(0), el), Le(el, IntExpr(255)), Eq(StrToCode(StrAt(okRaw, idx)), el))),
+				Implies(And(inB, Or(Lt(el, IntExpr(0)), Gt(el, IntExpr(255)))), isErr),
+			)
+		}
+
+	default:
+		if strings.HasPrefix(t.Op, "shr_map_entries_") && len(t.Args) == 1 {
+			var mapID int
+			if _, err := fmt.Sscanf(t.Op, "shr_map_entries_%d", &mapID); err == nil {
+				mapEntry := reg.ByID(mapID)
+				if mapEntry != nil && mapEntry.Kind == TEMap {
+					m := t.Args[0]
+					ks := CallExpr(mapEntry.MapKeysSel, nil, m)
+					vs := CallExpr(mapEntry.MapValsSel, nil, m)
+					entryType := &sir.NamedType{Module: "", Name: "MapEntry", Kind: sir.SymStruct, Args: []sir.Type{mapEntry.Key.Type, mapEntry.Val.Type}}
+					entryEn := reg.Register(entryType, env.lookupType)
+					out = append(out,
+						Eq(SeqLen(t), SeqLen(ks)),
+						Implies(Eq(SeqLen(ks), IntExpr(0)), Eq(t, EmptySeqExpr(entryEn, nil))),
+					)
+					for _, idx := range intIndices {
+						out = append(out, Implies(
+							And(Le(IntExpr(0), idx), Lt(idx, SeqLen(ks))),
+							Eq(
+								SeqNth(t, idx, entryType),
+								CallExpr(entryEn.Ctor, entryType, SeqNth(ks, idx, mapEntry.Key.Type), SeqNth(vs, idx, mapEntry.Val.Type)),
+							),
+						))
+					}
+				}
+			}
+		}
+	}
+
+	return out
 }
 
 func mapGetExpr(mapEntry, optEntry *TypeEntry, m, k Expr) Expr {
@@ -964,7 +1542,7 @@ func hasNonTrivialInvRec(env *progEnv, t sir.Type, visited []string) bool {
 					return hasNonTrivialInvRec(env, v.Args[0], nextVisited)
 				}
 				return false
-			case "Result":
+			case "Result", "MapEntry":
 				for _, a := range v.Args {
 					if hasNonTrivialInvRec(env, a, nextVisited) {
 						return true
@@ -1029,7 +1607,7 @@ func computeVacuityExactnessAndRetry(
 	in vcBuildInput,
 	decls []SymDecl,
 	assertions []Expr,
-	setSeqAcc func(sir.Type) string,
+	collAcc *CollQuantAccessors,
 	invTruncated bool,
 ) {
 	env := in.env
@@ -1347,7 +1925,7 @@ func computeVacuityExactnessAndRetry(
 		verifyCap(a)
 	}
 
-	vc.CappedRetryScript = formatVCScript(capDecls, capAssertions, setSeqAcc)
+	vc.CappedRetryScript = formatVCScript(capDecls, capAssertions, collAcc)
 	vc.ExactUnderCap = unrollExact && !stillHasQuantOrUF
 }
 
@@ -1422,6 +2000,36 @@ func unrollQuantifiersUnderCap(env *progEnv, e Expr, capLen int) (Expr, bool) {
 		if e.QColl == nil || e.Body == nil {
 			return e, false
 		}
+		if kT, vT, isMap := sir.IsMapType(e.QCollType); isMap {
+			me := env.reg.Register(e.QCollType, env.lookupType)
+			ks := CallExpr(me.MapKeysSel, nil, *e.QColl)
+			vs := CallExpr(me.MapValsSel, nil, *e.QColl)
+			et := e.QElemType
+			if et == nil {
+				et = &sir.NamedType{Module: "", Name: "MapEntry", Kind: sir.SymStruct, Args: []sir.Type{kT, vT}}
+			}
+			entryEn := env.reg.Register(et, env.lookupType)
+			terms := make([]Expr, 0, capLen)
+			allOk := true
+			for idx := 0; idx < capLen; idx++ {
+				elem := CallExpr(entryEn.Ctor, et, SeqNth(ks, IntExpr(int64(idx)), kT), SeqNth(vs, IntExpr(int64(idx)), vT))
+				guard := Gt(SeqLen(ks), IntExpr(int64(idx)))
+				inst := SubstExpr(*e.Body, e.QVar, elem)
+				ui, ok := unrollQuantifiersUnderCap(env, inst, capLen)
+				if !ok {
+					allOk = false
+				}
+				if e.Kind == ExprForall {
+					terms = append(terms, Implies(guard, ui))
+				} else {
+					terms = append(terms, And(guard, ui))
+				}
+			}
+			if e.Kind == ExprForall {
+				return And(terms...), allOk
+			}
+			return Or(terms...), allOk
+		}
 		seqExpr := *e.QColl
 		if _, isSet := sir.IsSetType(e.QCollType); isSet {
 			se := env.reg.Register(e.QCollType, env.lookupType)
@@ -1453,10 +2061,28 @@ func unrollQuantifiersUnderCap(env *progEnv, e Expr, capLen int) (Expr, bool) {
 }
 
 func isOverApproxOp(op string) bool {
-	return op == "shr_str_trim" ||
-		strings.HasPrefix(op, "shr_fmt_") ||
+	switch op {
+	case "shr_str_trim",
+		"shr_wmul_i32", "shr_wmul_i64",
+		"shr_band_i32", "shr_band_i64",
+		"shr_bor_i32", "shr_bor_i64",
+		"shr_bxor_i32", "shr_bxor_i64",
+		"shr_shl_i32", "shr_shl_i64",
+		"shr_shru_i32", "shr_shru_i64",
+		"shr_shrs_i32", "shr_shrs_i64",
+		"shr_rotl_i32", "shr_rotl_i64",
+		"shr_rotr_i32", "shr_rotr_i64",
+		"shr_mul_hi_u64",
+		"shr_i64_to_f64",
+		"shr_f64_to_bits", "shr_f64_from_bits",
+		"shr_utf8_valid", "shr_is_utf8_boundary",
+		"shr_str_split", "shr_bytes_from_list":
+		return true
+	}
+	return strings.HasPrefix(op, "shr_fmt_") ||
 		strings.HasPrefix(op, "shr_set_same_") ||
 		strings.HasPrefix(op, "shr_map_same_") ||
+		strings.HasPrefix(op, "shr_map_entries_") ||
 		strings.HasPrefix(op, "shr_seq_eq_") ||
 		strings.HasPrefix(op, "shr_iface_") ||
 		strings.HasPrefix(op, "shr_fn_") ||

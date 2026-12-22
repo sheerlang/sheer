@@ -264,9 +264,9 @@ func TestMVSCollectionsCoWAndOrder(t *testing.T) {
 	expectTrap(t, shrTrapBounds, func() { _ = shrListWithCapacity[int32](-1, sp) })
 	expectTrap(t, shrTrapBounds, func() { _ = shrListWithCapacity[int32](shrMaxListCapacity+1, sp) })
 	l0 := shrListWithCapacity[int32](8, sp)
-	l1 := l0.push(10)
-	l2a := l1.push(20)
-	l2b := l1.push(30)
+	l1 := l0.push(10, sp)
+	l2a := l1.push(20, sp)
+	l2b := l1.push(30, sp)
 	if l2a.index(1, sp) != 20 || l2b.index(1, sp) != 30 {
 		t.Fatalf("List CoW aliasing violation: l2a=%s l2b=%s", l2a.str(shrRepI32), l2b.str(shrRepI32))
 	}
@@ -275,7 +275,7 @@ func TestMVSCollectionsCoWAndOrder(t *testing.T) {
 		t.Fatalf("List setIndex mutated original")
 	}
 	sl := l2a.slice(shrRangeI32{start: 0, end: 1}, sp)
-	sl2 := sl.push(77)
+	sl2 := sl.push(77, sp)
 	if l2a.index(1, sp) != 20 || sl2.index(1, sp) != 77 {
 		t.Fatalf("List slice CoW violation")
 	}
@@ -283,6 +283,38 @@ func TestMVSCollectionsCoWAndOrder(t *testing.T) {
 	if !poppedOpt.isSome() || poppedOpt.unwrap(sp) != 20 || poppedList.len(sp) != 1 || l2a.len(sp) != 2 {
 		t.Fatalf("List pop unexpected")
 	}
+	// Popped list push must NOT overwrite l2a's element 1 (claimed watermark never decremented).
+	popPushed := poppedList.push(88, sp)
+	if l2a.index(1, sp) != 20 || popPushed.index(1, sp) != 88 {
+		t.Fatalf("List pop+push CoW violation: l2a=%s popPushed=%s", l2a.str(shrRepI32), popPushed.str(shrRepI32))
+	}
+	// Self-append safety.
+	selfApp := l2a.append(l2a, sp)
+	if selfApp.str(shrRepI32) != "[10, 20, 10, 20]" || l2a.str(shrRepI32) != "[10, 20]" {
+		t.Fatalf("List self-append unexpected: selfApp=%s l2a=%s", selfApp.str(shrRepI32), l2a.str(shrRepI32))
+	}
+	// Zero-value shrList methods safety (Opus L2).
+	var zeroList shrList[int32]
+	if zeroList.len(sp) != 0 || !zeroList.isEmpty() || zeroList.get(0).isSome() || zeroList.clear().len(sp) != 0 {
+		t.Fatalf("zero shrList failed")
+	}
+	if _, zp := zeroList.pop(); zp.isSome() {
+		t.Fatalf("zero shrList.pop should return None")
+	}
+	if zeroList.push(5, sp).str(shrRepI32) != "[5]" {
+		t.Fatalf("zero shrList.push failed")
+	}
+	// Opus L1: List<Float64> NaN == NaN MUST be false even when sharing exact same backing buffer!
+	nanVal := shrF64(0.0) / shrF64(0.0)
+	nanList := shrListOf[float64](nanVal)
+	if nanList.eq(nanList, shrRepF64) {
+		t.Fatalf("List<Float64> containing NaN must NOT equal itself")
+	}
+	// Opus L6: MaxInt32 length overflow traps with SHR-TRAP-OVERFLOW on push/append without allocating 2GB.
+	expectTrap(t, shrTrapOverflow, func() { _ = (shrList[int32]{ln: math.MaxInt32}).push(1, sp) })
+	expectTrap(t, shrTrapOverflow, func() { _ = (shrList[int32]{ln: math.MaxInt32}).append(shrListOf[int32](1), sp) })
+	expectTrap(t, shrTrapOverflow, func() { _ = (shrBytes{ln: math.MaxInt32}).push(1, sp) })
+	expectTrap(t, shrTrapOverflow, func() { _ = (shrBytes{ln: math.MaxInt32}).append(shrBytesFromOwned([]byte{1}), sp) })
 	if !l2a.contains(20, shrRepI32) || l2a.contains(99, shrRepI32) {
 		t.Fatalf("List contains unexpected")
 	}
@@ -290,7 +322,7 @@ func TestMVSCollectionsCoWAndOrder(t *testing.T) {
 		t.Fatalf("expected [10, 20] < [10, 30]")
 	}
 
-	// Map insertion order + CoW + eq vs sameEntries.
+	// Map insertion order + CoW + eq vs sameEntries + dense compaction (remove then re-insert appends to end).
 	m1 := shrMapNew[string, int32]()
 	m1 = m1.insert("a", 1, shrRepString)
 	m1 = m1.insert("b", 2, shrRepString)
@@ -311,6 +343,10 @@ func TestMVSCollectionsCoWAndOrder(t *testing.T) {
 	m1Rem, remOpt := m1.remove("a", shrRepString)
 	if !remOpt.isSome() || remOpt.unwrap(sp) != 1 || m1Rem.len(sp) != 1 || m1.len(sp) != 2 {
 		t.Fatalf("Map.remove CoW violation")
+	}
+	m1Reins := m1Rem.insert("a", 99, shrRepString)
+	if m1Reins.str(shrRepString, shrRepI32) != "Map{b: 2, a: 99}" {
+		t.Fatalf("Map remove+reinsert order = %s, want Map{b: 2, a: 99}", m1Reins.str(shrRepString, shrRepI32))
 	}
 
 	// Set insertion order + CoW + eq vs sameElements.
@@ -337,7 +373,14 @@ func TestMVSCollectionsCoWAndOrder(t *testing.T) {
 	}
 
 	// Bytes CoW + 0..255 + UTF-8.
-	b := shrBytesFromList(shrListOf[int32](65, 66, 67), sp)
+	bRes := shrBytesFromList(shrListOf[int32](65, 66, 67))
+	if !bRes.isOk {
+		t.Fatalf("Bytes.fromList valid failed: %+v", bRes)
+	}
+	b := bRes.okVal()
+	if badList := shrBytesFromList(shrListOf[int32](65, 256)); badList.isOk {
+		t.Fatalf("Bytes.fromList out-of-range should return Err")
+	}
 	b2 := b.set(1, 90, sp)
 	if b.index(1, sp) != 66 || b2.index(1, sp) != 90 {
 		t.Fatalf("Bytes CoW violation")
@@ -348,7 +391,7 @@ func TestMVSCollectionsCoWAndOrder(t *testing.T) {
 	if !utfRes.isOk || utfRes.okVal() != "ABC" {
 		t.Fatalf("Bytes.toString failed: %+v", utfRes)
 	}
-	badUtf := shrBytes{data: []byte{0xff, 0xfe}}.toString()
+	badUtf := shrBytesFromOwned([]byte{0xff, 0xfe}).toString()
 	if badUtf.isOk {
 		t.Fatalf("expected invalid UTF-8 to return Err")
 	}
@@ -719,6 +762,10 @@ func testRepRecNode[T any](trT *shrTypeRep[T]) *shrTypeRep[testRecNode[T]] {
 	}
 	rep.str = func(a testRecNode[T]) string {
 		return "Node { v: " + trT.str(a.v) + ", next: " + optNext.str(a.next) + " }"
+	}
+	rep.hash = func(h *shrHasher, a testRecNode[T]) {
+		trT.hash(h, a.v)
+		optNext.hash(h, a.next)
 	}
 	return rep
 }

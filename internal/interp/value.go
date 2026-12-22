@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/sir"
@@ -162,27 +163,88 @@ func (v StringVal) String() string {
 	return string(v)
 }
 
+// interpBytesBuf is a pointer-shared backing buffer for BytesVal using a
+// monotonic atomic CAS watermark for lock-free unique-append CoW.
+// len(data) == cap(data) is always fixed; data is never resliced via append.
+type interpBytesBuf struct {
+	claimed atomic.Int64
+	data    []byte
+}
+
 // BytesVal represents a Managed Value Semantics byte buffer.
+// When buf != nil, Data is always the three-index slice view buf.data[off:off+ln:off+ln].
 type BytesVal struct {
 	Data []byte
+	buf  *interpBytesBuf
+	off  int
+	ln   int
+}
+
+func newBytesBuf(capacity int) *interpBytesBuf {
+	if capacity <= 0 {
+		return nil
+	}
+	return &interpBytesBuf{
+		data: make([]byte, capacity),
+	}
+}
+
+func makeBytesFromBuf(buf *interpBytesBuf, off, ln int) *BytesVal {
+	var view []byte
+	if buf != nil && ln > 0 {
+		view = buf.data[off : off+ln : off+ln]
+	}
+	return &BytesVal{
+		Data: view,
+		buf:  buf,
+		off:  off,
+		ln:   ln,
+	}
+}
+
+// NewBytesVal allocates a freshly owned BytesVal backed by a fixed-capacity
+// interpBytesBuf copied from src.
+func NewBytesVal(src []byte) *BytesVal {
+	if len(src) == 0 {
+		return &BytesVal{}
+	}
+	buf := newBytesBuf(len(src))
+	copy(buf.data, src)
+	buf.claimed.Store(int64(len(src)))
+	return makeBytesFromBuf(buf, 0, len(src))
+}
+
+func (v *BytesVal) view() []byte {
+	if v == nil {
+		return nil
+	}
+	if v.buf != nil {
+		return v.buf.data[v.off : v.off+v.ln : v.off+v.ln]
+	}
+	return v.Data
 }
 
 func (*BytesVal) valueMarker() {}
 func (v *BytesVal) Clone() Value {
-	if v == nil || len(v.Data) == 0 {
+	if v == nil {
 		return &BytesVal{}
 	}
-	cp := make([]byte, len(v.Data))
-	copy(cp, v.Data)
-	return &BytesVal{Data: cp}
+	if v.buf != nil {
+		return makeBytesFromBuf(v.buf, v.off, v.ln)
+	}
+	if len(v.Data) == 0 {
+		return &BytesVal{}
+	}
+	return NewBytesVal(v.Data)
 }
 func (v *BytesVal) String() string {
 	if v == nil {
 		return "Bytes[]"
 	}
+	data := v.view()
 	var b strings.Builder
 	b.WriteString("Bytes[")
-	for i, bt := range v.Data {
+	for i, bt := range data {
 		if i > 0 {
 			b.WriteString(", ")
 		}
@@ -222,10 +284,69 @@ func cloneTypeArgs(args []sir.Type) []sir.Type {
 	return cp
 }
 
+// interpListBuf is a pointer-shared backing buffer for ListVal using a
+// monotonic atomic CAS watermark for lock-free unique-append CoW.
+// len(data) == cap(data) is always fixed; data is never resliced via append.
+type interpListBuf struct {
+	claimed atomic.Int64
+	data    []Value
+}
+
 // ListVal represents an MVS ordered list value (`List<T>`).
+// When buf != nil, Elems is always the three-index slice view buf.data[off:off+ln:off+ln].
 type ListVal struct {
 	Elems    []Value
 	TypeArgs []sir.Type
+	buf      *interpListBuf
+	off      int
+	ln       int
+}
+
+func newListBuf(capacity int) *interpListBuf {
+	if capacity <= 0 {
+		return nil
+	}
+	return &interpListBuf{
+		data: make([]Value, capacity),
+	}
+}
+
+func makeListFromBuf(buf *interpListBuf, off, ln int, typeArgs []sir.Type) *ListVal {
+	var view []Value
+	if buf != nil && ln > 0 {
+		view = buf.data[off : off+ln : off+ln]
+	}
+	return &ListVal{
+		Elems:    view,
+		TypeArgs: cloneTypeArgs(typeArgs),
+		buf:      buf,
+		off:      off,
+		ln:       ln,
+	}
+}
+
+// NewListVal allocates a freshly owned ListVal backed by a fixed-capacity
+// interpListBuf containing cloned copies of elems.
+func NewListVal(elems []Value, typeArgs []sir.Type) *ListVal {
+	if len(elems) == 0 {
+		return &ListVal{TypeArgs: cloneTypeArgs(typeArgs)}
+	}
+	buf := newListBuf(len(elems))
+	for i, elem := range elems {
+		buf.data[i] = cloneVal(elem)
+	}
+	buf.claimed.Store(int64(len(elems)))
+	return makeListFromBuf(buf, 0, len(elems), typeArgs)
+}
+
+func (v *ListVal) view() []Value {
+	if v == nil {
+		return nil
+	}
+	if v.buf != nil {
+		return v.buf.data[v.off : v.off+v.ln : v.off+v.ln]
+	}
+	return v.Elems
 }
 
 func (*ListVal) valueMarker() {}
@@ -233,22 +354,22 @@ func (v *ListVal) Clone() Value {
 	if v == nil {
 		return &ListVal{}
 	}
-	var cp []Value
-	if len(v.Elems) > 0 {
-		cp = make([]Value, len(v.Elems))
-		for i, elem := range v.Elems {
-			cp[i] = cloneVal(elem)
-		}
+	if v.buf != nil {
+		return makeListFromBuf(v.buf, v.off, v.ln, v.TypeArgs)
 	}
-	return &ListVal{Elems: cp, TypeArgs: cloneTypeArgs(v.TypeArgs)}
+	if len(v.Elems) == 0 {
+		return &ListVal{TypeArgs: cloneTypeArgs(v.TypeArgs)}
+	}
+	return NewListVal(v.Elems, v.TypeArgs)
 }
 func (v *ListVal) String() string {
 	if v == nil {
 		return "[]"
 	}
+	elems := v.view()
 	var b strings.Builder
 	b.WriteByte('[')
-	for i, elem := range v.Elems {
+	for i, elem := range elems {
 		if i > 0 {
 			b.WriteString(", ")
 		}
@@ -268,10 +389,84 @@ type MapEntry struct {
 	Val Value
 }
 
+// newMapEntryStructVal constructs a Prelude `MapEntry<K, V>` runtime struct value.
+func newMapEntryStructVal(key, val Value, mapTypeArgs []sir.Type) *StructVal {
+	return &StructVal{
+		Module:   "",
+		Name:     "MapEntry",
+		TypeArgs: cloneTypeArgs(mapTypeArgs),
+		Fields: []NamedField{
+			{Name: "key", Val: cloneVal(key)},
+			{Name: "value", Val: cloneVal(val)},
+		},
+	}
+}
+
+func nextBucketCount(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	capBuckets := 8
+	for n*4 > capBuckets*3 && capBuckets < (1<<30) {
+		capBuckets <<= 1
+	}
+	return capBuckets
+}
+
 // MapVal represents a strictly insertion-ordered MVS map (`Map<K, V>`).
+// Entries is always 100% dense live entries in exact insertion order (zero tombstones),
+// paired with a power-of-2 SipHash-2-4 bucket index for O(1) expected lookup.
 type MapVal struct {
 	Entries  []MapEntry
 	TypeArgs []sir.Type
+	buckets  []int32
+	next     []int32
+}
+
+func (v *MapVal) rebuildIndex() {
+	n := len(v.Entries)
+	if n == 0 {
+		v.buckets = nil
+		v.next = nil
+		return
+	}
+	numBuckets := nextBucketCount(n)
+	buckets := make([]int32, numBuckets)
+	for i := range buckets {
+		buckets[i] = -1
+	}
+	next := make([]int32, n)
+	mask := uint64(numBuckets - 1)
+	for i := 0; i < n; i++ {
+		b := hashValueRoot(v.Entries[i].Key) & mask
+		next[i] = buckets[b]
+		buckets[b] = int32(i)
+	}
+	v.buckets = buckets
+	v.next = next
+}
+
+func (v *MapVal) lookupIndex(key Value) int {
+	if v == nil || len(v.Entries) == 0 {
+		return -1
+	}
+	if len(v.buckets) > 0 && len(v.next) == len(v.Entries) {
+		mask := uint64(len(v.buckets) - 1)
+		b := hashValueRoot(key) & mask
+		for idx := v.buckets[b]; idx >= 0; idx = v.next[idx] {
+			if EqualValues(v.Entries[idx].Key, key) {
+				return int(idx)
+			}
+		}
+		return -1
+	}
+	// Read-only linear fallback for externally constructed literals (&MapVal{Entries: ...}).
+	for i := range v.Entries {
+		if EqualValues(v.Entries[i].Key, key) {
+			return i
+		}
+	}
+	return -1
 }
 
 func (*MapVal) valueMarker() {}
@@ -279,17 +474,29 @@ func (v *MapVal) Clone() Value {
 	if v == nil {
 		return &MapVal{}
 	}
-	var cp []MapEntry
-	if len(v.Entries) > 0 {
-		cp = make([]MapEntry, len(v.Entries))
-		for i, e := range v.Entries {
-			cp[i] = MapEntry{
-				Key: cloneVal(e.Key),
-				Val: cloneVal(e.Val),
-			}
+	if len(v.Entries) == 0 {
+		return &MapVal{TypeArgs: cloneTypeArgs(v.TypeArgs)}
+	}
+	cp := make([]MapEntry, len(v.Entries))
+	for i, e := range v.Entries {
+		cp[i] = MapEntry{
+			Key: cloneVal(e.Key),
+			Val: cloneVal(e.Val),
 		}
 	}
-	return &MapVal{Entries: cp, TypeArgs: cloneTypeArgs(v.TypeArgs)}
+	out := &MapVal{
+		Entries:  cp,
+		TypeArgs: cloneTypeArgs(v.TypeArgs),
+	}
+	if len(v.buckets) > 0 && len(v.next) == len(v.Entries) {
+		out.buckets = make([]int32, len(v.buckets))
+		copy(out.buckets, v.buckets)
+		out.next = make([]int32, len(v.next))
+		copy(out.next, v.next)
+	} else {
+		out.rebuildIndex()
+	}
+	return out
 }
 func (v *MapVal) String() string {
 	if v == nil {
@@ -320,66 +527,120 @@ func (v *MapVal) String() string {
 // Insert updates an existing key in place (preserving its original insertion order)
 // or appends a new entry at the end.
 func (v *MapVal) Insert(key, val Value) {
-	for i := range v.Entries {
-		if EqualValues(v.Entries[i].Key, key) {
-			v.Entries[i].Val = cloneVal(val)
-			return
+	if len(v.Entries) > 0 && (len(v.buckets) == 0 || len(v.next) != len(v.Entries)) {
+		v.rebuildIndex()
+	}
+	h := hashValueRoot(key)
+	if len(v.buckets) > 0 {
+		mask := uint64(len(v.buckets) - 1)
+		for idx := v.buckets[h&mask]; idx >= 0; idx = v.next[idx] {
+			if EqualValues(v.Entries[idx].Key, key) {
+				v.Entries[idx].Val = cloneVal(val)
+				return
+			}
 		}
 	}
+	newIdx := int32(len(v.Entries))
 	v.Entries = append(v.Entries, MapEntry{
 		Key: cloneVal(key),
 		Val: cloneVal(val),
 	})
+	if len(v.buckets) == 0 || len(v.Entries)*4 > len(v.buckets)*3 {
+		v.rebuildIndex()
+		return
+	}
+	b := h & uint64(len(v.buckets)-1)
+	v.next = append(v.next, v.buckets[b])
+	v.buckets[b] = newIdx
 }
 
-// Get looks up key by structural equality and returns a cloned value copy.
+// Get looks up key by structural equality in O(1) expected time and returns a cloned value copy.
 func (v *MapVal) Get(key Value) (Value, bool) {
-	if v == nil {
+	idx := v.lookupIndex(key)
+	if idx < 0 {
 		return nil, false
 	}
-	for _, e := range v.Entries {
-		if EqualValues(e.Key, key) {
-			return cloneVal(e.Val), true
-		}
-	}
-	return nil, false
+	return cloneVal(v.Entries[idx].Val), true
 }
 
-// ContainsKey reports whether key exists in the map.
+// ContainsKey reports whether key exists in the map in O(1) expected time.
 func (v *MapVal) ContainsKey(key Value) bool {
-	if v == nil {
-		return false
-	}
-	for _, e := range v.Entries {
-		if EqualValues(e.Key, key) {
-			return true
-		}
-	}
-	return false
+	return v.lookupIndex(key) >= 0
 }
 
-// Remove deletes key while preserving the relative order of all remaining entries.
+// Remove deletes key while preserving the exact insertion order of all remaining entries
+// (dense compaction with zero tombstones).
 func (v *MapVal) Remove(key Value) (Value, bool) {
-	if v == nil {
+	if v == nil || len(v.Entries) == 0 {
 		return nil, false
 	}
-	for i := range v.Entries {
-		if EqualValues(v.Entries[i].Key, key) {
-			removed := cloneVal(v.Entries[i].Val)
-			out := make([]MapEntry, 0, len(v.Entries)-1)
-			out = append(out, v.Entries[:i]...)
-			out = append(out, v.Entries[i+1:]...)
-			v.Entries = out
-			return removed, true
-		}
+	idx := v.lookupIndex(key)
+	if idx < 0 {
+		return nil, false
 	}
-	return nil, false
+	removed := cloneVal(v.Entries[idx].Val)
+	out := make([]MapEntry, len(v.Entries)-1)
+	copy(out, v.Entries[:idx])
+	copy(out[idx:], v.Entries[idx+1:])
+	v.Entries = out
+	v.rebuildIndex()
+	return removed, true
 }
 
 // SetVal represents a strictly insertion-ordered MVS set (`Set<T>`).
+// Elems is always 100% dense live elements in exact insertion order (zero tombstones),
+// paired with a power-of-2 SipHash-2-4 bucket index for O(1) expected lookup.
 type SetVal struct {
 	Elems    []Value
 	TypeArgs []sir.Type
+	buckets  []int32
+	next     []int32
+}
+
+func (v *SetVal) rebuildIndex() {
+	n := len(v.Elems)
+	if n == 0 {
+		v.buckets = nil
+		v.next = nil
+		return
+	}
+	numBuckets := nextBucketCount(n)
+	buckets := make([]int32, numBuckets)
+	for i := range buckets {
+		buckets[i] = -1
+	}
+	next := make([]int32, n)
+	mask := uint64(numBuckets - 1)
+	for i := 0; i < n; i++ {
+		b := hashValueRoot(v.Elems[i]) & mask
+		next[i] = buckets[b]
+		buckets[b] = int32(i)
+	}
+	v.buckets = buckets
+	v.next = next
+}
+
+func (v *SetVal) lookupIndex(val Value) int {
+	if v == nil || len(v.Elems) == 0 {
+		return -1
+	}
+	if len(v.buckets) > 0 && len(v.next) == len(v.Elems) {
+		mask := uint64(len(v.buckets) - 1)
+		b := hashValueRoot(val) & mask
+		for idx := v.buckets[b]; idx >= 0; idx = v.next[idx] {
+			if EqualValues(v.Elems[idx], val) {
+				return int(idx)
+			}
+		}
+		return -1
+	}
+	// Read-only linear fallback for externally constructed literals (&SetVal{Elems: ...}).
+	for i := range v.Elems {
+		if EqualValues(v.Elems[i], val) {
+			return i
+		}
+	}
+	return -1
 }
 
 func (*SetVal) valueMarker() {}
@@ -387,14 +648,26 @@ func (v *SetVal) Clone() Value {
 	if v == nil {
 		return &SetVal{}
 	}
-	var cp []Value
-	if len(v.Elems) > 0 {
-		cp = make([]Value, len(v.Elems))
-		for i, elem := range v.Elems {
-			cp[i] = cloneVal(elem)
-		}
+	if len(v.Elems) == 0 {
+		return &SetVal{TypeArgs: cloneTypeArgs(v.TypeArgs)}
 	}
-	return &SetVal{Elems: cp, TypeArgs: cloneTypeArgs(v.TypeArgs)}
+	cp := make([]Value, len(v.Elems))
+	for i, elem := range v.Elems {
+		cp[i] = cloneVal(elem)
+	}
+	out := &SetVal{
+		Elems:    cp,
+		TypeArgs: cloneTypeArgs(v.TypeArgs),
+	}
+	if len(v.buckets) > 0 && len(v.next) == len(v.Elems) {
+		out.buckets = make([]int32, len(v.buckets))
+		copy(out.buckets, v.buckets)
+		out.next = make([]int32, len(v.next))
+		copy(out.next, v.next)
+	} else {
+		out.rebuildIndex()
+	}
+	return out
 }
 func (v *SetVal) String() string {
 	if v == nil {
@@ -418,42 +691,50 @@ func (v *SetVal) String() string {
 
 // Insert appends val if it is not already present; otherwise it is a no-op.
 func (v *SetVal) Insert(val Value) {
-	for _, elem := range v.Elems {
-		if EqualValues(elem, val) {
-			return
+	if len(v.Elems) > 0 && (len(v.buckets) == 0 || len(v.next) != len(v.Elems)) {
+		v.rebuildIndex()
+	}
+	h := hashValueRoot(val)
+	if len(v.buckets) > 0 {
+		mask := uint64(len(v.buckets) - 1)
+		for idx := v.buckets[h&mask]; idx >= 0; idx = v.next[idx] {
+			if EqualValues(v.Elems[idx], val) {
+				return
+			}
 		}
 	}
+	newIdx := int32(len(v.Elems))
 	v.Elems = append(v.Elems, cloneVal(val))
+	if len(v.buckets) == 0 || len(v.Elems)*4 > len(v.buckets)*3 {
+		v.rebuildIndex()
+		return
+	}
+	b := h & uint64(len(v.buckets)-1)
+	v.next = append(v.next, v.buckets[b])
+	v.buckets[b] = newIdx
 }
 
-// Contains reports whether val is present in the set.
+// Contains reports whether val is present in the set in O(1) expected time.
 func (v *SetVal) Contains(val Value) bool {
-	if v == nil {
-		return false
-	}
-	for _, elem := range v.Elems {
-		if EqualValues(elem, val) {
-			return true
-		}
-	}
-	return false
+	return v.lookupIndex(val) >= 0
 }
 
-// Remove deletes val while preserving the relative order of remaining elements.
+// Remove deletes val while preserving the exact relative order of remaining elements
+// (dense compaction with zero tombstones).
 func (v *SetVal) Remove(val Value) bool {
-	if v == nil {
+	if v == nil || len(v.Elems) == 0 {
 		return false
 	}
-	for i, elem := range v.Elems {
-		if EqualValues(elem, val) {
-			out := make([]Value, 0, len(v.Elems)-1)
-			out = append(out, v.Elems[:i]...)
-			out = append(out, v.Elems[i+1:]...)
-			v.Elems = out
-			return true
-		}
+	idx := v.lookupIndex(val)
+	if idx < 0 {
+		return false
 	}
-	return false
+	out := make([]Value, len(v.Elems)-1)
+	copy(out, v.Elems[:idx])
+	copy(out[idx:], v.Elems[idx+1:])
+	v.Elems = out
+	v.rebuildIndex()
+	return true
 }
 
 // NamedField stores a single named field value in deterministic slice order.
@@ -956,7 +1237,7 @@ func EqualValues(a, b Value) bool {
 		if va == nil || vb == nil {
 			return false
 		}
-		return bytes.Equal(va.Data, vb.Data)
+		return bytes.Equal(va.view(), vb.view())
 	case *RangeVal:
 		vb, ok := b.(*RangeVal)
 		if !ok {
@@ -970,17 +1251,14 @@ func EqualValues(a, b Value) bool {
 		}
 		return va.Start == vb.Start && va.End == vb.End && va.IsInt64 == vb.IsInt64
 	case *ListVal:
+		// Opus L1: NEVER short-circuit by pointer/buf/off/len identity because
+		// elements may contain Float64 NaN (NaN == NaN must remain false).
 		vb, ok := b.(*ListVal)
 		if !ok {
 			return false
 		}
-		var ae, be []Value
-		if va != nil {
-			ae = va.Elems
-		}
-		if vb != nil {
-			be = vb.Elems
-		}
+		ae := va.view()
+		be := vb.view()
 		if len(ae) != len(be) {
 			return false
 		}
@@ -1112,17 +1390,39 @@ func MapSameEntries(a, b *MapVal) bool {
 	if len(ae) != len(be) {
 		return false
 	}
+	if len(ae) == 0 {
+		return true
+	}
 	matched := make([]bool, len(be))
+	hasIdx := b != nil && len(b.buckets) > 0 && len(b.next) == len(be)
+	var mask uint64
+	if hasIdx {
+		mask = uint64(len(b.buckets) - 1)
+	}
 	for _, ea := range ae {
 		found := false
-		for j, eb := range be {
-			if matched[j] {
-				continue
+		if hasIdx {
+			bucket := hashValueRoot(ea.Key) & mask
+			for j := b.buckets[bucket]; j >= 0; j = b.next[j] {
+				if matched[j] {
+					continue
+				}
+				if EqualValues(ea.Key, be[j].Key) && EqualValues(ea.Val, be[j].Val) {
+					matched[j] = true
+					found = true
+					break
+				}
 			}
-			if EqualValues(ea.Key, eb.Key) && EqualValues(ea.Val, eb.Val) {
-				matched[j] = true
-				found = true
-				break
+		} else {
+			for j, eb := range be {
+				if matched[j] {
+					continue
+				}
+				if EqualValues(ea.Key, eb.Key) && EqualValues(ea.Val, eb.Val) {
+					matched[j] = true
+					found = true
+					break
+				}
 			}
 		}
 		if !found {
@@ -1144,17 +1444,39 @@ func SetSameElements(a, b *SetVal) bool {
 	if len(ae) != len(be) {
 		return false
 	}
+	if len(ae) == 0 {
+		return true
+	}
 	matched := make([]bool, len(be))
+	hasIdx := b != nil && len(b.buckets) > 0 && len(b.next) == len(be)
+	var mask uint64
+	if hasIdx {
+		mask = uint64(len(b.buckets) - 1)
+	}
 	for _, ea := range ae {
 		found := false
-		for j, eb := range be {
-			if matched[j] {
-				continue
+		if hasIdx {
+			bucket := hashValueRoot(ea) & mask
+			for j := b.buckets[bucket]; j >= 0; j = b.next[j] {
+				if matched[j] {
+					continue
+				}
+				if EqualValues(ea, be[j]) {
+					matched[j] = true
+					found = true
+					break
+				}
 			}
-			if EqualValues(ea, eb) {
-				matched[j] = true
-				found = true
-				break
+		} else {
+			for j, eb := range be {
+				if matched[j] {
+					continue
+				}
+				if EqualValues(ea, eb) {
+					matched[j] = true
+					found = true
+					break
+				}
 			}
 		}
 		if !found {
@@ -1227,14 +1549,7 @@ func CompareValues(prog *sir.Program, a, b Value) (int, bool) {
 		if !ok {
 			return 0, false
 		}
-		var ad, bd []byte
-		if va != nil {
-			ad = va.Data
-		}
-		if vb != nil {
-			bd = vb.Data
-		}
-		return bytes.Compare(ad, bd), true
+		return bytes.Compare(va.view(), vb.view()), true
 	case *RangeVal:
 		vb, ok := b.(*RangeVal)
 		if !ok || va == nil || vb == nil {
@@ -1317,13 +1632,8 @@ func CompareValues(prog *sir.Program, a, b Value) (int, bool) {
 		if !ok {
 			return 0, false
 		}
-		var ae, be []Value
-		if va != nil {
-			ae = va.Elems
-		}
-		if vb != nil {
-			be = vb.Elems
-		}
+		ae := va.view()
+		be := vb.view()
 		minLen := len(ae)
 		if len(be) < minLen {
 			minLen = len(be)

@@ -697,8 +697,9 @@ func (f *evalFrame) evalForStmt(s *cst.ForStmt) (Value, flowSignal, *TrapError) 
 		}
 	case *ListVal:
 		if iv != nil {
-			elems := make([]Value, len(iv.Elems))
-			for i, e := range iv.Elems {
+			src := iv.view()
+			elems := make([]Value, len(src))
+			for i, e := range src {
 				elems[i] = cloneVal(e)
 			}
 			for _, elem := range elems {
@@ -721,8 +722,21 @@ func (f *evalFrame) evalForStmt(s *cst.ForStmt) (Value, flowSignal, *TrapError) 
 				}
 			}
 		}
+	case *MapVal:
+		if iv != nil {
+			snap := make([]Value, len(iv.Entries))
+			for i, e := range iv.Entries {
+				snap[i] = newMapEntryStructVal(e.Key, e.Val, iv.TypeArgs)
+			}
+			for _, entry := range snap {
+				iterFlow, iterTrap := runIter(entry)
+				if iterTrap != nil || iterFlow.isReturn {
+					return nil, iterFlow, iterTrap
+				}
+			}
+		}
 	default:
-		return nil, flowSignal{}, f.trapAt(TrapRuntime, s.Iter.NodeSpan(), "`for` iterable must be Range, List, or Set")
+		return nil, flowSignal{}, f.trapAt(TrapRuntime, s.Iter.NodeSpan(), "`for` iterable must be Range, List, Set, or Map")
 	}
 
 	// Post-loop invariant verification.
@@ -761,8 +775,16 @@ func stringLitMentionsIdent(raw, name string) bool {
 		raw = raw[:len(raw)-1]
 	}
 	for i := 0; i < len(raw); {
-		if raw[i] == '\\' && i+1 < len(raw) {
-			i += 2
+		if raw[i] == '\\' {
+			if _, nextIdx, ok := cst.DecodeStringEscape(raw, i); ok {
+				i = nextIdx
+				continue
+			}
+			if i+1 < len(raw) {
+				i += 2
+				continue
+			}
+			i++
 			continue
 		}
 		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
@@ -1015,7 +1037,13 @@ func (f *evalFrame) evalExpr(expr cst.Expr) (Value, flowSignal, *TrapError) {
 		if nt, ok := f.resolveRuntimeType(f.exprType(e)).(*sir.NamedType); ok && nt != nil {
 			typeArgs = cloneTypeArgs(nt.Args)
 		}
-		return &ListVal{Elems: elems, TypeArgs: typeArgs}, flowSignal{}, nil
+		if len(elems) == 0 {
+			return &ListVal{TypeArgs: typeArgs}, flowSignal{}, nil
+		}
+		buf := newListBuf(len(elems))
+		copy(buf.data, elems)
+		buf.claimed.Store(int64(len(elems)))
+		return makeListFromBuf(buf, 0, len(elems), typeArgs), flowSignal{}, nil
 
 	case *cst.StructLit:
 		return f.evalStructLit(e)
@@ -1114,32 +1142,33 @@ func (f *evalFrame) exprType(e cst.Expr) sir.Type {
 }
 
 func (f *evalFrame) evalIntLit(lit *cst.IntLit, negative bool, targetType sir.Type) (Value, *TrapError) {
-	clean := strings.ReplaceAll(lit.Raw, "_", "")
+	disp := lit.Raw
 	if negative {
-		clean = "-" + clean
+		disp = "-" + disp
 	}
+	bigVal, parsed := cst.ParseIntLitValue(lit.Raw, negative)
+	if !parsed {
+		return nil, f.trapAt(TrapRuntime, lit.Span, fmt.Sprintf("invalid integer literal: %s", disp))
+	}
+	if bigVal == nil || !bigVal.IsInt64() {
+		return nil, f.trapAt(TrapOverflow, lit.Span, fmt.Sprintf("Int64 literal overflow: %s", disp))
+	}
+	n64 := bigVal.Int64()
 	isInt64 := false
 	if pt, ok := sir.Prune(targetType).(*sir.PrimType); ok && pt.Kind == sir.PrimInt64 {
 		isInt64 = true
 	}
 	if isInt64 {
-		n, err := strconv.ParseInt(clean, 10, 64)
-		if err != nil {
-			return nil, f.trapAt(TrapOverflow, lit.Span, fmt.Sprintf("Int64 literal overflow: %s", clean))
-		}
-		return Int64Val(n), nil
+		return Int64Val(n64), nil
 	}
-	n, err := strconv.ParseInt(clean, 10, 32)
-	if err != nil {
+	if n64 < math.MinInt32 || n64 > math.MaxInt32 {
 		// Fallback to Int64 only if type was not resolved to Int32.
 		if targetType == nil {
-			if n64, err64 := strconv.ParseInt(clean, 10, 64); err64 == nil {
-				return Int64Val(n64), nil
-			}
+			return Int64Val(n64), nil
 		}
-		return nil, f.trapAt(TrapOverflow, lit.Span, fmt.Sprintf("Int32 literal overflow: %s", clean))
+		return nil, f.trapAt(TrapOverflow, lit.Span, fmt.Sprintf("Int32 literal overflow: %s", disp))
 	}
-	return Int32Val(int32(n)), nil
+	return Int32Val(int32(n64)), nil
 }
 
 func (f *evalFrame) evalFloatLit(lit *cst.FloatLit, negative bool) (Value, *TrapError) {
@@ -1180,27 +1209,13 @@ func (f *evalFrame) evalStringLit(s *cst.StringLit) (Value, *TrapError) {
 	var b strings.Builder
 	b.Grow(len(raw))
 	for i := 0; i < len(raw); {
-		if raw[i] == '\\' && i+1 < len(raw) {
-			i++
-			switch raw[i] {
-			case '"':
-				b.WriteByte('"')
-			case '\\':
-				b.WriteByte('\\')
-			case 'n':
-				b.WriteByte('\n')
-			case 'r':
-				b.WriteByte('\r')
-			case 't':
-				b.WriteByte('\t')
-			case '0':
-				b.WriteByte(0)
-			case '$':
-				b.WriteByte('$')
-			default:
-				b.WriteByte(raw[i])
+		if raw[i] == '\\' {
+			r, nextIdx, ok := cst.DecodeStringEscape(raw, i)
+			if !ok {
+				return nil, f.trapAt(TrapRuntime, s.Span, fmt.Sprintf("invalid string escape sequence in %s", s.Raw))
 			}
-			i++
+			b.WriteRune(r)
+			i = nextIdx
 			continue
 		}
 		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
@@ -1421,10 +1436,10 @@ func (f *evalFrame) evalIdentExpr(e *cst.IdentExpr) (Value, *TrapError) {
 }
 
 func (f *evalFrame) evalUnaryExpr(e *cst.UnaryExpr) (Value, flowSignal, *TrapError) {
-	// Handle `-2147483648` / `-9223372036854775808` directly without intermediate positive overflow.
+	// Opus L5: unary `-` folds into the integer literal ONLY for a bare *cst.IntLit
+	// (not parenthesized `-(0x8000_0000)` which stays Int64).
 	if e.Op == cst.TokMinus {
-		inner := unwrapParens(e.Operand)
-		if intLit, ok := inner.(*cst.IntLit); ok {
+		if intLit, ok := e.Operand.(*cst.IntLit); ok {
 			t := f.exprType(e)
 			if t == nil {
 				t = f.exprType(intLit)
@@ -1432,7 +1447,7 @@ func (f *evalFrame) evalUnaryExpr(e *cst.UnaryExpr) (Value, flowSignal, *TrapErr
 			v, trap := f.evalIntLit(intLit, true, t)
 			return v, flowSignal{}, trap
 		}
-		if fltLit, ok := inner.(*cst.FloatLit); ok {
+		if fltLit, ok := e.Operand.(*cst.FloatLit); ok {
 			v, trap := f.evalFloatLit(fltLit, true)
 			return v, flowSignal{}, trap
 		}
@@ -2152,7 +2167,7 @@ func (f *evalFrame) evalQuantifierExpr(e *cst.QuantifierExpr) (Value, flowSignal
 		}
 	case *ListVal:
 		if dv != nil {
-			for _, el := range dv.Elems {
+			for _, el := range dv.view() {
 				done, shortVal, bf, bt := evalBody(el)
 				if done {
 					return shortVal, bf, bt
@@ -2168,8 +2183,21 @@ func (f *evalFrame) evalQuantifierExpr(e *cst.QuantifierExpr) (Value, flowSignal
 				}
 			}
 		}
+	case *MapVal:
+		if dv != nil {
+			snap := make([]Value, len(dv.Entries))
+			for i, entry := range dv.Entries {
+				snap[i] = newMapEntryStructVal(entry.Key, entry.Val, dv.TypeArgs)
+			}
+			for _, el := range snap {
+				done, shortVal, bf, bt := evalBody(el)
+				if done {
+					return shortVal, bf, bt
+				}
+			}
+		}
 	default:
-		return nil, flowSignal{}, f.trapAt(TrapRuntime, e.Domain.NodeSpan(), fmt.Sprintf("`%s` domain must be Range, List, or Set", e.Kind))
+		return nil, flowSignal{}, f.trapAt(TrapRuntime, e.Domain.NodeSpan(), fmt.Sprintf("`%s` domain must be Range, List, Set, or Map", e.Kind))
 	}
 
 	return BoolVal(isForall), flowSignal{}, nil
@@ -3182,14 +3210,15 @@ func coerceValueForWideningWithRows(val Value, actual, expected sir.Type, rowEnv
 		}
 		switch v := val.(type) {
 		case *ListVal:
-			if v == nil || len(at.Args) != 1 || len(v.Elems) == 0 {
+			src := v.view()
+			if v == nil || len(at.Args) != 1 || len(src) == 0 {
 				return val
 			}
-			elems := make([]Value, len(v.Elems))
-			for i, el := range v.Elems {
+			elems := make([]Value, len(src))
+			for i, el := range src {
 				elems[i] = coerceValueForWideningWithRows(el, at.Args[0], et.Args[0], rowEnv)
 			}
-			return &ListVal{Elems: elems, TypeArgs: cloneTypeArgs(v.TypeArgs)}
+			return NewListVal(elems, v.TypeArgs)
 		case *EnumVal:
 			if v == nil || len(v.Payload) == 0 {
 				return val
@@ -3872,6 +3901,8 @@ func (f *evalFrame) evalCallExpr(call *cst.CallExpr) (Value, flowSignal, *TrapEr
 						if len(recvNT.Args) == 1 {
 							if res.Name == "push" && len(call.Args) >= 1 && call.Args[0] != nil {
 								argVals[0] = f.coerceValueForWidening(argVals[0], f.exprType(call.Args[0].Value), recvNT.Args[0])
+							} else if (res.Name == "append" || res.Name == "concat") && len(call.Args) >= 1 && call.Args[0] != nil {
+								argVals[0] = f.coerceValueForWidening(argVals[0], f.exprType(call.Args[0].Value), recvNT)
 							} else if res.Name == "set" && len(call.Args) >= 2 && call.Args[1] != nil {
 								argVals[1] = f.coerceValueForWidening(argVals[1], f.exprType(call.Args[1].Value), recvNT.Args[0])
 							}
@@ -3879,6 +3910,10 @@ func (f *evalFrame) evalCallExpr(call *cst.CallExpr) (Value, flowSignal, *TrapEr
 					case "Map":
 						if len(recvNT.Args) == 2 && res.Name == "insert" && len(call.Args) >= 2 && call.Args[1] != nil {
 							argVals[1] = f.coerceValueForWidening(argVals[1], f.exprType(call.Args[1].Value), recvNT.Args[1])
+						}
+					case "Option", "Result":
+						if len(recvNT.Args) >= 1 && res.Name == "unwrapOr" && len(call.Args) >= 1 && call.Args[0] != nil {
+							argVals[0] = f.coerceValueForWidening(argVals[0], f.exprType(call.Args[0].Value), recvNT.Args[0])
 						}
 					}
 				}

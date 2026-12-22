@@ -3381,11 +3381,11 @@ func foldConstExprForDiff(prog *sir.Program, mod *sir.Module, expr cst.Expr, typ
 		}
 		return interp.StringVal(s), true
 	case *cst.IntLit:
-		raw := strings.ReplaceAll(n.Raw, "_", "")
-		v, err := strconv.ParseInt(raw, 0, 64)
-		if err != nil {
+		bi, ok := cst.ParseIntLitValue(n.Raw, false)
+		if !ok || !bi.IsInt64() {
 			return nil, false
 		}
+		v := bi.Int64()
 		if pt, ok := typ.(*sir.PrimType); ok && pt.Kind == sir.PrimInt64 {
 			return interp.Int64Val(v), true
 		}
@@ -3401,6 +3401,22 @@ func foldConstExprForDiff(prog *sir.Program, mod *sir.Module, expr cst.Expr, typ
 		}
 		return interp.Float64Val(f), true
 	case *cst.UnaryExpr:
+		if n.Op == cst.TokMinus {
+			if il, isLit := n.Operand.(*cst.IntLit); isLit && il != nil {
+				bi, ok := cst.ParseIntLitValue(il.Raw, true)
+				if !ok || !bi.IsInt64() {
+					return nil, false
+				}
+				v := bi.Int64()
+				if pt, ok := typ.(*sir.PrimType); ok && pt.Kind == sir.PrimInt64 {
+					return interp.Int64Val(v), true
+				}
+				if v < math.MinInt32 || v > math.MaxInt32 {
+					return interp.Int64Val(v), true
+				}
+				return interp.Int32Val(int32(v)), true
+			}
+		}
 		inner, ok := foldConstExprForDiff(prog, mod, n.Operand, typ, depth+1)
 		if !ok {
 			return nil, false

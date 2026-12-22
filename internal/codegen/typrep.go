@@ -124,6 +124,12 @@ func emitNamedTypeRepExpr(prog *sir.Program, v *sir.NamedType, env TypeEnv, self
 					emitTypeRepExprWithSelf(prog, v.Args[0], env, selfDecl) + ", " +
 					emitTypeRepExprWithSelf(prog, v.Args[1], env, selfDecl) + ")"
 			}
+		case "MapEntry":
+			if len(v.Args) == 2 {
+				return "shrRepMapEntry(" +
+					emitTypeRepExprWithSelf(prog, v.Args[0], env, selfDecl) + ", " +
+					emitTypeRepExprWithSelf(prog, v.Args[1], env, selfDecl) + ")"
+			}
 		case "Set":
 			if len(v.Args) == 1 {
 				return "shrRepSet(" + emitTypeRepExprWithSelf(prog, v.Args[0], env, selfDecl) + ")"
@@ -425,6 +431,19 @@ func emitStructTypeRepBody(b *strings.Builder, prog *sir.Program, td *sir.TypeDe
 		}
 		b.WriteString(" + " + strconv.Quote(" }") + "\n\t}\n")
 	}
+
+	// hash
+	if len(td.Fields) == 0 {
+		b.WriteString("\trep.hash = func(_h *shrHasher, _ " + nomGoType + ") { _h.writeByte(0) }\n")
+	} else {
+		b.WriteString("\trep.hash = func(_h *shrHasher, a " + nomGoType + ") {\n")
+		for _, f := range td.Fields {
+			fGo := MangleField(f.Name)
+			fRep := emitTypeRepExprWithSelf(prog, f.Type, TypeEnv{}, td)
+			b.WriteString("\t\t" + fRep + ".hash(_h, a." + fGo + ")\n")
+		}
+		b.WriteString("\t}\n")
+	}
 }
 
 func emitEnumTypeRepBody(b *strings.Builder, prog *sir.Program, td *sir.TypeDeclInfo, nomGoType string, ordEnabled bool) {
@@ -509,6 +528,30 @@ func emitEnumTypeRepBody(b *strings.Builder, prog *sir.Program, td *sir.TypeDecl
 		}
 		b.WriteString("\t\tdefault:\n\t\t\treturn \"<invalid enum>\"\n\t\t}\n\t}\n")
 	}
+
+	// hash
+	if len(td.Variants) == 0 {
+		b.WriteString("\trep.hash = func(_h *shrHasher, a " + nomGoType + ") { _h.writeUint32(uint32(a.tag)) }\n")
+	} else {
+		b.WriteString("\trep.hash = func(_h *shrHasher, a " + nomGoType + ") {\n")
+		b.WriteString("\t\t_h.writeUint32(uint32(a.tag))\n")
+		b.WriteString("\t\tswitch a.tag {\n")
+		for k, vr := range td.Variants {
+			if len(vr.Payload) == 0 {
+				continue
+			}
+			fmt.Fprintf(b, "\t\tcase %d:\n", k)
+			vf := EnumVariantFieldName(k)
+			b.WriteString("\t\t\tif a." + vf + " != nil {\n")
+			for pi, pt := range vr.Payload {
+				pf := EnumPayloadFieldName(pi)
+				pRep := emitTypeRepExprWithSelf(prog, pt, TypeEnv{}, td)
+				b.WriteString("\t\t\t\t" + pRep + ".hash(_h, a." + vf + "." + pf + ")\n")
+			}
+			b.WriteString("\t\t\t}\n")
+		}
+		b.WriteString("\t\t}\n\t}\n")
+	}
 }
 
 func emitTypeWrapperTypeRepBody(b *strings.Builder, prog *sir.Program, td *sir.TypeDeclInfo, nomGoType string, ordEnabled bool) {
@@ -525,5 +568,8 @@ func emitTypeWrapperTypeRepBody(b *strings.Builder, prog *sir.Program, td *sir.T
 	}
 	b.WriteString("\trep.str = func(a " + nomGoType + ") string {\n")
 	b.WriteString("\t\treturn " + strconv.Quote(td.Name+"(") + " + " + innerRep + ".str(a.inner) + \")\"\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\trep.hash = func(_h *shrHasher, a " + nomGoType + ") {\n")
+	b.WriteString("\t\t" + innerRep + ".hash(_h, a.inner)\n")
 	b.WriteString("\t}\n")
 }

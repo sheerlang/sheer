@@ -347,6 +347,10 @@ func lowerNamedGoType(prog *sir.Program, v *sir.NamedType, env TypeEnv) string {
 			if len(v.Args) == 2 {
 				return "shrMap[" + LowerGoType(prog, v.Args[0], env) + ", " + LowerGoType(prog, v.Args[1], env) + "]"
 			}
+		case "MapEntry":
+			if len(v.Args) == 2 {
+				return "shrMapEntry[" + LowerGoType(prog, v.Args[0], env) + ", " + LowerGoType(prog, v.Args[1], env) + "]"
+			}
 		case "Set":
 			if len(v.Args) == 1 {
 				return "shrSet[" + LowerGoType(prog, v.Args[0], env) + "]"

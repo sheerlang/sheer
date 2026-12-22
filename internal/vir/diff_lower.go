@@ -228,15 +228,18 @@ func (d *DiffContext) finishDiffVC(
 	var mapOps []recordedMapOp
 	var setOps []recordedSetOp
 	var sameOps []recordedSameOp
+	var utf8Terms []recordedUtf8Term
 	if baseSt != nil {
 		mapOps = append(mapOps, baseSt.mapOps...)
 		setOps = append(setOps, baseSt.setOps...)
 		sameOps = append(sameOps, baseSt.sameOps...)
+		utf8Terms = append(utf8Terms, baseSt.utf8Terms...)
 	}
 	if headSt != nil {
 		mapOps = append(mapOps, headSt.mapOps...)
 		setOps = append(setOps, headSt.setOps...)
 		sameOps = append(sameOps, headSt.sameOps...)
+		utf8Terms = append(utf8Terms, headSt.utf8Terms...)
 	}
 
 	var newDiags []cst.Diagnostic
@@ -275,6 +278,7 @@ func (d *DiffContext) finishDiffVC(
 		mapOps:      mapOps,
 		setOps:      setOps,
 		sameOps:     sameOps,
+		utf8Terms:   utf8Terms,
 		invBuilder:  invBuilder,
 		env:         d.headEnv,
 	})

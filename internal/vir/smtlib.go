@@ -97,41 +97,80 @@ type ifaceUFDecl struct {
 	RetSort    string
 }
 
+type mapEntriesDecl struct {
+	mapID   int
+	entryID int
+}
+
 // TypeRegistry manages globally unique monomorphized SMT-LIB2 sorts across a single
 // program or a pair of programs (`base` + `head` in M4 diff).
 // All iteration uses deterministic ordered slices (never Go map iteration).
 type TypeRegistry struct {
-	entries          []*TypeEntry
-	byShape          map[string]*TypeEntry
-	fmtNeeded        []int
-	fmtNeededSet     map[int]bool
-	setSameNeeded    []int
-	setSameNeededSet map[int]bool
-	mapSameNeeded    []int
-	mapSameNeededSet map[int]bool
-	eqNeeded         []int
-	eqNeededSet      map[int]bool
-	seqEqNeeded      []int
-	seqEqNeededSet   map[int]bool
-	fnAppNeeded      []int
-	fnAppNeededSet   map[int]bool
-	ifaceUFs         []ifaceUFDecl
-	ifaceUFSet       map[string]bool
-	trimUsed         bool
-	inhibitFinalized bool
+	entries             []*TypeEntry
+	byShape             map[string]*TypeEntry
+	fmtNeeded           []int
+	fmtNeededSet        map[int]bool
+	setSameNeeded       []int
+	setSameNeededSet    map[int]bool
+	mapSameNeeded       []int
+	mapSameNeededSet    map[int]bool
+	mapEntriesNeeded    []mapEntriesDecl
+	mapEntriesNeededSet map[int]bool
+	eqNeeded            []int
+	eqNeededSet         map[int]bool
+	seqEqNeeded         []int
+	seqEqNeededSet      map[int]bool
+	fnAppNeeded         []int
+	fnAppNeededSet      map[int]bool
+	ifaceUFs            []ifaceUFDecl
+	ifaceUFSet          map[string]bool
+	trimUsed            bool
+	waddI32Used         bool
+	wsubI32Used         bool
+	waddI64Used         bool
+	wsubI64Used         bool
+	truncI64I32Used     bool
+	wmulI32Used         bool
+	wmulI64Used         bool
+	bandI32Used         bool
+	bandI64Used         bool
+	borI32Used          bool
+	borI64Used          bool
+	bxorI32Used         bool
+	bxorI64Used         bool
+	shlI32Used          bool
+	shlI64Used          bool
+	shruI32Used         bool
+	shruI64Used         bool
+	shrsI32Used         bool
+	shrsI64Used         bool
+	rotlI32Used         bool
+	rotlI64Used         bool
+	rotrI32Used         bool
+	rotrI64Used         bool
+	mulHiU64Used        bool
+	i64ToF64Used        bool
+	f64BitsUsed         bool
+	utf8ValidUsed       bool
+	utf8BoundaryUsed    bool
+	strSplitUsed        bool
+	bytesFromListResID  int
+	inhibitFinalized    bool
 }
 
 // NewTypeRegistry creates an empty deterministic TypeRegistry.
 func NewTypeRegistry() *TypeRegistry {
 	return &TypeRegistry{
-		byShape:          make(map[string]*TypeEntry),
-		fmtNeededSet:     make(map[int]bool),
-		setSameNeededSet: make(map[int]bool),
-		mapSameNeededSet: make(map[int]bool),
-		eqNeededSet:      make(map[int]bool),
-		seqEqNeededSet:   make(map[int]bool),
-		fnAppNeededSet:   make(map[int]bool),
-		ifaceUFSet:       make(map[string]bool),
+		byShape:             make(map[string]*TypeEntry),
+		fmtNeededSet:        make(map[int]bool),
+		setSameNeededSet:    make(map[int]bool),
+		mapSameNeededSet:    make(map[int]bool),
+		mapEntriesNeededSet: make(map[int]bool),
+		eqNeededSet:         make(map[int]bool),
+		seqEqNeededSet:      make(map[int]bool),
+		fnAppNeededSet:      make(map[int]bool),
+		ifaceUFSet:          make(map[string]bool),
+		bytesFromListResID:  -1,
 	}
 }
 
@@ -151,6 +190,88 @@ func (r *TypeRegistry) ByID(id int) *TypeEntry {
 // MarkTrimUsed records that symbolic `String.trim()` is used so `shr_str_trim` is declared.
 func (r *TypeRegistry) MarkTrimUsed() {
 	r.trimUsed = true
+}
+
+func (r *TypeRegistry) MarkWAddI32Used()     { r.waddI32Used = true }
+func (r *TypeRegistry) MarkWSubI32Used()     { r.wsubI32Used = true }
+func (r *TypeRegistry) MarkWAddI64Used()     { r.waddI64Used = true }
+func (r *TypeRegistry) MarkWSubI64Used()     { r.wsubI64Used = true }
+func (r *TypeRegistry) MarkTruncI64I32Used() { r.truncI64I32Used = true }
+func (r *TypeRegistry) MarkF64BitsUsed()     { r.f64BitsUsed = true }
+func (r *TypeRegistry) MarkUtf8ValidUsed()   { r.utf8ValidUsed = true }
+func (r *TypeRegistry) MarkUtf8BoundaryUsed() {
+	r.utf8BoundaryUsed = true
+}
+func (r *TypeRegistry) MarkStrSplitUsed() { r.strSplitUsed = true }
+
+func (r *TypeRegistry) MarkBytesFromListUsed(resID int) {
+	if r.bytesFromListResID < 0 {
+		r.bytesFromListResID = resID
+	}
+}
+
+func (r *TypeRegistry) BytesFromListResID() int {
+	return r.bytesFromListResID
+}
+
+// MarkM1OpUsed marks an on-demand M1 scalar UF as needed in the preamble.
+func (r *TypeRegistry) MarkM1OpUsed(op string) {
+	switch op {
+	case "shr_wmul_i32":
+		r.wmulI32Used = true
+		r.wsubI32Used = true
+	case "shr_wmul_i64":
+		r.wmulI64Used = true
+		r.wsubI64Used = true
+	case "shr_band_i32":
+		r.bandI32Used = true
+	case "shr_band_i64":
+		r.bandI64Used = true
+	case "shr_bor_i32":
+		r.borI32Used = true
+	case "shr_bor_i64":
+		r.borI64Used = true
+	case "shr_bxor_i32":
+		r.bxorI32Used = true
+	case "shr_bxor_i64":
+		r.bxorI64Used = true
+	case "shr_shl_i32":
+		r.shlI32Used = true
+	case "shr_shl_i64":
+		r.shlI64Used = true
+	case "shr_shru_i32":
+		r.shruI32Used = true
+	case "shr_shru_i64":
+		r.shruI64Used = true
+	case "shr_shrs_i32":
+		r.shrsI32Used = true
+	case "shr_shrs_i64":
+		r.shrsI64Used = true
+	case "shr_rotl_i32":
+		r.rotlI32Used = true
+	case "shr_rotl_i64":
+		r.rotlI64Used = true
+	case "shr_rotr_i32":
+		r.rotrI32Used = true
+	case "shr_rotr_i64":
+		r.rotrI64Used = true
+	case "shr_mul_hi_u64":
+		r.mulHiU64Used = true
+	case "shr_i64_to_f64":
+		r.i64ToF64Used = true
+	}
+}
+
+// MapEntriesUFName returns the `shr_map_entries_<ID>` UF name for a Map TypeEntry.
+func (r *TypeRegistry) MapEntriesUFName(mapEntry, entryTypeEntry *TypeEntry) string {
+	if !r.mapEntriesNeededSet[mapEntry.ID] {
+		r.mapEntriesNeededSet[mapEntry.ID] = true
+		r.mapEntriesNeeded = append(r.mapEntriesNeeded, mapEntriesDecl{
+			mapID:   mapEntry.ID,
+			entryID: entryTypeEntry.ID,
+		})
+	}
+	return fmt.Sprintf("shr_map_entries_%d", mapEntry.ID)
 }
 
 // FormatUFName returns the `shr_fmt_<ID>` uninterpreted function name for entry e
@@ -589,7 +710,11 @@ func (r *TypeRegistry) Register(t sir.Type, lookup func(mod, name string) *sir.T
 		case sir.SymStruct:
 			entry.Kind = TEStruct
 			entry.Sort = fmt.Sprintf("ShrStruct_%d_%s", id, SanitizeIdent(v.Name))
-			entry.Ctor = fmt.Sprintf("mk_struct_%d", id)
+			if v.Module == "" && v.Name == "MapEntry" {
+				entry.Ctor = fmt.Sprintf("mk_MapEntry_%d", id)
+			} else {
+				entry.Ctor = fmt.Sprintf("mk_struct_%d", id)
+			}
 			entry.Fields = make([]FieldEntry, len(decl.Fields))
 			for i, f := range decl.Fields {
 				ft := substTypeParams(f.Type, decl.TypeParams, v.Args)
@@ -1057,6 +1182,100 @@ func (r *TypeRegistry) EmitPreamble() []string {
 	if r.trimUsed {
 		lines = append(lines, `(declare-fun shr_str_trim (String) String)`)
 	}
+	if r.waddI32Used {
+		lines = append(lines, `(define-fun shr_wadd_i32 ((a Int) (b Int)) Int (let ((s (+ a b))) (ite (> s 2147483647) (- s 4294967296) (ite (< s (- 2147483648)) (+ s 4294967296) s))))`)
+	}
+	if r.wsubI32Used {
+		lines = append(lines, `(define-fun shr_wsub_i32 ((a Int) (b Int)) Int (let ((d (- a b))) (ite (> d 2147483647) (- d 4294967296) (ite (< d (- 2147483648)) (+ d 4294967296) d))))`)
+	}
+	if r.waddI64Used {
+		lines = append(lines, `(define-fun shr_wadd_i64 ((a Int) (b Int)) Int (let ((s (+ a b))) (ite (> s 9223372036854775807) (- s 18446744073709551616) (ite (< s (- 9223372036854775808)) (+ s 18446744073709551616) s))))`)
+	}
+	if r.wsubI64Used {
+		lines = append(lines, `(define-fun shr_wsub_i64 ((a Int) (b Int)) Int (let ((d (- a b))) (ite (> d 9223372036854775807) (- d 18446744073709551616) (ite (< d (- 9223372036854775808)) (+ d 18446744073709551616) d))))`)
+	}
+	if r.truncI64I32Used {
+		lines = append(lines, `(define-fun shr_trunc_i64_to_i32 ((v Int)) Int (let ((u (mod v 4294967296))) (ite (>= u 2147483648) (- u 4294967296) u)))`)
+	}
+	if r.wmulI32Used {
+		lines = append(lines, `(declare-fun shr_wmul_i32 (Int Int) Int)`)
+	}
+	if r.wmulI64Used {
+		lines = append(lines, `(declare-fun shr_wmul_i64 (Int Int) Int)`)
+	}
+	if r.bandI32Used {
+		lines = append(lines, `(declare-fun shr_band_i32 (Int Int) Int)`)
+	}
+	if r.bandI64Used {
+		lines = append(lines, `(declare-fun shr_band_i64 (Int Int) Int)`)
+	}
+	if r.borI32Used {
+		lines = append(lines, `(declare-fun shr_bor_i32 (Int Int) Int)`)
+	}
+	if r.borI64Used {
+		lines = append(lines, `(declare-fun shr_bor_i64 (Int Int) Int)`)
+	}
+	if r.bxorI32Used {
+		lines = append(lines, `(declare-fun shr_bxor_i32 (Int Int) Int)`)
+	}
+	if r.bxorI64Used {
+		lines = append(lines, `(declare-fun shr_bxor_i64 (Int Int) Int)`)
+	}
+	if r.shlI32Used {
+		lines = append(lines, `(declare-fun shr_shl_i32 (Int Int) Int)`)
+	}
+	if r.shlI64Used {
+		lines = append(lines, `(declare-fun shr_shl_i64 (Int Int) Int)`)
+	}
+	if r.shruI32Used {
+		lines = append(lines, `(declare-fun shr_shru_i32 (Int Int) Int)`)
+	}
+	if r.shruI64Used {
+		lines = append(lines, `(declare-fun shr_shru_i64 (Int Int) Int)`)
+	}
+	if r.shrsI32Used {
+		lines = append(lines, `(declare-fun shr_shrs_i32 (Int Int) Int)`)
+	}
+	if r.shrsI64Used {
+		lines = append(lines, `(declare-fun shr_shrs_i64 (Int Int) Int)`)
+	}
+	if r.rotlI32Used {
+		lines = append(lines, `(declare-fun shr_rotl_i32 (Int Int) Int)`)
+	}
+	if r.rotlI64Used {
+		lines = append(lines, `(declare-fun shr_rotl_i64 (Int Int) Int)`)
+	}
+	if r.rotrI32Used {
+		lines = append(lines, `(declare-fun shr_rotr_i32 (Int Int) Int)`)
+	}
+	if r.rotrI64Used {
+		lines = append(lines, `(declare-fun shr_rotr_i64 (Int Int) Int)`)
+	}
+	if r.mulHiU64Used {
+		lines = append(lines, `(declare-fun shr_mul_hi_u64 (Int Int) Int)`)
+	}
+	if r.i64ToF64Used {
+		lines = append(lines, `(declare-fun shr_i64_to_f64 (Int) Float64)`)
+	}
+	if r.f64BitsUsed {
+		lines = append(lines,
+			`(define-fun shr_is_f64_nan_bits ((b Int)) Bool (or (and (> b 9218868437227405312) (<= b 9223372036854775807)) (and (> b (- 4503599627370496)) (<= b (- 1)))))`,
+			`(declare-fun shr_f64_to_bits (Float64) Int)`,
+			`(declare-fun shr_f64_from_bits (Int) Float64)`,
+		)
+	}
+	if r.utf8ValidUsed {
+		lines = append(lines,
+			`(define-fun shr_utf8_re () RegLan (re.* (re.union (re.range "\u{00}" "\u{7f}") (re.++ (re.range "\u{c2}" "\u{df}") (re.range "\u{80}" "\u{bf}")) (re.++ (str.to_re "\u{e0}") (re.range "\u{a0}" "\u{bf}") (re.range "\u{80}" "\u{bf}")) (re.++ (re.range "\u{e1}" "\u{ec}") (re.range "\u{80}" "\u{bf}") (re.range "\u{80}" "\u{bf}")) (re.++ (str.to_re "\u{ed}") (re.range "\u{80}" "\u{9f}") (re.range "\u{80}" "\u{bf}")) (re.++ (re.range "\u{ee}" "\u{ef}") (re.range "\u{80}" "\u{bf}") (re.range "\u{80}" "\u{bf}")) (re.++ (str.to_re "\u{f0}") (re.range "\u{90}" "\u{bf}") (re.range "\u{80}" "\u{bf}") (re.range "\u{80}" "\u{bf}")) (re.++ (re.range "\u{f1}" "\u{f3}") (re.range "\u{80}" "\u{bf}") (re.range "\u{80}" "\u{bf}") (re.range "\u{80}" "\u{bf}")) (re.++ (str.to_re "\u{f4}") (re.range "\u{80}" "\u{8f}") (re.range "\u{80}" "\u{bf}") (re.range "\u{80}" "\u{bf}")))))`,
+			`(declare-fun shr_utf8_valid (String) Bool)`,
+		)
+	}
+	if r.utf8BoundaryUsed {
+		lines = append(lines, `(declare-fun shr_is_utf8_boundary (String Int) Bool)`)
+	}
+	if r.strSplitUsed {
+		lines = append(lines, `(declare-fun shr_str_split (String String) (Seq String))`)
+	}
 
 	// 1. Opaque / Fn / TypeParam sorts (must precede datatypes that reference them).
 	for _, e := range r.entries {
@@ -1097,6 +1316,15 @@ func (r *TypeRegistry) EmitPreamble() []string {
 	for _, id := range r.mapSameNeeded {
 		e := r.entries[id]
 		lines = append(lines, fmt.Sprintf("(declare-fun shr_map_same_%d (%s %s) Bool)", id, e.Sort, e.Sort))
+	}
+	for _, d := range r.mapEntriesNeeded {
+		me := r.entries[d.mapID]
+		ee := r.entries[d.entryID]
+		lines = append(lines, fmt.Sprintf("(declare-fun shr_map_entries_%d (%s) (Seq %s))", d.mapID, me.Sort, ee.Sort))
+	}
+	if r.bytesFromListResID >= 0 && r.bytesFromListResID < len(r.entries) {
+		resE := r.entries[r.bytesFromListResID]
+		lines = append(lines, fmt.Sprintf("(declare-fun shr_bytes_from_list ((Seq Int)) %s)", resE.Sort))
 	}
 
 	// 7. Abstract interface method UFs (generic function bodies only).

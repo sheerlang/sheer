@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/interp"
@@ -153,8 +154,8 @@ func validateValueTypeInv(
 			_, ok := val.(interp.Float64Val)
 			return ok
 		case sir.PrimString:
-			_, ok := val.(interp.StringVal)
-			return ok
+			sv, ok := val.(interp.StringVal)
+			return ok && utf8.ValidString(string(sv))
 		case sir.PrimBytes:
 			_, ok := val.(*interp.BytesVal)
 			return ok
@@ -181,8 +182,8 @@ func validateValueTypeInv(
 				_, ok := val.(interp.Float64Val)
 				return ok
 			case "String":
-				_, ok := val.(interp.StringVal)
-				return ok
+				sv, ok := val.(interp.StringVal)
+				return ok && utf8.ValidString(string(sv))
 			case "Bytes":
 				_, ok := val.(*interp.BytesVal)
 				return ok
@@ -261,6 +262,13 @@ func validateValueTypeInv(
 			case "Range":
 				_, ok := val.(*interp.RangeVal)
 				return ok
+			case "MapEntry":
+				sv, ok := val.(*interp.StructVal)
+				if !ok || sv == nil || sv.Module != "" || sv.Name != "MapEntry" || len(v.Args) != 2 || len(sv.Fields) != 2 {
+					return false
+				}
+				return validateValueTypeInv(ctx, prog, rt, sv.Fields[0].Val, v.Args[0], depth+1) &&
+					validateValueTypeInv(ctx, prog, rt, sv.Fields[1].Val, v.Args[1], depth+1)
 			default:
 				return false
 			}

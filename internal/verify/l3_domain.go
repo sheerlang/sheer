@@ -649,8 +649,7 @@ func evalConstBigInt(e cst.Expr, env map[string]int64, depth int) (*big.Int, boo
 	case *cst.ParenExpr:
 		return evalConstBigInt(n.Inner, env, depth+1)
 	case *cst.IntLit:
-		raw := strings.ReplaceAll(n.Raw, "_", "")
-		v, ok := new(big.Int).SetString(raw, 0)
+		v, ok := cst.ParseIntLitValue(n.Raw, false)
 		if !ok {
 			return nil, false
 		}
@@ -819,11 +818,10 @@ func parseSimpleStringLit(e cst.Expr) (string, bool) {
 	if !ok || sl == nil || sl.Multiline || strings.Contains(sl.Raw, "${") {
 		return "", false
 	}
-	unq, err := strconv.Unquote(sl.Raw)
-	if err != nil {
+	if len(sl.Raw) < 2 || sl.Raw[0] != '"' || sl.Raw[len(sl.Raw)-1] != '"' {
 		return "", false
 	}
-	return unq, true
+	return cst.DecodeStringContent(sl.Raw[1 : len(sl.Raw)-1])
 }
 
 // extractFloatLiterals extracts a finite set of allowed Float64 literals from `p == 0.0 || p == -0.0`.

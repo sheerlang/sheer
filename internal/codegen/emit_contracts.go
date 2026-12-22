@@ -304,19 +304,27 @@ func (e *fnEmitter) emitForStmt(s *cst.ForStmt) error {
 		return nil
 	}
 
-	// List<T> or Set<T>
+	// List<T>, Set<T>, or Map<K, V>
+	elVar := e.freshTemp("_el")
 	var elemT sir.Type
+	var elemGoExpr string
 	if lt, isList := sir.IsListType(iterType); isList {
 		elemT = lt
+		elemGoExpr = elVar
+		e.emitLine(fmt.Sprintf("for _, %s := range %s.sliceView() {", elVar, iterVar))
 	} else if st, isSet := sir.IsSetType(iterType); isSet {
 		elemT = st
+		elemGoExpr = elVar + ".val"
+		e.emitLine(fmt.Sprintf("for _, %s := range %s.slots {", elVar, iterVar))
+	} else if kT, vT, isMap := sir.IsMapType(iterType); isMap {
+		elemT = &sir.NamedType{Name: "MapEntry", Kind: sir.SymStruct, Args: []sir.Type{kT, vT}}
+		elemGoExpr = elVar
+		e.emitLine(fmt.Sprintf("for _, %s := range %s.entries().sliceView() {", elVar, iterVar))
 	} else {
 		return fmt.Errorf("codegen: unsupported `for` iterable type %v", iterType)
 	}
 
-	elVar := e.freshTemp("_el")
-	e.emitLine(fmt.Sprintf("for _, %s := range %s.elems {", elVar, iterVar))
-	innerBody, innerErr := emitIterBody(elVar, elemT)
+	innerBody, innerErr := emitIterBody(elemGoExpr, elemT)
 	if innerErr != nil {
 		return innerErr
 	}
@@ -422,18 +430,26 @@ func (e *fnEmitter) emitQuantifierExpr(q *cst.QuantifierExpr) (string, error) {
 		return resVar, nil
 	}
 
+	elVar := e.freshTemp("_qel")
 	var elemT sir.Type
+	var elemGoExpr string
 	if lt, isList := sir.IsListType(domType); isList {
 		elemT = lt
+		elemGoExpr = elVar
+		e.emitLine(fmt.Sprintf("for _, %s := range %s.sliceView() {", elVar, domVar))
 	} else if st, isSet := sir.IsSetType(domType); isSet {
 		elemT = st
+		elemGoExpr = elVar + ".val"
+		e.emitLine(fmt.Sprintf("for _, %s := range %s.slots {", elVar, domVar))
+	} else if kT, vT, isMap := sir.IsMapType(domType); isMap {
+		elemT = &sir.NamedType{Name: "MapEntry", Kind: sir.SymStruct, Args: []sir.Type{kT, vT}}
+		elemGoExpr = elVar
+		e.emitLine(fmt.Sprintf("for _, %s := range %s.entries().sliceView() {", elVar, domVar))
 	} else {
 		return "", fmt.Errorf("codegen: unsupported `%s` domain type %v", q.Kind, domType)
 	}
 
-	elVar := e.freshTemp("_qel")
-	e.emitLine(fmt.Sprintf("for _, %s := range %s.elems {", elVar, domVar))
-	inner, innerErr := emitStep(elVar, elemT)
+	inner, innerErr := emitStep(elemGoExpr, elemT)
 	if innerErr != nil {
 		return "", innerErr
 	}
@@ -454,9 +470,15 @@ func stringLitMentionsIdent(raw, name string) bool {
 		raw = raw[:len(raw)-1]
 	}
 	for i := 0; i < len(raw); {
-		if raw[i] == '\\' && i+1 < len(raw) {
-			i += 2
-			continue
+		if raw[i] == '\\' {
+			if _, nextIdx, ok := cst.DecodeStringEscape(raw, i); ok {
+				i = nextIdx
+				continue
+			}
+			if i+1 < len(raw) {
+				i += 2
+				continue
+			}
 		}
 		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
 			i += 2

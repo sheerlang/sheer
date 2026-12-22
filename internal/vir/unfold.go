@@ -13,12 +13,13 @@ import (
 )
 
 const (
-	maxUnfoldDepth      = 32
-	maxListWithCapacity = 16 * 1024 * 1024
-	minInt32Val         = -2147483648
-	maxInt32Val         = 2147483647
-	minInt64Val         = -9223372036854775808
-	maxInt64Val         = 9223372036854775807
+	maxUnfoldDepth       = 32
+	maxListWithCapacity  = 16 * 1024 * 1024
+	maxBytesWithCapacity = 64 * 1024 * 1024
+	minInt32Val          = -2147483648
+	maxInt32Val          = 2147483647
+	minInt64Val          = -9223372036854775808
+	maxInt64Val          = 9223372036854775807
 )
 
 // progEnv holds indexed read-only AST/SIR lookups and shared TypeRegistry for lowering.
@@ -238,6 +239,7 @@ type lowerState struct {
 	mapOps                   []recordedMapOp
 	setOps                   []recordedSetOp
 	sameOps                  []recordedSameOp
+	utf8Terms                []recordedUtf8Term
 	spines                   []spineEntry
 	returned                 bool
 	inContract               bool
@@ -271,6 +273,7 @@ func (s *lowerState) fork() *lowerState {
 	cp.mapOps = append([]recordedMapOp(nil), s.mapOps...)
 	cp.setOps = append([]recordedSetOp(nil), s.setOps...)
 	cp.sameOps = append([]recordedSameOp(nil), s.sameOps...)
+	cp.utf8Terms = append([]recordedUtf8Term(nil), s.utf8Terms...)
 	cp.spines = append([]spineEntry(nil), s.spines...)
 	cp.unfoldLets = append([]LetBinding(nil), s.unfoldLets...)
 	cp.unfoldConds = append([]Expr(nil), s.unfoldConds...)
@@ -358,6 +361,17 @@ func (s *lowerState) closeOverUnfoldLets(e Expr) Expr {
 		return e
 	}
 	return Fold(wrapUnfoldLets(s.unfoldLets, e))
+}
+
+func (s *lowerState) recordUtf8Valid(term Expr) {
+	if !term.IsValid() || s.quantDepth > 0 {
+		return
+	}
+	rec := recordedUtf8Term{term: s.closeOverUnfoldLets(term)}
+	if len(s.unfoldConds) > 0 {
+		rec.guard = s.closeOverUnfoldLets(And(s.unfoldConds...))
+	}
+	s.utf8Terms = append(s.utf8Terms, rec)
 }
 
 func (s *lowerState) trackTerm(e Expr, t sir.Type, isParam bool) {
@@ -568,6 +582,7 @@ func (s *lowerState) emitVC(kind VCKind, polarity VCPolarity, span cst.Span, msg
 		mapOps:                   s.mapOps,
 		setOps:                   s.setOps,
 		sameOps:                  s.sameOps,
+		utf8Terms:                s.utf8Terms,
 		invBuilder:               s.makeInvBuilder(),
 		hasTruncatedRecursiveInv: s.hasTruncatedRecursiveInv,
 		env:                      s.ctx.env,
@@ -2145,7 +2160,7 @@ func (s *lowerState) lowerForStmt(n *cst.ForStmt) {
 		return
 	}
 
-	// Case B: Collection loop `for x in coll` (`List<T>` or `Set<T>`) — P1-10 Entry Snapshot!
+	// Case B: Collection loop `for x in coll` (`List<T>`, `Set<T>`, or `Map<K, V>`) — P1-10 Entry Snapshot!
 	collVal := s.lowerExpr(n.Iter)
 	if s.returned {
 		return
@@ -2156,15 +2171,29 @@ func (s *lowerState) lowerForStmt(n *cst.ForStmt) {
 	s.addHyp(Eq(snapSym, collVal))
 	s.tracked = append(s.tracked, trackedTerm{expr: snapSym, typ: iterType, isParam: collIsParam})
 
-	var seqExpr Expr
+	var lenSeqExpr Expr
 	var elemType sir.Type
+	var elemAt func(idx Expr) Expr
 	if et, ok := sir.IsListType(iterType); ok {
-		seqExpr = snapSym
+		lenSeqExpr = snapSym
 		elemType = et
+		elemAt = func(idx Expr) Expr { return SeqNth(snapSym, idx, elemType) }
 	} else if et, ok := sir.IsSetType(iterType); ok {
 		se := s.ctx.env.reg.Register(iterType, s.ctx.env.lookupType)
-		seqExpr = CallExpr(se.SetSeqSel, nil, snapSym)
+		seqExpr := CallExpr(se.SetSeqSel, nil, snapSym)
+		lenSeqExpr = seqExpr
 		elemType = et
+		elemAt = func(idx Expr) Expr { return SeqNth(seqExpr, idx, elemType) }
+	} else if kT, vT, ok := sir.IsMapType(iterType); ok {
+		me := s.ctx.env.reg.Register(iterType, s.ctx.env.lookupType)
+		ks := CallExpr(me.MapKeysSel, nil, snapSym)
+		vs := CallExpr(me.MapValsSel, nil, snapSym)
+		lenSeqExpr = ks
+		elemType = &sir.NamedType{Module: "", Name: "MapEntry", Kind: sir.SymStruct, Args: []sir.Type{kT, vT}}
+		entryEn := s.ctx.env.reg.Register(elemType, s.ctx.env.lookupType)
+		elemAt = func(idx Expr) Expr {
+			return CallExpr(entryEn.Ctor, elemType, SeqNth(ks, idx, kT), SeqNth(vs, idx, vT))
+		}
 	} else {
 		return
 	}
@@ -2174,9 +2203,9 @@ func (s *lowerState) lowerForStmt(n *cst.ForStmt) {
 		invS := s.fork()
 		invS.inContract = true
 		if exprMentionsIdent(inv.Expr, n.Var) {
-			// Guard with 0 < seq.len(__snap) and bind x = seq.nth(__snap, 0).
-			invS.addHyp(Lt(IntExpr(0), SeqLen(seqExpr)))
-			elem0 := SeqNth(seqExpr, IntExpr(0), elemType)
+			// Guard with 0 < seq.len(__snap) and bind x = elemAt(0).
+			invS.addHyp(Lt(IntExpr(0), SeqLen(lenSeqExpr)))
+			elem0 := elemAt(IntExpr(0))
 			invS.bindLocal(n.Var, elem0, elemType, false, collIsParam)
 			invS.trackTerm(elem0, elemType, collIsParam)
 		}
@@ -2186,7 +2215,7 @@ func (s *lowerState) lowerForStmt(n *cst.ForStmt) {
 		}
 	}
 
-	// Body step with 0 <= __idx < (seq.len __snap) and x = (seq.nth __snap __idx).
+	// Body step with 0 <= __idx < (seq.len __snap) and x = elemAt(__idx).
 	// Havoc modified outer vars BEFORE binding loop variable `n.Var` so inner shadows never clobber `x`.
 	bodyState := s.fork()
 	for _, name := range modVars {
@@ -2206,8 +2235,8 @@ func (s *lowerState) lowerForStmt(n *cst.ForStmt) {
 	}
 	idxSym := s.ctx.freshSym("__idx", sir.TypeInt32)
 	bodyState.addHyp(Le(IntExpr(0), idxSym))
-	bodyState.addHyp(Lt(idxSym, SeqLen(seqExpr)))
-	elemExpr := SeqNth(seqExpr, idxSym, elemType)
+	bodyState.addHyp(Lt(idxSym, SeqLen(lenSeqExpr)))
+	elemExpr := elemAt(idxSym)
 	bodyState.bindLocal(n.Var, elemExpr, elemType, false, collIsParam)
 	bodyState.trackTerm(elemExpr, elemType, collIsParam)
 	for _, inv := range invClauses {
@@ -2238,8 +2267,8 @@ func (s *lowerState) lowerForStmt(n *cst.ForStmt) {
 			invS.inContract = true
 			if exprMentionsIdent(inv.Expr, n.Var) {
 				nextIdx := Add(idxSym, IntExpr(1))
-				invS.addHyp(Lt(nextIdx, SeqLen(seqExpr)))
-				nextElem := SeqNth(seqExpr, nextIdx, elemType)
+				invS.addHyp(Lt(nextIdx, SeqLen(lenSeqExpr)))
+				nextElem := elemAt(nextIdx)
 				invS.updateLocal(n.Var, nextElem, collIsParam)
 				invS.trackTerm(nextElem, elemType, collIsParam)
 			}
@@ -2251,7 +2280,7 @@ func (s *lowerState) lowerForStmt(n *cst.ForStmt) {
 		if decClause != nil {
 			decAfterS := bodyState.fork()
 			decAfterS.inContract = true
-			decAfterS.addHyp(Lt(Add(idxSym, IntExpr(1)), SeqLen(seqExpr)))
+			decAfterS.addHyp(Lt(Add(idxSym, IntExpr(1)), SeqLen(lenSeqExpr)))
 			decAfter := decAfterS.lowerExpr(decClause.Expr)
 			decAfterS.emitVC(VCLoopDecreasesStep, VCPolarityUnsat, decClause.Span, "for-in loop decreases strictly decreases", decClause,
 				And(Ge(decAfter, IntExpr(0)), Lt(decAfter, decStart)))
@@ -2320,7 +2349,7 @@ func (s *lowerState) lowerExpr(expr cst.Expr) Expr {
 		return SymExpr("mk_unit", sir.TypeUnit)
 
 	case *cst.IntLit:
-		n, ok := new(big.Int).SetString(strings.ReplaceAll(e.Raw, "_", ""), 10)
+		n, ok := cst.ParseIntLitValue(e.Raw, false)
 		if !ok {
 			return IntExpr(0)
 		}
@@ -2727,11 +2756,20 @@ func (s *lowerState) lowerIdentExpr(e *cst.IdentExpr) Expr {
 }
 
 func (s *lowerState) lowerUnaryExpr(e *cst.UnaryExpr) Expr {
+	t := s.exprType(e)
+	if e.Op == cst.TokMinus {
+		if lit, isLit := e.Operand.(*cst.IntLit); isLit && lit != nil {
+			if n, ok := cst.ParseIntLitValue(lit.Raw, true); ok {
+				res := BigIntExpr(n)
+				res.Type = t
+				return res
+			}
+		}
+	}
 	operand := s.lowerExpr(e.Operand)
 	if s.returned {
 		return Expr{}
 	}
-	t := s.exprType(e)
 	switch e.Op {
 	case cst.TokBang:
 		return Not(operand)
@@ -2822,14 +2860,14 @@ func (s *lowerState) lowerBinaryExpr(e *cst.BinaryExpr) Expr {
 }
 
 func (s *lowerState) mergeSideEffects(sub *lowerState) {
-	s.mergeSideEffectsFrom(sub, len(s.mapOps), len(s.setOps), len(s.sameOps), Expr{})
+	s.mergeSideEffectsFrom(sub, len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms), Expr{})
 }
 
 func (s *lowerState) mergeSideEffectsGuarded(sub *lowerState, guard Expr) {
-	s.mergeSideEffectsFrom(sub, len(s.mapOps), len(s.setOps), len(s.sameOps), guard)
+	s.mergeSideEffectsFrom(sub, len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms), guard)
 }
 
-func (s *lowerState) mergeSideEffectsFrom(sub *lowerState, baseMap, baseSet, baseSame int, guard Expr) {
+func (s *lowerState) mergeSideEffectsFrom(sub *lowerState, baseMap, baseSet, baseSame, baseUtf8 int, guard Expr) {
 	if guard.IsValid() && len(s.unfoldLets) > 0 {
 		guard = s.closeOverUnfoldLets(guard)
 	}
@@ -2859,6 +2897,18 @@ func (s *lowerState) mergeSideEffectsFrom(sub *lowerState, baseMap, baseSet, bas
 	}
 	if len(sub.sameOps) > baseSame {
 		s.sameOps = append(s.sameOps, sub.sameOps[baseSame:]...)
+	}
+	if len(sub.utf8Terms) > baseUtf8 {
+		for _, ut := range sub.utf8Terms[baseUtf8:] {
+			if guard.IsValid() {
+				if ut.guard.IsValid() {
+					ut.guard = And(ut.guard, guard)
+				} else {
+					ut.guard = guard
+				}
+			}
+			s.utf8Terms = append(s.utf8Terms, ut)
+		}
 	}
 	if sub.hasTruncatedRecursiveInv {
 		s.hasTruncatedRecursiveInv = true
@@ -3168,28 +3218,17 @@ func (s *lowerState) lowerStringLit(lit *cst.StringLit) Expr {
 	}
 
 	for i := 0; i < len(raw); {
-		if raw[i] == '\\' && i+1 < len(raw) {
-			i++
-			switch raw[i] {
-			case '"':
-				litBuf.WriteByte('"')
-			case '\\':
-				litBuf.WriteByte('\\')
-			case 'n':
-				litBuf.WriteByte('\n')
-			case 'r':
-				litBuf.WriteByte('\r')
-			case 't':
-				litBuf.WriteByte('\t')
-			case '0':
-				litBuf.WriteByte(0)
-			case '$':
-				litBuf.WriteByte('$')
-			default:
-				litBuf.WriteByte(raw[i])
+		if raw[i] == '\\' {
+			if r, nextIdx, ok := cst.DecodeStringEscape(raw, i); ok {
+				litBuf.WriteRune(r)
+				i = nextIdx
+				continue
 			}
-			i++
-			continue
+			if i+1 < len(raw) {
+				litBuf.WriteByte(raw[i+1])
+				i += 2
+				continue
+			}
 		}
 		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
 			flushLit()
@@ -3237,7 +3276,9 @@ func (s *lowerState) lowerStringLit(lit *cst.StringLit) Expr {
 		return parts[0]
 	}
 	// P1-8: String interpolation NEVER emits a MaxInt32 overflow VC!
-	return Fold(StrConcat(parts...))
+	res := Fold(StrConcat(parts...))
+	s.recordUtf8Valid(res)
+	return res
 }
 
 func (s *lowerState) lowerStringInterpSegment(seg *sir.InterpSegmentRef, span cst.Span) Expr {
@@ -3526,20 +3567,119 @@ func (s *lowerState) lowerBuiltinCall(e *cst.CallExpr, res *sir.CallResolution) 
 		}
 	}
 
-	// Prelude associated functions: List.new, List.withCapacity, Map.new, Set.new, HttpServer.default.
+	// Prelude associated functions: Int32.*, Int64.*, Float64.*, String.fromUtf8,
+	// Bytes.*, List.*, Map.new, Set.new, HttpServer.default.
 	if res.Sig == nil || !res.Sig.HasSelf {
+		args := make([]Expr, len(e.Args))
+		for i, a := range e.Args {
+			args[i] = s.lowerExpr(a.Value)
+			if s.returned {
+				return Expr{}
+			}
+		}
+		if res.Sig != nil {
+			_, args, _ = alignCallArgsWithPlaces(res.Sig, e.Args, args, nil)
+		}
 		switch res.ReceiverType {
+		case "Int32":
+			switch res.Name {
+			case "truncFrom":
+				if len(args) == 1 {
+					s.ctx.env.reg.MarkTruncI64I32Used()
+					return CallExpr("shr_trunc_i64_to_i32", sir.TypeInt32, args[0])
+				}
+			case "tryFrom":
+				if len(args) == 1 {
+					optEn := s.ctx.env.reg.Register(retType, s.ctx.env.lookupType)
+					v := args[0]
+					return Ite(
+						And(Ge(v, IntExpr(minInt32Val)), Le(v, IntExpr(maxInt32Val))),
+						CallExpr(optEn.SomeCtor, retType, v),
+						SymExpr(optEn.NoneCtor, retType),
+					)
+				}
+			}
+		case "Int64":
+			switch res.Name {
+			case "fromInt32":
+				if len(args) == 1 {
+					v := args[0]
+					v.Type = sir.TypeInt64
+					return v
+				}
+			case "fromInt32Unsigned":
+				if len(args) == 1 {
+					v := args[0]
+					out := Ite(Ge(v, IntExpr(0)), v, Add(v, BigIntExpr(bigPow2_32)))
+					out.Type = sir.TypeInt64
+					return out
+				}
+			case "fromHiLo":
+				if len(args) == 2 {
+					hi, lo := args[0], args[1]
+					loU := Ite(Ge(lo, IntExpr(0)), lo, Add(lo, BigIntExpr(bigPow2_32)))
+					out := Add(Mul(hi, BigIntExpr(bigPow2_32)), loU)
+					out.Type = sir.TypeInt64
+					return out
+				}
+			}
+		case "Float64":
+			if res.Name == "fromBits" && len(args) == 1 {
+				s.ctx.env.reg.MarkF64BitsUsed()
+				return CallExpr("shr_f64_from_bits", sir.TypeFloat64, args[0])
+			}
+		case "String":
+			if res.Name == "fromUtf8" && len(args) == 1 {
+				s.ctx.env.reg.MarkUtf8ValidUsed()
+				raw := CallExpr("bytes_raw", sir.TypeString, args[0])
+				resEn := s.ctx.env.reg.Register(retType, s.ctx.env.lookupType)
+				return Ite(
+					CallExpr("shr_utf8_valid", sir.TypeBool, raw),
+					CallExpr(resEn.OkCtor, retType, raw),
+					CallExpr(resEn.ErrCtor, retType, StringExpr("invalid UTF-8 byte sequence")),
+				)
+			}
+		case "Bytes":
+			switch res.Name {
+			case "new":
+				return CallExpr("mk_bytes", sir.TypeBytes, StringExpr(""))
+			case "withCapacity":
+				if len(args) == 1 {
+					capVal := args[0]
+					s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Bytes.withCapacity capacity out of bounds (0..67108864)", nil,
+						And(Le(IntExpr(0), capVal), Le(capVal, IntExpr(maxBytesWithCapacity))))
+					return CallExpr("mk_bytes", sir.TypeBytes, StringExpr(""))
+				}
+			case "fromList":
+				if len(args) == 1 {
+					resEn := s.ctx.env.reg.Register(retType, s.ctx.env.lookupType)
+					if vals, ok := extractConcreteIntSeq(Fold(args[0])); ok {
+						buf := make([]byte, len(vals))
+						allValid := true
+						for i, iv := range vals {
+							if iv == nil || iv.Sign() < 0 || iv.Cmp(big.NewInt(255)) > 0 {
+								allValid = false
+								break
+							}
+							buf[i] = byte(iv.Int64())
+						}
+						if allValid {
+							return CallExpr(resEn.OkCtor, retType, CallExpr("mk_bytes", sir.TypeBytes, StringExpr(string(buf))))
+						}
+						return CallExpr(resEn.ErrCtor, retType, StringExpr("byte value out of range 0..255"))
+					}
+					s.ctx.env.reg.MarkBytesFromListUsed(resEn.ID)
+					return CallExpr("shr_bytes_from_list", retType, args[0])
+				}
+			}
 		case "List":
 			elemT, _ := sir.IsListType(retType)
 			elemEn := s.ctx.env.reg.Register(elemT, s.ctx.env.lookupType)
 			if res.Name == "new" {
 				return EmptySeqExpr(elemEn, retType)
 			}
-			if res.Name == "withCapacity" && len(e.Args) == 1 {
-				capVal := s.lowerExpr(e.Args[0].Value)
-				if s.returned {
-					return Expr{}
-				}
+			if res.Name == "withCapacity" && len(args) == 1 {
+				capVal := args[0]
 				s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "List.withCapacity capacity out of bounds (0..16777216)", nil,
 					And(Le(IntExpr(0), capVal), Le(capVal, IntExpr(maxListWithCapacity))))
 				return EmptySeqExpr(elemEn, retType)
@@ -3586,7 +3726,7 @@ func (s *lowerState) lowerBuiltinCall(e *cst.CallExpr, res *sir.CallResolution) 
 		return s.ctx.freshSym("builtin_assoc", retType)
 	}
 
-	// Prelude receiver methods: String, Bytes, List, Set, Map.
+	// Prelude receiver methods: Int32, Int64, Float64, String, Bytes, List, Set, Map, Option, Result.
 	fe, ok := unwrapParens(e.Callee).(*cst.FieldExpr)
 	if !ok {
 		if s.quantDepth > 0 {
@@ -3597,9 +3737,7 @@ func (s *lowerState) lowerBuiltinCall(e *cst.CallExpr, res *sir.CallResolution) 
 		return s.ctx.freshSym("builtin_meth", retType)
 	}
 	recvType := s.exprType(fe.X)
-	isMutRecv := (res.ReceiverType == "List" && res.Name == "push") ||
-		(res.ReceiverType == "Set" && (res.Name == "insert" || res.Name == "remove")) ||
-		(res.ReceiverType == "Map" && (res.Name == "insert" || res.Name == "remove"))
+	isMutRecv := res.Sig != nil && res.Sig.SelfMutable
 	if isMutRecv && s.inQuantBody {
 		s.ctx.hadError = true
 		s.ctx.env.addDiag(s.ctx.file, e.Span, "SHR-VERIFY-QUANT-IMPURE",
@@ -3634,11 +3772,123 @@ func (s *lowerState) lowerBuiltinCall(e *cst.CallExpr, res *sir.CallResolution) 
 			return Expr{}
 		}
 	}
+	if res.Sig != nil {
+		_, args, _ = alignCallArgsWithPlaces(res.Sig, e.Args, args, nil)
+	}
 	if isMutRecv && recvPlace.ok {
 		recv = s.readPlace(recvPlace, recvType, true)
 	}
 
 	switch res.ReceiverType {
+	case "Int32":
+		switch res.Name {
+		case "wrappingAdd":
+			s.ctx.env.reg.MarkWAddI32Used()
+			return CallExpr("shr_wadd_i32", sir.TypeInt32, recv, args[0])
+		case "wrappingSub":
+			s.ctx.env.reg.MarkWSubI32Used()
+			return CallExpr("shr_wsub_i32", sir.TypeInt32, recv, args[0])
+		case "wrappingMul":
+			s.ctx.env.reg.MarkM1OpUsed("shr_wmul_i32")
+			return CallExpr("shr_wmul_i32", sir.TypeInt32, recv, args[0])
+		case "toFloat64":
+			return CallExpr("(_ to_fp 11 53)", sir.TypeFloat64, SymExpr("RNE", nil), CallExpr("to_real", nil, recv))
+		case "bitAnd":
+			return s.lowerBitAndExactOrUF(recv, args[0], 32, sir.TypeInt32, "shr_band_i32")
+		case "bitOr":
+			s.ctx.env.reg.MarkM1OpUsed("shr_bor_i32")
+			return CallExpr("shr_bor_i32", sir.TypeInt32, recv, args[0])
+		case "bitXor":
+			s.ctx.env.reg.MarkM1OpUsed("shr_bxor_i32")
+			return CallExpr("shr_bxor_i32", sir.TypeInt32, recv, args[0])
+		case "bitNot":
+			out := Sub(IntExpr(-1), recv)
+			out.Type = sir.TypeInt32
+			return out
+		case "shl":
+			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Int32.shl shift count out of bounds (0..31)", nil,
+				And(Le(IntExpr(0), args[0]), Lt(args[0], IntExpr(32))))
+			s.ctx.env.reg.MarkM1OpUsed("shr_shl_i32")
+			return CallExpr("shr_shl_i32", sir.TypeInt32, recv, args[0])
+		case "shrU":
+			return s.lowerShrUExactOrUF(recv, args[0], 32, sir.TypeInt32, "shr_shru_i32", e.Span)
+		case "shrS":
+			return s.lowerShrSExactOrUF(recv, args[0], 32, sir.TypeInt32, "shr_shrs_i32", e.Span)
+		case "rotl":
+			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Int32.rotl rotate count out of bounds (0..31)", nil,
+				And(Le(IntExpr(0), args[0]), Lt(args[0], IntExpr(32))))
+			s.ctx.env.reg.MarkM1OpUsed("shr_rotl_i32")
+			return CallExpr("shr_rotl_i32", sir.TypeInt32, recv, args[0])
+		case "rotr":
+			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Int32.rotr rotate count out of bounds (0..31)", nil,
+				And(Le(IntExpr(0), args[0]), Lt(args[0], IntExpr(32))))
+			s.ctx.env.reg.MarkM1OpUsed("shr_rotr_i32")
+			return CallExpr("shr_rotr_i32", sir.TypeInt32, recv, args[0])
+		}
+
+	case "Int64":
+		switch res.Name {
+		case "wrappingAdd":
+			s.ctx.env.reg.MarkWAddI64Used()
+			return CallExpr("shr_wadd_i64", sir.TypeInt64, recv, args[0])
+		case "wrappingSub":
+			s.ctx.env.reg.MarkWSubI64Used()
+			return CallExpr("shr_wsub_i64", sir.TypeInt64, recv, args[0])
+		case "wrappingMul":
+			s.ctx.env.reg.MarkM1OpUsed("shr_wmul_i64")
+			return CallExpr("shr_wmul_i64", sir.TypeInt64, recv, args[0])
+		case "mulHiU":
+			s.ctx.env.reg.MarkM1OpUsed("shr_mul_hi_u64")
+			return CallExpr("shr_mul_hi_u64", sir.TypeInt64, recv, args[0])
+		case "toFloat64":
+			s.ctx.env.reg.MarkM1OpUsed("shr_i64_to_f64")
+			return CallExpr("shr_i64_to_f64", sir.TypeFloat64, recv)
+		case "bitAnd":
+			return s.lowerBitAndExactOrUF(recv, args[0], 64, sir.TypeInt64, "shr_band_i64")
+		case "bitOr":
+			s.ctx.env.reg.MarkM1OpUsed("shr_bor_i64")
+			return CallExpr("shr_bor_i64", sir.TypeInt64, recv, args[0])
+		case "bitXor":
+			s.ctx.env.reg.MarkM1OpUsed("shr_bxor_i64")
+			return CallExpr("shr_bxor_i64", sir.TypeInt64, recv, args[0])
+		case "bitNot":
+			out := Sub(IntExpr(-1), recv)
+			out.Type = sir.TypeInt64
+			return out
+		case "shl":
+			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Int64.shl shift count out of bounds (0..63)", nil,
+				And(Le(IntExpr(0), args[0]), Lt(args[0], IntExpr(64))))
+			s.ctx.env.reg.MarkM1OpUsed("shr_shl_i64")
+			return CallExpr("shr_shl_i64", sir.TypeInt64, recv, args[0])
+		case "shrU":
+			return s.lowerShrUExactOrUF(recv, args[0], 64, sir.TypeInt64, "shr_shru_i64", e.Span)
+		case "shrS":
+			return s.lowerShrSExactOrUF(recv, args[0], 64, sir.TypeInt64, "shr_shrs_i64", e.Span)
+		case "rotl":
+			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Int64.rotl rotate count out of bounds (0..63)", nil,
+				And(Le(IntExpr(0), args[0]), Lt(args[0], IntExpr(64))))
+			s.ctx.env.reg.MarkM1OpUsed("shr_rotl_i64")
+			return CallExpr("shr_rotl_i64", sir.TypeInt64, recv, args[0])
+		case "rotr":
+			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Int64.rotr rotate count out of bounds (0..63)", nil,
+				And(Le(IntExpr(0), args[0]), Lt(args[0], IntExpr(64))))
+			s.ctx.env.reg.MarkM1OpUsed("shr_rotr_i64")
+			return CallExpr("shr_rotr_i64", sir.TypeInt64, recv, args[0])
+		}
+
+	case "Float64":
+		switch res.Name {
+		case "toBits":
+			s.ctx.env.reg.MarkF64BitsUsed()
+			return CallExpr("shr_f64_to_bits", sir.TypeInt64, recv)
+		case "isNaN":
+			return CallExpr("fp.isNaN", sir.TypeBool, recv)
+		case "isInfinite":
+			return CallExpr("fp.isInfinite", sir.TypeBool, recv)
+		case "isFinite":
+			return And(Not(CallExpr("fp.isNaN", sir.TypeBool, recv)), Not(CallExpr("fp.isInfinite", sir.TypeBool, recv)))
+		}
+
 	case "String":
 		switch res.Name {
 		case "len":
@@ -3651,14 +3901,68 @@ func (s *lowerState) lowerBuiltinCall(e *cst.CallExpr, res *sir.CallResolution) 
 			return Eq(StrLen(recv), IntExpr(0))
 		case "startsWith":
 			return StrPrefixOf(args[0], recv)
+		case "endsWith":
+			return StrSuffixOf(args[0], recv)
 		case "contains":
 			return StrContains(recv, args[0])
+		case "indexOf":
+			optEn := s.ctx.env.reg.Register(retType, s.ctx.env.lookupType)
+			idxName := fmt.Sprintf("__iof_%d", s.ctx.nextSym)
+			s.ctx.nextSym++
+			idxSym := SymExpr(idxName, sir.TypeInt32)
+			return LetExpr(
+				[]LetBinding{{Name: idxName, Value: StrIndexOf(recv, args[0], IntExpr(0)), Type: sir.TypeInt32}},
+				Ite(Ge(idxSym, IntExpr(0)), CallExpr(optEn.SomeCtor, retType, idxSym), SymExpr(optEn.NoneCtor, retType)),
+			)
 		case "trim":
 			if recv.Kind == ExprString {
 				return StringExpr(strings.TrimSpace(recv.StrVal))
 			}
 			s.ctx.env.reg.MarkTrimUsed()
-			return CallExpr("shr_str_trim", sir.TypeString, recv)
+			out := CallExpr("shr_str_trim", sir.TypeString, recv)
+			s.recordUtf8Valid(out)
+			return out
+		case "byteAt":
+			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "String.byteAt index out of bounds", nil,
+				And(Le(IntExpr(0), args[0]), Lt(args[0], StrLen(recv))))
+			return StrToCode(StrAt(recv, args[0]))
+		case "getByte":
+			optEn := s.ctx.env.reg.Register(retType, s.ctx.env.lookupType)
+			return Ite(
+				And(Le(IntExpr(0), args[0]), Lt(args[0], StrLen(recv))),
+				CallExpr(optEn.SomeCtor, retType, StrToCode(StrAt(recv, args[0]))),
+				SymExpr(optEn.NoneCtor, retType),
+			)
+		case "slice":
+			s.ctx.env.reg.MarkUtf8BoundaryUsed()
+			rngT := s.exprType(e.Args[0].Value)
+			rngEn := s.ctx.env.reg.Register(rngT, s.ctx.env.lookupType)
+			lo := CallExpr(rngEn.RangeStart, rngEn.Elem.Type, args[0])
+			hi := CallExpr(rngEn.RangeEnd, rngEn.Elem.Type, args[0])
+			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "String.slice range out of bounds or not on UTF-8 char boundary", nil,
+				And(
+					Le(IntExpr(0), lo),
+					Le(lo, hi),
+					Le(hi, StrLen(recv)),
+					CallExpr("shr_is_utf8_boundary", sir.TypeBool, recv, lo),
+					CallExpr("shr_is_utf8_boundary", sir.TypeBool, recv, hi),
+				))
+			out := StrSubstr(recv, lo, Sub(hi, lo))
+			s.recordUtf8Valid(out)
+			return out
+		case "toBytes":
+			return CallExpr("mk_bytes", sir.TypeBytes, recv)
+		case "split":
+			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "String.split separator must be non-empty", nil,
+				Gt(StrLen(args[0]), IntExpr(0)))
+			s.ctx.env.reg.MarkStrSplitUsed()
+			return CallExpr("shr_str_split", retType, recv, args[0])
+		case "replace":
+			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "String.replace old pattern must be non-empty", nil,
+				Gt(StrLen(args[0]), IntExpr(0)))
+			out := StrReplaceAll(recv, args[0], args[1])
+			s.recordUtf8Valid(out)
+			return out
 		}
 
 	case "Bytes":
@@ -3669,8 +3973,21 @@ func (s *lowerState) lowerBuiltinCall(e *cst.CallExpr, res *sir.CallResolution) 
 			s.emitVC(VCAORTEOverflow, VCPolarityUnsat, e.Span, "Bytes.len() overflows Int32", nil,
 				Le(ln, IntExpr(maxInt32Val)))
 			return ln
+		case "isEmpty":
+			return Eq(StrLen(raw), IntExpr(0))
 		case "compact":
 			return recv
+		case "byteAt":
+			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Bytes.byteAt index out of bounds", nil,
+				And(Le(IntExpr(0), args[0]), Lt(args[0], StrLen(raw))))
+			return StrToCode(StrAt(raw, args[0]))
+		case "get":
+			optEn := s.ctx.env.reg.Register(retType, s.ctx.env.lookupType)
+			return Ite(
+				And(Le(IntExpr(0), args[0]), Lt(args[0], StrLen(raw))),
+				CallExpr(optEn.SomeCtor, retType, StrToCode(StrAt(raw, args[0]))),
+				SymExpr(optEn.NoneCtor, retType),
+			)
 		case "slice":
 			rngT := s.exprType(e.Args[0].Value)
 			rngEn := s.ctx.env.reg.Register(rngT, s.ctx.env.lookupType)
@@ -3679,6 +3996,26 @@ func (s *lowerState) lowerBuiltinCall(e *cst.CallExpr, res *sir.CallResolution) 
 			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Bytes.slice range out of bounds", nil,
 				And(Le(IntExpr(0), lo), Le(lo, hi), Le(hi, StrLen(raw))))
 			return CallExpr("mk_bytes", sir.TypeBytes, StrSubstr(raw, lo, Sub(hi, lo)))
+		case "push":
+			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Bytes.push byte value out of range (0..255)", nil,
+				And(Le(IntExpr(0), args[0]), Le(args[0], IntExpr(255))))
+			s.emitVC(VCAORTEOverflow, VCPolarityUnsat, e.Span, "Bytes.push length overflows Int32", nil,
+				Lt(StrLen(raw), IntExpr(maxInt32Val)))
+			updated := CallExpr("mk_bytes", sir.TypeBytes, StrConcat(raw, StrFromCode(args[0])))
+			s.writePlace(recvPlace, updated, recvType, false, false, true)
+			return SymExpr("mk_unit", sir.TypeUnit)
+		case "append":
+			otherRaw := CallExpr("bytes_raw", sir.TypeString, args[0])
+			s.emitVC(VCAORTEOverflow, VCPolarityUnsat, e.Span, "Bytes.append length overflows Int32", nil,
+				Le(Add(StrLen(raw), StrLen(otherRaw)), IntExpr(maxInt32Val)))
+			updated := CallExpr("mk_bytes", sir.TypeBytes, StrConcat(raw, otherRaw))
+			s.writePlace(recvPlace, updated, recvType, false, false, true)
+			return SymExpr("mk_unit", sir.TypeUnit)
+		case "concat":
+			otherRaw := CallExpr("bytes_raw", sir.TypeString, args[0])
+			s.emitVC(VCAORTEOverflow, VCPolarityUnsat, e.Span, "Bytes.concat length overflows Int32", nil,
+				Le(Add(StrLen(raw), StrLen(otherRaw)), IntExpr(maxInt32Val)))
+			return CallExpr("mk_bytes", sir.TypeBytes, StrConcat(raw, otherRaw))
 		}
 
 	case "List":
@@ -3714,6 +4051,81 @@ func (s *lowerState) lowerBuiltinCall(e *cst.CallExpr, res *sir.CallResolution) 
 			updated.Type = recvType
 			s.writePlace(recvPlace, updated, recvType, false, false, true)
 			return SymExpr("mk_unit", sir.TypeUnit)
+		case "pop":
+			optEn := s.ctx.env.reg.Register(retType, s.ctx.env.lookupType)
+			elemT, _ := sir.IsListType(recvType)
+			isEmpty := Eq(SeqLen(recv), IntExpr(0))
+			lastIdx := Sub(SeqLen(recv), IntExpr(1))
+			newList := Ite(isEmpty, recv, SeqExtract(recv, IntExpr(0), lastIdx))
+			newList.Type = recvType
+			s.writePlace(recvPlace, newList, recvType, false, false, true)
+			return Ite(
+				isEmpty,
+				SymExpr(optEn.NoneCtor, retType),
+				CallExpr(optEn.SomeCtor, retType, SeqNth(recv, lastIdx, elemT)),
+			)
+		case "append":
+			s.emitVC(VCAORTEOverflow, VCPolarityUnsat, e.Span, "List.append length overflows Int32", nil,
+				Le(Add(SeqLen(recv), SeqLen(args[0])), IntExpr(maxInt32Val)))
+			updated := SeqConcat(recv, args[0])
+			updated.Type = recvType
+			s.writePlace(recvPlace, updated, recvType, false, false, true)
+			return SymExpr("mk_unit", sir.TypeUnit)
+		case "concat":
+			s.emitVC(VCAORTEOverflow, VCPolarityUnsat, e.Span, "List.concat length overflows Int32", nil,
+				Le(Add(SeqLen(recv), SeqLen(args[0])), IntExpr(maxInt32Val)))
+			out := SeqConcat(recv, args[0])
+			out.Type = retType
+			return out
+		case "clear":
+			elemT, _ := sir.IsListType(recvType)
+			elemEn := s.ctx.env.reg.Register(elemT, s.ctx.env.lookupType)
+			s.writePlace(recvPlace, EmptySeqExpr(elemEn, recvType), recvType, true, false, true)
+			return SymExpr("mk_unit", sir.TypeUnit)
+		}
+
+	case "Option":
+		en := s.ctx.env.reg.Register(recvType, s.ctx.env.lookupType)
+		switch res.Name {
+		case "isSome":
+			return CallExpr("(_ is "+en.SomeCtor+")", sir.TypeBool, recv)
+		case "isNone":
+			return CallExpr("(_ is "+en.NoneCtor+")", sir.TypeBool, recv)
+		case "unwrapOr":
+			return Ite(
+				CallExpr("(_ is "+en.SomeCtor+")", sir.TypeBool, recv),
+				CallExpr(en.SomeSel, retType, recv),
+				args[0],
+			)
+		}
+
+	case "Result":
+		en := s.ctx.env.reg.Register(recvType, s.ctx.env.lookupType)
+		switch res.Name {
+		case "isOk":
+			return CallExpr("(_ is "+en.OkCtor+")", sir.TypeBool, recv)
+		case "isErr":
+			return CallExpr("(_ is "+en.ErrCtor+")", sir.TypeBool, recv)
+		case "ok":
+			optEn := s.ctx.env.reg.Register(retType, s.ctx.env.lookupType)
+			return Ite(
+				CallExpr("(_ is "+en.OkCtor+")", sir.TypeBool, recv),
+				CallExpr(optEn.SomeCtor, retType, CallExpr(en.OkSel, en.Key.Type, recv)),
+				SymExpr(optEn.NoneCtor, retType),
+			)
+		case "err":
+			optEn := s.ctx.env.reg.Register(retType, s.ctx.env.lookupType)
+			return Ite(
+				CallExpr("(_ is "+en.ErrCtor+")", sir.TypeBool, recv),
+				CallExpr(optEn.SomeCtor, retType, CallExpr(en.ErrSel, en.Val.Type, recv)),
+				SymExpr(optEn.NoneCtor, retType),
+			)
+		case "unwrapOr":
+			return Ite(
+				CallExpr("(_ is "+en.OkCtor+")", sir.TypeBool, recv),
+				CallExpr(en.OkSel, retType, recv),
+				args[0],
+			)
 		}
 
 	case "Set":
@@ -3864,6 +4276,43 @@ func (s *lowerState) lowerBuiltinCall(e *cst.CallExpr, res *sir.CallResolution) 
 			)
 		case "sameEntries":
 			return s.lowerMapSameEntries(en, recv, args[0])
+		case "keys":
+			out := ks
+			out.Type = retType
+			return out
+		case "values":
+			out := vs
+			out.Type = retType
+			return out
+		case "entries":
+			entryType := &sir.NamedType{Module: "", Name: "MapEntry", Kind: sir.SymStruct, Args: []sir.Type{en.Key.Type, en.Val.Type}}
+			entryEn := s.ctx.env.reg.Register(entryType, s.ctx.env.lookupType)
+			if sp, ok := s.getSpine(recv); ok && sp.isMap && len(sp.mapPairs) <= 8 {
+				n := len(sp.mapPairs)
+				if n == 0 {
+					return EmptySeqExpr(entryEn, retType)
+				}
+				mkLenSeq := func(k int) Expr {
+					if k == 0 {
+						return EmptySeqExpr(entryEn, retType)
+					}
+					units := make([]Expr, k)
+					for i := 0; i < k; i++ {
+						idx := IntExpr(int64(i))
+						units[i] = SeqUnit(CallExpr(entryEn.Ctor, entryType, SeqNth(ks, idx, en.Key.Type), SeqNth(vs, idx, en.Val.Type)))
+					}
+					out := SeqConcat(units...)
+					out.Type = retType
+					return out
+				}
+				resExpr := mkLenSeq(n)
+				for k := n - 1; k >= 0; k-- {
+					resExpr = Ite(Eq(SeqLen(ks), IntExpr(int64(k))), mkLenSeq(k), resExpr)
+				}
+				return Fold(resExpr)
+			}
+			uf := s.ctx.env.reg.MapEntriesUFName(en, entryEn)
+			return CallExpr(uf, retType, recv)
 		}
 	}
 	if s.quantDepth > 0 {
@@ -3872,6 +4321,125 @@ func (s *lowerState) lowerBuiltinCall(e *cst.CallExpr, res *sir.CallResolution) 
 			fmt.Sprintf("unsupported builtin call `%s.%s` is not permitted inside a quantifier body", res.ReceiverType, res.Name))
 	}
 	return s.ctx.freshSym("builtin_res", retType)
+}
+
+func pow2BigInt(exp int) *big.Int {
+	return new(big.Int).Lsh(big.NewInt(1), uint(exp))
+}
+
+func lowBitsMaskPower(e Expr, width int) (int, bool) {
+	if e.Kind != ExprInt || e.IntVal == nil || e.IntVal.Sign() <= 0 {
+		return 0, false
+	}
+	p := new(big.Int).Add(e.IntVal, big.NewInt(1))
+	m := p.BitLen() - 1
+	if m < 1 || m >= width {
+		return 0, false
+	}
+	if p.Cmp(pow2BigInt(m)) == 0 {
+		return m, true
+	}
+	return 0, false
+}
+
+func (s *lowerState) lowerBitAndExactOrUF(a, b Expr, width int, typ sir.Type, ufOp string) Expr {
+	fa := Fold(a)
+	fb := Fold(b)
+	if fa.Kind == ExprInt && fa.IntVal != nil {
+		if fa.IntVal.Sign() == 0 {
+			out := IntExpr(0)
+			out.Type = typ
+			return out
+		}
+		if fa.IntVal.Cmp(big.NewInt(-1)) == 0 {
+			return b
+		}
+	}
+	if fb.Kind == ExprInt && fb.IntVal != nil {
+		if fb.IntVal.Sign() == 0 {
+			out := IntExpr(0)
+			out.Type = typ
+			return out
+		}
+		if fb.IntVal.Cmp(big.NewInt(-1)) == 0 {
+			return a
+		}
+	}
+	if m, ok := lowBitsMaskPower(fb, width); ok {
+		return CallExpr("mod", typ, a, BigIntExpr(pow2BigInt(m)))
+	}
+	if m, ok := lowBitsMaskPower(fa, width); ok {
+		return CallExpr("mod", typ, b, BigIntExpr(pow2BigInt(m)))
+	}
+	s.ctx.env.reg.MarkM1OpUsed(ufOp)
+	return CallExpr(ufOp, typ, a, b)
+}
+
+func (s *lowerState) lowerShrUExactOrUF(a, bitsExpr Expr, width int, typ sir.Type, ufOp string, span cst.Span) Expr {
+	label := fmt.Sprintf("Int%d.shrU shift count out of bounds (0..%d)", width, width-1)
+	s.emitVC(VCAORTEBounds, VCPolarityUnsat, span, label, nil,
+		And(Le(IntExpr(0), bitsExpr), Lt(bitsExpr, IntExpr(int64(width)))))
+	fb := Fold(bitsExpr)
+	if fb.Kind == ExprInt && fb.IntVal != nil && fb.IntVal.IsInt64() {
+		c := fb.IntVal.Int64()
+		if c == 0 {
+			return a
+		}
+		if c >= 1 && c < int64(width) {
+			d := BigIntExpr(pow2BigInt(int(c)))
+			twoW := BigIntExpr(pow2BigInt(width))
+			out := Ite(Ge(a, IntExpr(0)), CallExpr("div", typ, a, d), CallExpr("div", typ, Add(a, twoW), d))
+			out.Type = typ
+			return out
+		}
+	}
+	s.ctx.env.reg.MarkM1OpUsed(ufOp)
+	return CallExpr(ufOp, typ, a, bitsExpr)
+}
+
+func (s *lowerState) lowerShrSExactOrUF(a, bitsExpr Expr, width int, typ sir.Type, ufOp string, span cst.Span) Expr {
+	label := fmt.Sprintf("Int%d.shrS shift count out of bounds (0..%d)", width, width-1)
+	s.emitVC(VCAORTEBounds, VCPolarityUnsat, span, label, nil,
+		And(Le(IntExpr(0), bitsExpr), Lt(bitsExpr, IntExpr(int64(width)))))
+	fb := Fold(bitsExpr)
+	if fb.Kind == ExprInt && fb.IntVal != nil && fb.IntVal.IsInt64() {
+		c := fb.IntVal.Int64()
+		if c == 0 {
+			return a
+		}
+		if c >= 1 && c < int64(width) {
+			d := BigIntExpr(pow2BigInt(int(c)))
+			return CallExpr("div", typ, a, d)
+		}
+	}
+	s.ctx.env.reg.MarkM1OpUsed(ufOp)
+	return CallExpr(ufOp, typ, a, bitsExpr)
+}
+
+func extractConcreteIntSeq(e Expr) ([]*big.Int, bool) {
+	if e.Kind == ExprRaw && strings.HasPrefix(e.StrVal, "(as seq.empty ") {
+		return nil, true
+	}
+	if e.Kind == ExprCall {
+		if e.Op == "seq.unit" && len(e.Args) == 1 {
+			if e.Args[0].Kind == ExprInt && e.Args[0].IntVal != nil {
+				return []*big.Int{e.Args[0].IntVal}, true
+			}
+			return nil, false
+		}
+		if e.Op == "seq.++" {
+			var out []*big.Int
+			for _, part := range e.Args {
+				sub, ok := extractConcreteIntSeq(part)
+				if !ok {
+					return nil, false
+				}
+				out = append(out, sub...)
+			}
+			return out, true
+		}
+	}
+	return nil, false
 }
 
 func (s *lowerState) lowerSetSameElements(en *TypeEntry, a, b Expr) Expr {
@@ -4799,7 +5367,7 @@ func (s *lowerState) lowerIfExpr(e *cst.IfExpr) Expr {
 		return Expr{}
 	}
 	preIfLocalLen := len(s.locals)
-	baseMap, baseSet, baseSame := len(s.mapOps), len(s.setOps), len(s.sameOps)
+	baseMap, baseSet, baseSame, baseUtf8 := len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms)
 
 	thenS := s.fork()
 	thenS.addPathCond(cond)
@@ -4826,22 +5394,22 @@ func (s *lowerState) lowerIfExpr(e *cst.IfExpr) Expr {
 
 	if thenS.returned && elseS.returned {
 		if s.inUnfold {
-			s.mergeSideEffectsFrom(thenS, baseMap, baseSet, baseSame, cond)
-			s.mergeSideEffectsFrom(elseS, baseMap, baseSet, baseSame, Not(cond))
+			s.mergeSideEffectsFrom(thenS, baseMap, baseSet, baseSame, baseUtf8, cond)
+			s.mergeSideEffectsFrom(elseS, baseMap, baseSet, baseSame, baseUtf8, Not(cond))
 		}
 		s.returned = true
 		return SymExpr("mk_unit", s.exprType(e))
 	}
 	if thenS.returned {
 		if s.inUnfold {
-			elseS.mergeSideEffectsFrom(thenS, baseMap, baseSet, baseSame, cond)
+			elseS.mergeSideEffectsFrom(thenS, baseMap, baseSet, baseSame, baseUtf8, cond)
 		}
 		*s = *elseS
 		return elseVal
 	}
 	if elseS.returned {
 		if s.inUnfold {
-			thenS.mergeSideEffectsFrom(elseS, baseMap, baseSet, baseSame, Not(cond))
+			thenS.mergeSideEffectsFrom(elseS, baseMap, baseSet, baseSame, baseUtf8, Not(cond))
 		}
 		*s = *thenS
 		return thenVal
@@ -4861,7 +5429,7 @@ func (s *lowerState) lowerIfExpr(e *cst.IfExpr) Expr {
 }
 
 func (s *lowerState) mergeBranches(cond Expr, thenS, elseS *lowerState, thenHypStart, elseHypStart, thenLetStart, elseLetStart int) {
-	baseMap, baseSet, baseSame := len(s.mapOps), len(s.setOps), len(s.sameOps)
+	baseMap, baseSet, baseSame, baseUtf8 := len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms)
 	if !s.inUnfold {
 		// Preserve path-guarded assignments/let-bindings/postconditions from both branches.
 		for i := thenHypStart; i < len(thenS.hyps); i++ {
@@ -4914,8 +5482,8 @@ func (s *lowerState) mergeBranches(cond Expr, thenS, elseS *lowerState, thenHypS
 			}
 		}
 	}
-	s.mergeSideEffectsFrom(thenS, baseMap, baseSet, baseSame, cond)
-	s.mergeSideEffectsFrom(elseS, baseMap, baseSet, baseSame, Not(cond))
+	s.mergeSideEffectsFrom(thenS, baseMap, baseSet, baseSame, baseUtf8, cond)
+	s.mergeSideEffectsFrom(elseS, baseMap, baseSet, baseSame, baseUtf8, Not(cond))
 }
 
 func (s *lowerState) lowerMatchExpr(e *cst.MatchExpr) Expr {
@@ -4924,7 +5492,7 @@ func (s *lowerState) lowerMatchExpr(e *cst.MatchExpr) Expr {
 		return Expr{}
 	}
 	preMatchLocalLen := len(s.locals)
-	baseMap, baseSet, baseSame := len(s.mapOps), len(s.setOps), len(s.sameOps)
+	baseMap, baseSet, baseSame, baseUtf8 := len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms)
 	scrutType := s.exprType(e.Scrutinee)
 	scrutIsParam := isTrackedAsParam(scrut, s.tracked)
 	resType := s.exprType(e)
@@ -4981,14 +5549,14 @@ func (s *lowerState) lowerMatchExpr(e *cst.MatchExpr) Expr {
 
 	if len(reachable) == 0 {
 		for _, r := range returnedArms {
-			s.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, r.cond)
+			s.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, baseUtf8, r.cond)
 		}
 		s.returned = true
 		return SymExpr("mk_unit", resType)
 	}
 	if len(reachable) == 1 {
 		for _, r := range returnedArms {
-			reachable[0].state.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, r.cond)
+			reachable[0].state.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, baseUtf8, r.cond)
 		}
 		*s = *reachable[0].state
 		return reachable[0].val
@@ -5063,10 +5631,10 @@ func (s *lowerState) lowerMatchExpr(e *cst.MatchExpr) Expr {
 		s.actorState[i].expr = sym
 	}
 	for _, r := range reachable {
-		s.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, r.cond)
+		s.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, baseUtf8, r.cond)
 	}
 	for _, r := range returnedArms {
-		s.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, r.cond)
+		s.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, baseUtf8, r.cond)
 	}
 
 	armVal := func(r armOutcome) Expr {
@@ -5089,9 +5657,20 @@ func (s *lowerState) matchPattern(pat cst.Pattern, scrut Expr, scrutType sir.Typ
 	case *cst.IdentPattern:
 		return BoolExpr(true), []localVar{{name: p.Name, expr: scrut, typ: scrutType, isParam: scrutIsParam, inEnsures: s.inEnsures}}
 	case *cst.LiteralPattern:
+		if il, ok := p.Literal.(*cst.IntLit); ok && il != nil {
+			if n, pok := cst.ParseIntLitValue(il.Raw, p.Negated); pok {
+				lit := BigIntExpr(n)
+				lit.Type = scrutType
+				return s.ctx.env.reg.EmitEquality(scrutType, s.ctx.env.lookupType, scrut, lit), nil
+			}
+		}
 		lit := s.lowerExpr(p.Literal)
 		if p.Negated {
-			lit = Fold(Neg(lit))
+			if pt, ok := sir.Prune(scrutType).(*sir.PrimType); ok && pt.Kind == sir.PrimFloat64 {
+				lit = CallExpr("fp.neg", sir.TypeFloat64, lit)
+			} else {
+				lit = Fold(Neg(lit))
+			}
 		}
 		return s.ctx.env.reg.EmitEquality(scrutType, s.ctx.env.lookupType, scrut, lit), nil
 	case *cst.VariantPattern:
@@ -5263,21 +5842,35 @@ func (s *lowerState) lowerQuantifierExpr(e *cst.QuantifierExpr) Expr {
 		return RangeForallExpr(qVarSym, elemT, lo, hi, bodyExpr)
 	}
 
-	// Case 2: Collection domain `List<T>` or `Set<T>`.
+	// Case 2: Collection domain `List<T>`, `Set<T>`, or `Map<K, V>`.
 	collExpr := s.lowerExpr(e.Domain)
 	if s.returned {
 		return Expr{}
 	}
 	collIsParam := isTrackedAsParam(collExpr, s.tracked)
 	var elemT sir.Type
-	var seqExpr Expr
+	var lenSeqExpr Expr
+	var elemAt func(idx Expr) Expr
 	if et, ok := sir.IsListType(domType); ok {
 		elemT = et
-		seqExpr = collExpr
+		lenSeqExpr = collExpr
+		elemAt = func(idx Expr) Expr { return SeqNth(collExpr, idx, elemT) }
 	} else if et, ok := sir.IsSetType(domType); ok {
 		elemT = et
 		se := s.ctx.env.reg.Register(domType, s.ctx.env.lookupType)
-		seqExpr = CallExpr(se.SetSeqSel, nil, collExpr)
+		seqExpr := CallExpr(se.SetSeqSel, nil, collExpr)
+		lenSeqExpr = seqExpr
+		elemAt = func(idx Expr) Expr { return SeqNth(seqExpr, idx, elemT) }
+	} else if kT, vT, ok := sir.IsMapType(domType); ok {
+		elemT = &sir.NamedType{Module: "", Name: "MapEntry", Kind: sir.SymStruct, Args: []sir.Type{kT, vT}}
+		me := s.ctx.env.reg.Register(domType, s.ctx.env.lookupType)
+		entryEn := s.ctx.env.reg.Register(elemT, s.ctx.env.lookupType)
+		ks := CallExpr(me.MapKeysSel, nil, collExpr)
+		vs := CallExpr(me.MapValsSel, nil, collExpr)
+		lenSeqExpr = ks
+		elemAt = func(idx Expr) Expr {
+			return CallExpr(entryEn.Ctor, elemT, SeqNth(ks, idx, kT), SeqNth(vs, idx, vT))
+		}
 	} else {
 		s.ctx.hadError = true
 		s.ctx.env.addDiag(s.ctx.file, e.Span, "SHR-VERIFY-UNBOUNDED-QUANTIFIER",
@@ -5292,8 +5885,8 @@ func (s *lowerState) lowerQuantifierExpr(e *cst.QuantifierExpr) Expr {
 		bodyS, bodyCtx := makeQuantBodyState()
 		skIdx := bodyCtx.freshSym("qa_idx", sir.TypeInt32)
 		bodyS.addPathCond(Le(IntExpr(0), skIdx))
-		bodyS.addPathCond(Lt(skIdx, SeqLen(seqExpr)))
-		el := SeqNth(seqExpr, skIdx, elemT)
+		bodyS.addPathCond(Lt(skIdx, SeqLen(lenSeqExpr)))
+		el := elemAt(skIdx)
 		bodyS.quantVars = append(bodyS.quantVars, el)
 		bodyS.trackTerm(el, elemT, collIsParam)
 		bodyS.bindLocal(e.Var, el, elemT, false, collIsParam)
@@ -5471,7 +6064,7 @@ func (s *lowerState) collectModified(extraExprs []cst.Expr, blk *cst.BlockExpr) 
 				mutSelf := false
 				if res != nil && res.Sig != nil {
 					mutSelf = res.Sig.SelfMutable || (res.Sig.HasSelf && len(res.Sig.Params) > 0 && res.Sig.Params[0].IsSelf && res.Sig.Params[0].Mutable)
-				} else if fe.Field == "push" || fe.Field == "insert" || fe.Field == "remove" {
+				} else if fe.Field == "push" || fe.Field == "pop" || fe.Field == "append" || fe.Field == "clear" || fe.Field == "insert" || fe.Field == "remove" {
 					mutSelf = true
 				}
 				if mutSelf {

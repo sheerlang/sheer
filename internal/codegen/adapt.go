@@ -98,6 +98,8 @@ func (g *AdapterGen) AdaptExpr(
 			return g.adaptTaskExpr(expr, srcNT.Args[0], srcEnv, dstNT.Args[0], dstEnv)
 		case "Map":
 			return g.adaptMapExpr(expr, srcNT.Args[0], srcNT.Args[1], srcEnv, dstNT.Args[0], dstNT.Args[1], dstEnv)
+		case "MapEntry":
+			return g.adaptMapEntryExpr(expr, srcNT.Args[0], srcNT.Args[1], srcEnv, dstNT.Args[0], dstNT.Args[1], dstEnv)
 		case "Set":
 			return g.adaptSetExpr(expr, srcNT.Args[0], srcEnv, dstNT.Args[0], dstEnv)
 		}
@@ -320,6 +322,7 @@ func (g *AdapterGen) adaptFnExpr(
 func (g *AdapterGen) adaptListExpr(expr string, srcElem sir.Type, srcEnv TypeEnv, dstElem sir.Type, dstEnv TypeEnv) ([]string, string, error) {
 	dstElemGo := LowerGoType(g.prog, dstElem, dstEnv)
 	srcVar := g.freshTemp("_lsrc")
+	viewVar := g.freshTemp("_lview")
 	outVar := g.freshTemp("_lout")
 	idxVar := g.freshTemp("_li")
 	elemVar := g.freshTemp("_le")
@@ -330,7 +333,7 @@ func (g *AdapterGen) adaptListExpr(expr string, srcElem sir.Type, srcEnv TypeEnv
 	}
 
 	var loop strings.Builder
-	loop.WriteString("for " + idxVar + ", " + elemVar + " := range " + srcVar + ".elems {\n")
+	loop.WriteString("for " + idxVar + ", " + elemVar + " := range " + viewVar + " {\n")
 	for _, st := range eStmts {
 		loop.WriteString("\t" + strings.ReplaceAll(st, "\n", "\n\t") + "\n")
 	}
@@ -338,10 +341,11 @@ func (g *AdapterGen) adaptListExpr(expr string, srcElem sir.Type, srcEnv TypeEnv
 
 	stmts := []string{
 		srcVar + " := " + expr,
-		outVar + " := make([]" + dstElemGo + ", len(" + srcVar + ".elems))",
+		viewVar + " := " + srcVar + ".sliceView()",
+		outVar + " := make([]" + dstElemGo + ", len(" + viewVar + "))",
 		loop.String(),
 	}
-	return stmts, "shrList[" + dstElemGo + "]{elems: " + outVar + "}", nil
+	return stmts, "shrListFromOwned[" + dstElemGo + "](" + outVar + ")", nil
 }
 
 // 3. Option<T> (pointer payload .val *T)
@@ -435,7 +439,7 @@ func (g *AdapterGen) adaptTaskExpr(expr string, srcElem sir.Type, srcEnv TypeEnv
 	return nil, "shrAdaptTask(" + expr + ", " + cb.String() + ")", nil
 }
 
-// 6. Map<K, V> (preserves exact insertion order)
+// 6. Map<K, V> (preserves exact insertion order and dense hash layout)
 func (g *AdapterGen) adaptMapExpr(
 	expr string,
 	srcK, srcV sir.Type,
@@ -460,24 +464,52 @@ func (g *AdapterGen) adaptMapExpr(
 	}
 
 	var loop strings.Builder
-	loop.WriteString("for " + idxVar + ", " + entVar + " := range " + srcVar + ".entries {\n")
+	loop.WriteString("for " + idxVar + ", " + entVar + " := range " + srcVar + ".slots {\n")
 	for _, st := range kStmts {
 		loop.WriteString("\t" + strings.ReplaceAll(st, "\n", "\n\t") + "\n")
 	}
 	for _, st := range vStmts {
 		loop.WriteString("\t" + strings.ReplaceAll(st, "\n", "\n\t") + "\n")
 	}
-	loop.WriteString("\t" + outVar + "[" + idxVar + "] = shrMapEntry[" + dstKGo + ", " + dstVGo + "]{key: " + kExpr + ", val: " + vExpr + "}\n}")
+	loop.WriteString("\t" + outVar + "[" + idxVar + "] = shrMapSlot[" + dstKGo + ", " + dstVGo + "]{hash: " + entVar + ".hash, next: " + entVar + ".next, key: " + kExpr + ", val: " + vExpr + "}\n}")
 
 	stmts := []string{
 		srcVar + " := " + expr,
-		outVar + " := make([]shrMapEntry[" + dstKGo + ", " + dstVGo + "], len(" + srcVar + ".entries))",
+		outVar + " := make([]shrMapSlot[" + dstKGo + ", " + dstVGo + "], len(" + srcVar + ".slots))",
 		loop.String(),
 	}
-	return stmts, "shrMap[" + dstKGo + ", " + dstVGo + "]{entries: " + outVar + "}", nil
+	return stmts, "shrMap[" + dstKGo + ", " + dstVGo + "]{slots: " + outVar + ", buckets: shrCloneBuckets(" + srcVar + ".buckets)}", nil
 }
 
-// Set<T> (preserves exact insertion order)
+// 6b. MapEntry<K, V>
+func (g *AdapterGen) adaptMapEntryExpr(
+	expr string,
+	srcK, srcV sir.Type,
+	srcEnv TypeEnv,
+	dstK, dstV sir.Type,
+	dstEnv TypeEnv,
+) ([]string, string, error) {
+	dstKGo := LowerGoType(g.prog, dstK, dstEnv)
+	dstVGo := LowerGoType(g.prog, dstV, dstEnv)
+	srcVar := g.freshTemp("_mesrc")
+
+	kStmts, kExpr, err := g.AdaptExpr(srcVar+".shrD_key", srcK, srcEnv, dstK, dstEnv)
+	if err != nil {
+		return nil, "", err
+	}
+	vStmts, vExpr, err := g.AdaptExpr(srcVar+".shrD_value", srcV, srcEnv, dstV, dstEnv)
+	if err != nil {
+		return nil, "", err
+	}
+
+	stmts := make([]string, 0, 1+len(kStmts)+len(vStmts))
+	stmts = append(stmts, srcVar+" := "+expr)
+	stmts = append(stmts, kStmts...)
+	stmts = append(stmts, vStmts...)
+	return stmts, "shrMapEntry[" + dstKGo + ", " + dstVGo + "]{shrD_key: " + kExpr + ", shrD_value: " + vExpr + "}", nil
+}
+
+// Set<T> (preserves exact insertion order and dense hash layout)
 func (g *AdapterGen) adaptSetExpr(expr string, srcElem sir.Type, srcEnv TypeEnv, dstElem sir.Type, dstEnv TypeEnv) ([]string, string, error) {
 	dstElemGo := LowerGoType(g.prog, dstElem, dstEnv)
 	srcVar := g.freshTemp("_ssrc")
@@ -485,24 +517,24 @@ func (g *AdapterGen) adaptSetExpr(expr string, srcElem sir.Type, srcEnv TypeEnv,
 	idxVar := g.freshTemp("_si")
 	elemVar := g.freshTemp("_se")
 
-	eStmts, eExpr, err := g.AdaptExpr(elemVar, srcElem, srcEnv, dstElem, dstEnv)
+	eStmts, eExpr, err := g.AdaptExpr(elemVar+".val", srcElem, srcEnv, dstElem, dstEnv)
 	if err != nil {
 		return nil, "", err
 	}
 
 	var loop strings.Builder
-	loop.WriteString("for " + idxVar + ", " + elemVar + " := range " + srcVar + ".elems {\n")
+	loop.WriteString("for " + idxVar + ", " + elemVar + " := range " + srcVar + ".slots {\n")
 	for _, st := range eStmts {
 		loop.WriteString("\t" + strings.ReplaceAll(st, "\n", "\n\t") + "\n")
 	}
-	loop.WriteString("\t" + outVar + "[" + idxVar + "] = " + eExpr + "\n}")
+	loop.WriteString("\t" + outVar + "[" + idxVar + "] = shrSetSlot[" + dstElemGo + "]{hash: " + elemVar + ".hash, next: " + elemVar + ".next, val: " + eExpr + "}\n}")
 
 	stmts := []string{
 		srcVar + " := " + expr,
-		outVar + " := make([]" + dstElemGo + ", len(" + srcVar + ".elems))",
+		outVar + " := make([]shrSetSlot[" + dstElemGo + "], len(" + srcVar + ".slots))",
 		loop.String(),
 	}
-	return stmts, "shrSet[" + dstElemGo + "]{elems: " + outVar + "}", nil
+	return stmts, "shrSet[" + dstElemGo + "]{slots: " + outVar + ", buckets: shrCloneBuckets(" + srcVar + ".buckets)}", nil
 }
 
 // 9. Refined `type` wrapper

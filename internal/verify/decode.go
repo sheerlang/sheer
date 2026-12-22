@@ -136,6 +136,26 @@ func formatSMTDisplayRec(expr *SExpr, typ sir.Type, prog *sir.Program, depth int
 			}
 			b.WriteByte('}')
 			return b.String(), true
+		case "MapEntry":
+			if len(nt.Args) != 2 {
+				return "", false
+			}
+			ctor, args, cok := splitCtorApp(expr)
+			if !cok || isBottomCtor(ctor) || len(args) != 2 {
+				return "", false
+			}
+			if ctor != "MapEntry" && !matchesCtorWithID(ctor, "mk_MapEntry") && !matchesCtorWithID(ctor, "mk_struct") {
+				return "", false
+			}
+			kd, kOk := formatSMTDisplayRec(args[0], nt.Args[0], prog, depth+1)
+			if !kOk {
+				kd = args[0].String()
+			}
+			vd, vOk := formatSMTDisplayRec(args[1], nt.Args[1], prog, depth+1)
+			if !vOk {
+				vd = args[1].String()
+			}
+			return "MapEntry { key: " + kd + ", value: " + vd + " }", true
 		}
 	}
 	return "", false
@@ -339,6 +359,16 @@ func decodeSMTValueRec(expr *SExpr, typ sir.Type, prog *sir.Program, depth int) 
 					return nil, false
 				}
 				return decodeSMTRange(expr, t.Args[0])
+
+			case "MapEntry":
+				if len(t.Args) != 2 {
+					return nil, false
+				}
+				decl, ok := sir.LookupBuiltinType("MapEntry")
+				if !ok || decl == nil {
+					return nil, false
+				}
+				return decodeSMTStruct(expr, t, decl, prog, depth+1)
 			}
 		}
 
