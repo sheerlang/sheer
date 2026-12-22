@@ -723,17 +723,29 @@ fn testExceedLimitTraps() {
 	}
 
 	// Verify task scope root non-cancel trap priority over early return / cancel trap.
+	// Synchronize via an @exclusive actor barrier so the child is guaranteed to have
+	// entered its body past the spawn cancellation check before the parent returns early
+	// (avoiding scheduler-timing flakes on busy CI runners).
 	rootTrapSrc := `module app_test
+actor StartGate() {
+    state started: Bool = false
+    @exclusive pub fn markStarted(self) {
+        self.started = true
+    }
+    @exclusive pub fn isStarted(self) -> Bool {
+        return self.started
+    }
+}
 @test
 fn testChildDivZeroBeatsEarlyReturn() -> Result<Unit, String> {
+    let gate = StartGate()
     let _res: Result<Int32, String> = task scope {
         let _child = spawn {
+            gate.markStarted()
             let z: Int32 = 0
             1 / z
         }
-        let mut i = 0
-        while i < 50000 {
-            i += 1
+        while !gate.isStarted() {
         }
         let fail: Result<Int32, String> = Err("early")
         let _ = fail?
