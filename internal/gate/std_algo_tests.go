@@ -93,6 +93,7 @@ var approvedStdAlgoOracleImports = map[string]bool{
 	"sort":            true,
 	"crypto/sha256":   true,
 	"crypto/hmac":     true,
+	"crypto/hkdf":     true,
 	"crypto/subtle":   true,
 	"regexp":          true,
 	"compress/flate":  true,
@@ -342,7 +343,7 @@ func checkStdAlgoModule(repoRoot, modPath, sheerSrc string, spec StdAlgoTestSpec
 		return vs
 	}
 
-	modSheerCorpus, hasModImport := extractModuleSheerTestCorpus(goFile, modPath)
+	modSheerCorpus, importedSyms, hasModImport := extractModuleSheerTestCorpus(goFile, modPath)
 	if !hasModImport {
 		vs = append(vs, Violation{
 			Code:    "SHR-GATE-STD-ALGO-001",
@@ -353,14 +354,85 @@ func checkStdAlgoModule(repoRoot, modPath, sheerSrc string, spec StdAlgoTestSpec
 		return vs
 	}
 
-	exportedFns := collectExportedPubFnNames(parsedSheer)
-	for _, fnName := range exportedFns {
-		if !containsSheerCall(modSheerCorpus, fnName) {
+	exportedFns := collectExportedPubFnSpecs(parsedSheer)
+	for _, fnSpec := range exportedFns {
+		if fnSpec.isMethod {
+			// Value method on type `fnSpec.ownerType` (or actor method): require
+			// `ownerType` imported from `modPath` (if known) and `.method(` invoked.
+			if fnSpec.ownerType != "" && len(importedSyms[fnSpec.ownerType]) == 0 {
+				vs = append(vs, Violation{
+					Code:    "SHR-GATE-STD-ALGO-001",
+					Check:   "std-algo-tests",
+					File:    testRel,
+					Message: fmt.Sprintf("paired test file for %q does not import receiver type %q from %q for method %q", modPath, fnSpec.ownerType, modPath, fnSpec.name),
+				})
+				continue
+			}
+			if !containsSheerCall(modSheerCorpus, "."+fnSpec.name) && !containsSheerCall(modSheerCorpus, fnSpec.name) {
+				vs = append(vs, Violation{
+					Code:    "SHR-GATE-STD-ALGO-001",
+					Check:   "std-algo-tests",
+					File:    testRel,
+					Message: fmt.Sprintf("paired test file for %q does not invoke exported method %q inside Sheer test sources importing %q", modPath, fnSpec.name, modPath),
+				})
+			}
+			continue
+		}
+		if fnSpec.ownerType != "" {
+			// Associated function `Type.fn`: require `Type` imported from `modPath`
+			// and `<localType>.fn(` called outside import list.
+			localTypes := importedSyms[fnSpec.ownerType]
+			if len(localTypes) == 0 {
+				vs = append(vs, Violation{
+					Code:    "SHR-GATE-STD-ALGO-001",
+					Check:   "std-algo-tests",
+					File:    testRel,
+					Message: fmt.Sprintf("paired test file for %q does not import type %q from %q for associated fn %q", modPath, fnSpec.ownerType, modPath, fnSpec.fullName),
+				})
+				continue
+			}
+			called := false
+			for _, lt := range localTypes {
+				if containsSheerCall(modSheerCorpus, lt+"."+fnSpec.name) {
+					called = true
+					break
+				}
+			}
+			if !called {
+				vs = append(vs, Violation{
+					Code:    "SHR-GATE-STD-ALGO-001",
+					Check:   "std-algo-tests",
+					File:    testRel,
+					Message: fmt.Sprintf("paired test file for %q does not invoke associated pub fn %q inside Sheer test sources importing %q", modPath, fnSpec.fullName, modPath),
+				})
+			}
+			continue
+		}
+		// Top-level pub fn: MUST appear in an `import <modPath>.{ ... }` list and
+		// its local alias (or original name) MUST be called as `localName(` outside imports.
+		localNames := importedSyms[fnSpec.name]
+		if len(localNames) == 0 {
 			vs = append(vs, Violation{
 				Code:    "SHR-GATE-STD-ALGO-001",
 				Check:   "std-algo-tests",
 				File:    testRel,
-				Message: fmt.Sprintf("paired test file for %q does not invoke exported pub fn %q inside Sheer test sources importing %q", modPath, fnName, modPath),
+				Message: fmt.Sprintf("paired test file for %q does not import exported pub fn %q from %q", modPath, fnSpec.name, modPath),
+			})
+			continue
+		}
+		called := false
+		for _, ln := range localNames {
+			if containsSheerCall(modSheerCorpus, ln) {
+				called = true
+				break
+			}
+		}
+		if !called {
+			vs = append(vs, Violation{
+				Code:    "SHR-GATE-STD-ALGO-001",
+				Check:   "std-algo-tests",
+				File:    testRel,
+				Message: fmt.Sprintf("paired test file for %q imports %q from %q but does not invoke it in Sheer test sources", modPath, fnSpec.name, modPath),
 			})
 		}
 	}
@@ -368,14 +440,29 @@ func checkStdAlgoModule(repoRoot, modPath, sheerSrc string, spec StdAlgoTestSpec
 	return vs
 }
 
+type exportedPubFnSpec struct {
+	fullName  string
+	name      string
+	ownerType string
+	isMethod  bool
+}
+
 // extractModuleSheerTestCorpus inspects each top-level Go declaration in `goFile`,
-// collects its string literals, and concatenates the string literals of every
-// declaration that contains a Sheer import of `modPath` (`import <modPath>.` or
-// `import <modPath>\n`). This isolates per-module coverage even in shared test files
-// and prevents Go comments or Go identifiers from satisfying Sheer pub fn checks.
-func extractModuleSheerTestCorpus(goFile *ast.File, modPath string) (string, bool) {
+// parses `import <modPath>.{ ... }` symbol lists (supporting multi-line lists and
+// `Orig as Local` aliases), and concatenates non-import body text from declarations
+// that import `modPath`.
+func extractModuleSheerTestCorpus(goFile *ast.File, modPath string) (string, map[string][]string, bool) {
 	var corpus strings.Builder
+	imported := make(map[string][]string)
 	foundImport := false
+	addSym := func(orig, local string) {
+		if orig == "" || local == "" {
+			return
+		}
+		if !slices.Contains(imported[orig], local) {
+			imported[orig] = append(imported[orig], local)
+		}
+	}
 	for _, decl := range goFile.Decls {
 		if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.IMPORT {
 			continue
@@ -392,7 +479,7 @@ func extractModuleSheerTestCorpus(goFile *ast.File, modPath string) (string, boo
 				return true
 			}
 			lits = append(lits, s)
-			if sheerStringImportsModule(s, modPath) {
+			if parseSheerModuleImports(s, modPath, addSym) {
 				declImportsMod = true
 			}
 			return true
@@ -400,31 +487,95 @@ func extractModuleSheerTestCorpus(goFile *ast.File, modPath string) (string, boo
 		if declImportsMod {
 			foundImport = true
 			for _, s := range lits {
-				corpus.WriteString(s)
+				corpus.WriteString(stripSheerImportBlocks(s))
 				corpus.WriteByte('\n')
 			}
 		}
 	}
-	return corpus.String(), foundImport
+	return corpus.String(), imported, foundImport
 }
 
-func sheerStringImportsModule(s, modPath string) bool {
-	needle := "import " + modPath
+// parseSheerModuleImports finds every `import <modPath>.{ ... }` occurrence in `s`
+// and calls `add(origName, localName)` for each imported symbol (supporting `as`).
+func parseSheerModuleImports(s, modPath string, add func(orig, local string)) bool {
+	prefix := "import " + modPath + "."
+	matched := false
 	offset := 0
 	for {
-		idx := strings.Index(s[offset:], needle)
+		idx := strings.Index(s[offset:], prefix)
 		if idx < 0 {
-			return false
+			return matched
 		}
 		pos := offset + idx
-		end := pos + len(needle)
 		leftOK := pos == 0 || !isSheerIdentChar(s[pos-1])
-		rightOK := end == len(s) || s[end] == '.' || s[end] == ' ' || s[end] == '\t' || s[end] == '\n' || s[end] == '\r' || s[end] == '{'
-		if leftOK && rightOK {
-			return true
+		j := pos + len(prefix)
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n') {
+			j++
+		}
+		if leftOK && j < len(s) && s[j] == '{' {
+			closeIdx := strings.IndexByte(s[j+1:], '}')
+			if closeIdx >= 0 {
+				matched = true
+				inside := s[j+1 : j+1+closeIdx]
+				for _, part := range strings.Split(inside, ",") {
+					// Strip // comments if present on a line.
+					var cleanLines []string
+					for _, ln := range strings.Split(part, "\n") {
+						if ci := strings.Index(ln, "//"); ci >= 0 {
+							ln = ln[:ci]
+						}
+						cleanLines = append(cleanLines, ln)
+					}
+					toks := strings.Fields(strings.Join(cleanLines, " "))
+					if len(toks) == 1 {
+						add(toks[0], toks[0])
+					} else if len(toks) == 3 && toks[1] == "as" {
+						add(toks[0], toks[2])
+					}
+				}
+				offset = j + 1 + closeIdx + 1
+				continue
+			}
 		}
 		offset = pos + 1
 	}
+}
+
+// stripSheerImportBlocks removes `import ...{...}` lines/blocks so symbols inside
+// import lists cannot satisfy call checks.
+func stripSheerImportBlocks(s string) string {
+	var out strings.Builder
+	i := 0
+	for i < len(s) {
+		idx := strings.Index(s[i:], "import ")
+		if idx < 0 {
+			out.WriteString(s[i:])
+			break
+		}
+		pos := i + idx
+		leftOK := pos == 0 || !isSheerIdentChar(s[pos-1])
+		if !leftOK {
+			out.WriteString(s[i : pos+7])
+			i = pos + 7
+			continue
+		}
+		out.WriteString(s[i:pos])
+		// Skip through matching `}` if braced import, else end of line.
+		brace := strings.IndexByte(s[pos:], '{')
+		nl := strings.IndexByte(s[pos:], '\n')
+		if brace >= 0 && (nl < 0 || brace < nl) {
+			if closeBrace := strings.IndexByte(s[pos+brace:], '}'); closeBrace >= 0 {
+				i = pos + brace + closeBrace + 1
+				continue
+			}
+		}
+		if nl >= 0 {
+			i = pos + nl + 1
+		} else {
+			break
+		}
+	}
+	return out.String()
 }
 
 func containsSheerCall(haystack, needle string) bool {
@@ -482,18 +633,18 @@ func isTestingTFunc(ft *ast.FuncType, testingAliases map[string]bool) bool {
 	return testingAliases[pkgIdent.Name]
 }
 
-func collectExportedPubFnNames(file *cst.File) []string {
+func collectExportedPubFnSpecs(file *cst.File) []exportedPubFnSpec {
 	if file == nil {
 		return nil
 	}
 	seen := make(map[string]bool)
-	var names []string
-	add := func(name string) {
-		if name == "" || seen[name] {
+	var specs []exportedPubFnSpec
+	add := func(sp exportedPubFnSpec) {
+		if sp.fullName == "" || seen[sp.fullName] {
 			return
 		}
-		seen[name] = true
-		names = append(names, name)
+		seen[sp.fullName] = true
+		specs = append(specs, sp)
 	}
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
@@ -502,9 +653,28 @@ func collectExportedPubFnNames(file *cst.File) []string {
 				continue
 			}
 			if d.ReceiverType != "" {
-				add(d.ReceiverType + "." + d.Name)
+				add(exportedPubFnSpec{
+					fullName:  d.ReceiverType + "." + d.Name,
+					name:      d.Name,
+					ownerType: d.ReceiverType,
+					isMethod:  false,
+				})
+			} else if len(d.Params) > 0 && d.Params[0] != nil && d.Params[0].Name == "self" {
+				owner := ""
+				if nt, ok := d.Params[0].Type.(*cst.NamedType); ok && nt != nil && len(nt.Path) > 0 {
+					owner = nt.Path[len(nt.Path)-1]
+				}
+				add(exportedPubFnSpec{
+					fullName:  d.Name,
+					name:      d.Name,
+					ownerType: owner,
+					isMethod:  true,
+				})
 			} else {
-				add(d.Name)
+				add(exportedPubFnSpec{
+					fullName: d.Name,
+					name:     d.Name,
+				})
 			}
 		case *cst.ActorDecl:
 			if !d.Pub {
@@ -512,13 +682,20 @@ func collectExportedPubFnNames(file *cst.File) []string {
 			}
 			for _, m := range d.Methods {
 				if m != nil && m.Pub && m.Name != "" {
-					add(m.Name)
+					add(exportedPubFnSpec{
+						fullName:  m.Name,
+						name:      m.Name,
+						ownerType: d.Name,
+						isMethod:  true,
+					})
 				}
 			}
 		}
 	}
-	slices.Sort(names)
-	return names
+	slices.SortFunc(specs, func(a, b exportedPubFnSpec) int {
+		return strings.Compare(a.fullName, b.fullName)
+	})
+	return specs
 }
 
 func containsSheerIdent(haystack, needle string) bool {

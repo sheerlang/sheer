@@ -2157,7 +2157,7 @@ func addByteRegexLenCaps(assertions *[]Expr, maxLen int64) {
 				scan(a, bound)
 			}
 		case ExprLet:
-			nextBound := bound
+			nextBound := slices.Clone(bound)
 			for _, bd := range e.Bindings {
 				scan(bd.Value, bound)
 				if bd.Name != "" {
@@ -2168,7 +2168,7 @@ func addByteRegexLenCaps(assertions *[]Expr, maxLen int64) {
 				scan(*e.Body, nextBound)
 			}
 		case ExprForall, ExprExists:
-			nextBound := bound
+			nextBound := slices.Clone(bound)
 			if e.QVar != "" {
 				nextBound = append(nextBound, e.QVar)
 			}
