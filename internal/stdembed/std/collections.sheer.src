@@ -1,2 +1,522 @@
-@doc("Reserved pure standard collections namespace.")
+@doc("Standard pure collections: Pair, SearchResult, two-stack Deque, and iterative list algorithms.")
 module std.collections
+
+@doc("A generic ordered pair of two values.")
+pub struct Pair<A, B> {
+    pub first: A,
+    pub second: B,
+}
+
+@doc("Result of a binary search: either Found(index) for the leftmost match or NotFound(insertIndex) for the sorted insertion point.")
+pub enum SearchResult {
+    Found(Int32),
+    NotFound(Int32),
+}
+
+@doc("A two-stack amortized O(1) double-ended queue with Managed Value Semantics.")
+pub struct Deque<T> {
+    frontRev: List<T>,
+    back: List<T>,
+}
+
+@doc("Constructs an empty double-ended queue.")
+pub fn Deque.new<T>() -> Deque<T>
+    ensures result.frontRev.len() == 0 && result.back.len() == 0
+{
+    let emptyFront: List<T> = List.new()
+    let emptyBack: List<T> = List.new()
+    return Deque { frontRev: emptyFront, back: emptyBack }
+}
+
+@doc("Constructs a double-ended queue containing items in front-to-back order.")
+pub fn Deque.fromList<T>(items: List<T>) -> Deque<T>
+    ensures result.frontRev.len() == 0 && result.back.len() == items.len()
+{
+    let emptyFront: List<T> = List.new()
+    return Deque { frontRev: emptyFront, back: items }
+}
+
+@doc("Returns the total number of elements in the deque as an overflow-free Int64.")
+pub fn len<T>(self: Deque<T>) -> Int64
+    ensures result == Int64.fromInt32(self.frontRev.len()) + Int64.fromInt32(self.back.len()) && result >= 0
+{
+    return Int64.fromInt32(self.frontRev.len()) + Int64.fromInt32(self.back.len())
+}
+
+@doc("Reports whether the deque contains no elements.")
+pub fn isEmpty<T>(self: Deque<T>) -> Bool
+    ensures result == (self.frontRev.isEmpty() && self.back.isEmpty())
+{
+    return self.frontRev.isEmpty() && self.back.isEmpty()
+}
+
+@doc("Appends item to the back of the deque.")
+pub fn pushBack<T>(mut self: Deque<T>, item: T) -> Unit {
+    self.back.push(item)
+}
+
+@doc("Prepends item to the front of the deque.")
+pub fn pushFront<T>(mut self: Deque<T>, item: T) -> Unit {
+    self.frontRev.push(item)
+}
+
+@doc("Removes and returns the front element of the deque, or None if empty.")
+pub fn popFront<T>(mut self: Deque<T>) -> Option<T> {
+    if self.frontRev.isEmpty() {
+        if self.back.isEmpty() {
+            return None
+        }
+        let mut i = self.back.len() - 1
+        while i >= 0 {
+            self.frontRev.push(self.back[i])
+            i -= 1
+        }
+        self.back.clear()
+    }
+    return self.frontRev.pop()
+}
+
+@doc("Removes and returns the back element of the deque, or None if empty.")
+pub fn popBack<T>(mut self: Deque<T>) -> Option<T> {
+    if self.back.isEmpty() {
+        if self.frontRev.isEmpty() {
+            return None
+        }
+        let mut i = self.frontRev.len() - 1
+        while i >= 0 {
+            self.back.push(self.frontRev[i])
+            i -= 1
+        }
+        self.frontRev.clear()
+    }
+    return self.back.pop()
+}
+
+@doc("Returns the front element of the deque without removing it, or None if empty.")
+pub fn peekFront<T>(self: Deque<T>) -> Option<T> {
+    if !self.frontRev.isEmpty() {
+        return Some(self.frontRev[self.frontRev.len() - 1])
+    }
+    if !self.back.isEmpty() {
+        return Some(self.back[0])
+    }
+    return None
+}
+
+@doc("Returns the back element of the deque without removing it, or None if empty.")
+pub fn peekBack<T>(self: Deque<T>) -> Option<T> {
+    if !self.back.isEmpty() {
+        return Some(self.back[self.back.len() - 1])
+    }
+    if !self.frontRev.isEmpty() {
+        return Some(self.frontRev[0])
+    }
+    return None
+}
+
+@doc("Removes all elements from the deque.")
+pub fn clear<T>(mut self: Deque<T>) -> Unit {
+    self.frontRev.clear()
+    self.back.clear()
+}
+
+@doc("Returns a new list containing all elements of the deque in front-to-back order.")
+pub fn toList<T>(self: Deque<T>) -> List<T> {
+    let mut out: List<T> = List.new()
+    let mut i = self.frontRev.len() - 1
+    while i >= 0 {
+        out.push(self.frontRev[i])
+        i -= 1
+    }
+    out.append(self.back)
+    return out
+}
+
+@doc("Returns a new list with the elements of items in reverse order.")
+pub fn reverse<T>(items: List<T>) -> List<T>
+    ensures result.len() == items.len()
+{
+    let mut out: List<T> = List.new()
+    let mut i = items.len() - 1
+    while i >= 0 {
+        out.push(items[i])
+        i -= 1
+    }
+    return out
+}
+
+@doc("Returns a new list sorted in ascending order using iterative bottom-up stable merge sort.")
+pub fn sort<T: Ord>(items: List<T>) -> List<T>
+    ensures result.len() == items.len()
+{
+    let n = items.len()
+    if n <= 1 {
+        return items
+    }
+    let n64 = Int64.fromInt32(n)
+    let mut src = items
+    let mut width: Int64 = 1
+    while width < n64 {
+        let mut dst: List<T> = List.new()
+        let mut left64: Int64 = 0
+        while left64 < n64 {
+            let mut mid64 = left64 + width
+            if mid64 > n64 {
+                mid64 = n64
+            }
+            let mut right64 = mid64 + width
+            if right64 > n64 {
+                right64 = n64
+            }
+            let mut i = Int32.truncFrom(left64)
+            let mid = Int32.truncFrom(mid64)
+            let right = Int32.truncFrom(right64)
+            let mut j = mid
+            while i < mid && j < right {
+                if src[i] <= src[j] {
+                    dst.push(src[i])
+                    i += 1
+                } else {
+                    dst.push(src[j])
+                    j += 1
+                }
+            }
+            while i < mid {
+                dst.push(src[i])
+                i += 1
+            }
+            while j < right {
+                dst.push(src[j])
+                j += 1
+            }
+            left64 = right64
+        }
+        src = dst
+        width = width * 2
+    }
+    return src
+}
+
+@doc("Returns a new list of Int32 values sorted in ascending order.")
+pub fn sortInt32(items: List<Int32>) -> List<Int32>
+    ensures result.len() == items.len()
+{
+    return sort(items)
+}
+
+@doc("Returns a new list of Int64 values sorted in ascending order.")
+pub fn sortInt64(items: List<Int64>) -> List<Int64>
+    ensures result.len() == items.len()
+{
+    return sort(items)
+}
+
+@doc("Returns a new list of String values sorted in ascending lexicographical order.")
+pub fn sortString(items: List<String>) -> List<String>
+    ensures result.len() == items.len()
+{
+    return sort(items)
+}
+
+@doc("Returns a new list stably sorted according to comparator cmp (negative: left < right, zero: equal, positive: left > right).")
+pub fn sortBy<T, effects E>(items: List<T>, cmp: fn(T, T) -> Int32 effects { E }) -> List<T>
+    ensures result.len() == items.len()
+    effects { E }
+{
+    let n = items.len()
+    if n <= 1 {
+        return items
+    }
+    let n64 = Int64.fromInt32(n)
+    let mut src = items
+    let mut width: Int64 = 1
+    while width < n64 {
+        let mut dst: List<T> = List.new()
+        let mut left64: Int64 = 0
+        while left64 < n64 {
+            let mut mid64 = left64 + width
+            if mid64 > n64 {
+                mid64 = n64
+            }
+            let mut right64 = mid64 + width
+            if right64 > n64 {
+                right64 = n64
+            }
+            let mut i = Int32.truncFrom(left64)
+            let mid = Int32.truncFrom(mid64)
+            let right = Int32.truncFrom(right64)
+            let mut j = mid
+            while i < mid && j < right {
+                if cmp(src[i], src[j]) <= 0 {
+                    dst.push(src[i])
+                    i += 1
+                } else {
+                    dst.push(src[j])
+                    j += 1
+                }
+            }
+            while i < mid {
+                dst.push(src[i])
+                i += 1
+            }
+            while j < right {
+                dst.push(src[j])
+                j += 1
+            }
+            left64 = right64
+        }
+        src = dst
+        width = width * 2
+    }
+    return src
+}
+
+@doc("Reports whether items is sorted in non-decreasing order.")
+pub fn isSorted<T: Ord>(items: List<T>) -> Bool {
+    let n = items.len()
+    let mut i: Int32 = 1
+    while i < n {
+        if items[i] < items[i - 1] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@doc("Searches a sorted list for target, returning Found(idx) for the leftmost match or NotFound(insertIdx).")
+pub fn binarySearch<T: Ord>(sorted: List<T>, target: T) -> SearchResult
+    ensures match result {
+        SearchResult.Found(idx) => idx >= 0 && idx < sorted.len(),
+        SearchResult.NotFound(idx) => idx >= 0 && idx <= sorted.len(),
+    }
+{
+    let n = sorted.len()
+    let mut lo: Int32 = 0
+    let mut hi: Int32 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorted[mid] < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n && sorted[lo] == target {
+        return SearchResult.Found(lo)
+    }
+    return SearchResult.NotFound(lo)
+}
+
+@doc("Searches a sorted List<Int32> for target, returning the leftmost match or insertion index.")
+pub fn binarySearchInt32(sorted: List<Int32>, target: Int32) -> SearchResult
+    ensures match result {
+        SearchResult.Found(idx) => idx >= 0 && idx < sorted.len(),
+        SearchResult.NotFound(idx) => idx >= 0 && idx <= sorted.len(),
+    }
+{
+    return binarySearch(sorted: sorted, target: target)
+}
+
+@doc("Searches a sorted List<Int64> for target, returning the leftmost match or insertion index.")
+pub fn binarySearchInt64(sorted: List<Int64>, target: Int64) -> SearchResult
+    ensures match result {
+        SearchResult.Found(idx) => idx >= 0 && idx < sorted.len(),
+        SearchResult.NotFound(idx) => idx >= 0 && idx <= sorted.len(),
+    }
+{
+    return binarySearch(sorted: sorted, target: target)
+}
+
+@doc("Searches a sorted List<String> for target, returning the leftmost match or insertion index.")
+pub fn binarySearchString(sorted: List<String>, target: String) -> SearchResult
+    ensures match result {
+        SearchResult.Found(idx) => idx >= 0 && idx < sorted.len(),
+        SearchResult.NotFound(idx) => idx >= 0 && idx <= sorted.len(),
+    }
+{
+    return binarySearch(sorted: sorted, target: target)
+}
+
+@doc("Searches a sorted list using cmp (negative: elem < target, zero: match, positive: elem > target), returning leftmost match or insertion index.")
+pub fn binarySearchBy<T, effects E>(sorted: List<T>, cmp: fn(T) -> Int32 effects { E }) -> SearchResult
+    ensures match result {
+        SearchResult.Found(idx) => idx >= 0 && idx < sorted.len(),
+        SearchResult.NotFound(idx) => idx >= 0 && idx <= sorted.len(),
+    }
+    effects { E }
+{
+    let n = sorted.len()
+    let mut lo: Int32 = 0
+    let mut hi: Int32 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cmp(sorted[mid]) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n && cmp(sorted[lo]) == 0 {
+        return SearchResult.Found(lo)
+    }
+    return SearchResult.NotFound(lo)
+}
+
+@doc("Returns a new list with duplicate elements removed while preserving the order of first occurrence.")
+pub fn dedup<T: Eq>(items: List<T>) -> List<T>
+    ensures result.len() <= items.len()
+{
+    let mut seen: Set<T> = Set.new()
+    let mut out: List<T> = List.new()
+    for item in items {
+        if !seen.contains(item) {
+            seen.insert(item)
+            out.push(item)
+        }
+    }
+    return out
+}
+
+@doc("Returns a new list with consecutive runs of equal elements collapsed to a single element.")
+pub fn dedupConsecutive<T: Eq>(items: List<T>) -> List<T>
+    ensures result.len() <= items.len()
+{
+    let n = items.len()
+    let mut out: List<T> = List.new()
+    if n == 0 {
+        return out
+    }
+    out.push(items[0])
+    let mut i: Int32 = 1
+    while i < n {
+        if items[i] != items[i - 1] {
+            out.push(items[i])
+        }
+        i += 1
+    }
+    return out
+}
+
+@doc("Returns a new list with duplicate elements removed according to eq while preserving first-occurrence order.")
+pub fn dedupBy<T, effects E>(items: List<T>, eq: fn(T, T) -> Bool effects { E }) -> List<T>
+    ensures result.len() <= items.len()
+    effects { E }
+{
+    let mut out: List<T> = List.new()
+    for item in items {
+        let mut found = false
+        let outLen = out.len()
+        let mut j: Int32 = 0
+        while j < outLen && !found {
+            if eq(out[j], item) {
+                found = true
+            }
+            j += 1
+        }
+        if !found {
+            out.push(item)
+        }
+    }
+    return out
+}
+
+@doc("Splits items into contiguous chunks of length size (the final chunk may be shorter).")
+pub fn chunk<T>(items: List<T>, size: Int32) -> List<List<T>>
+    requires size > 0
+    ensures items.isEmpty() implies result.isEmpty()
+{
+    let mut out: List<List<T>> = List.new()
+    let n = items.len()
+    let mut i: Int32 = 0
+    while i < n {
+        let mut end = n
+        if size < n - i {
+            end = i + size
+        }
+        out.push(items.slice(i..<end))
+        i = end
+    }
+    return out
+}
+
+@doc("Pairs corresponding elements from left and right, stopping at the shorter list length.")
+pub fn zip<A, B>(left: List<A>, right: List<B>) -> List<Pair<A, B>>
+    ensures left.len() <= right.len() implies result.len() == left.len()
+    ensures right.len() < left.len() implies result.len() == right.len()
+{
+    let mut n = left.len()
+    if right.len() < n {
+        n = right.len()
+    }
+    let mut out: List<Pair<A, B>> = List.new()
+    let mut i: Int32 = 0
+    while i < n {
+        out.push(Pair { first: left[i], second: right[i] })
+        i += 1
+    }
+    return out
+}
+
+@doc("Transforms each element of items using f and returns the resulting list.")
+pub fn map<A, B, effects E>(items: List<A>, f: fn(A) -> B effects { E }) -> List<B>
+    ensures result.len() == items.len()
+    effects { E }
+{
+    let mut out: List<B> = List.new()
+    for item in items {
+        out.push(f(item))
+    }
+    return out
+}
+
+@doc("Returns a new list containing only the elements of items for which pred returns true.")
+pub fn filter<T, effects E>(items: List<T>, pred: fn(T) -> Bool effects { E }) -> List<T>
+    ensures result.len() <= items.len()
+    effects { E }
+{
+    let mut out: List<T> = List.new()
+    for item in items {
+        if pred(item) {
+            out.push(item)
+        }
+    }
+    return out
+}
+
+@doc("Folds items from left to right starting with init using accumulator function f.")
+pub fn fold<T, Acc, effects E>(items: List<T>, init: Acc, f: fn(Acc, T) -> Acc effects { E }) -> Acc
+    effects { E }
+{
+    let mut acc = init
+    for item in items {
+        acc = f(acc, item)
+    }
+    return acc
+}
+
+@doc("Reports whether pred returns true for at least one element of items.")
+pub fn any<T, effects E>(items: List<T>, pred: fn(T) -> Bool effects { E }) -> Bool
+    ensures items.isEmpty() implies !result
+    effects { E }
+{
+    for item in items {
+        if pred(item) {
+            return true
+        }
+    }
+    return false
+}
+
+@doc("Reports whether pred returns true for every element of items.")
+pub fn all<T, effects E>(items: List<T>, pred: fn(T) -> Bool effects { E }) -> Bool
+    ensures items.isEmpty() implies result
+    effects { E }
+{
+    for item in items {
+        if !pred(item) {
+            return false
+        }
+    }
+    return true
+}

@@ -27,6 +27,10 @@ type StdAlgoTestSpec struct {
 // StdAlgoTestRegistry maps every l2_algo_checked std.* module to its
 // mandatory external-oracle cross-backend differential test file.
 var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
+	"std.collections": {
+		TestFile:   "internal/codegen/m3a_collections_path_diff_test.go",
+		OracleNote: "Go slices stdlib oracle cross-backend differential suite covering Deque, stable merge sort, binary search, dedup, and list combinators.",
+	},
 	"std.encoding.base64": {
 		TestFile:   "internal/codegen/m3a_encodings_diff_test.go",
 		OracleNote: "Go encoding/base64 Strict oracle cross-backend differential suite covering RFC 4648 Std/URL padded/raw codecs and canonical trailing-bit rejection.",
@@ -38,6 +42,10 @@ var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
 	"std.encoding.utf8": {
 		TestFile:   "internal/codegen/m3a_encodings_diff_test.go",
 		OracleNote: "Go unicode/utf8 oracle cross-backend differential suite covering strict RFC 3629 UTF-8 scalar codecs and maximal-subpart lossy decoding.",
+	},
+	"std.path": {
+		TestFile:   "internal/codegen/m3a_collections_path_diff_test.go",
+		OracleNote: "Go path stdlib oracle cross-backend differential suite covering lexical Clean, Join, Dir, Base, Ext, stem, normalizeSlashes, splitSegments, and hasTraversal.",
 	},
 	"std.text": {
 		TestFile:   "internal/codegen/m3a_text_conv_diff_test.go",

@@ -1,0 +1,278 @@
+@doc("Pure lexical POSIX-style slash-normalized path manipulation with deterministic cross-platform semantics.")
+module std.path
+
+fn safeBytesWithCapacity(size: Int32) -> Bytes {
+    if size <= 0 {
+        return Bytes.new()
+    }
+    if size > 67108864 {
+        return Bytes.withCapacity(67108864)
+    }
+    return Bytes.withCapacity(size)
+}
+
+fn bytesToUtf8Strict(b: Bytes) -> String {
+    match String.fromUtf8(b) {
+        Ok(s) => {
+            return s
+        },
+        Err(_) => {
+            assert false
+            return ""
+        },
+    }
+}
+
+fn lastSlashIndex(p: String) -> Int32 {
+    let mut i = p.len() - 1
+    while i >= 0 {
+        if p.byteAt(i) == 47 {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+@doc("Replaces every backslash ('\\') with a forward slash ('/'), preserving valid UTF-8 and byte length.")
+pub fn normalizeSlashes(p: String) -> String
+    ensures result.len() == p.len()
+{
+    let raw = p.toBytes()
+    let n = raw.len()
+    let mut out = safeBytesWithCapacity(n)
+    let mut i: Int32 = 0
+    while i < n {
+        let b = raw.byteAt(i)
+        if b == 92 {
+            out.push(47)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    return bytesToUtf8Strict(out)
+}
+
+@doc("Reports whether p is an absolute POSIX slash path starting with '/'.")
+pub fn isAbs(p: String) -> Bool
+    ensures result == (p.len() > 0 && p.byteAt(0) == 47)
+{
+    return p.len() > 0 && p.byteAt(0) == 47
+}
+
+@doc("Splits p on '/' bytes, omitting all empty segments.")
+pub fn splitSegments(p: String) -> List<String>
+    ensures p.isEmpty() implies result.isEmpty()
+{
+    let mut out: List<String> = List.new()
+    let n = p.len()
+    let mut i: Int32 = 0
+    while i < n {
+        while i < n && p.byteAt(i) == 47 {
+            i += 1
+        }
+        let start = i
+        while i < n && p.byteAt(i) != 47 {
+            i += 1
+        }
+        if i > start {
+            out.push(p.slice(start..<i))
+        }
+    }
+    return out
+}
+
+@doc("Returns the shortest lexical path equivalent to p, matching Go path.Clean semantics.")
+pub fn clean(p: String) -> String
+    ensures !result.isEmpty()
+{
+    if p.isEmpty() {
+        return "."
+    }
+    let rooted = p.byteAt(0) == 47
+    let segs = splitSegments(p)
+    let mut stack: List<String> = List.new()
+    for seg in segs {
+        if seg == "." {
+            let _ = 0
+        } else if seg == ".." {
+            if !stack.isEmpty() && stack[stack.len() - 1] != ".." {
+                let _ = stack.pop()
+            } else if !rooted {
+                stack.push("..")
+            }
+        } else {
+            stack.push(seg)
+        }
+    }
+    if stack.isEmpty() {
+        if rooted {
+            return "/"
+        }
+        return "."
+    }
+    let count = stack.len()
+    let mut total: Int64 = Int64.fromInt32(count - 1)
+    if rooted {
+        total += 1
+    }
+    let mut k: Int32 = 0
+    while k < count {
+        total += Int64.fromInt32(stack[k].len())
+        k += 1
+    }
+    let mut hint: Int32 = 67108864
+    if total < 67108864 {
+        hint = Int32.truncFrom(total)
+    }
+    let mut out = safeBytesWithCapacity(hint)
+    if rooted {
+        out.push(47)
+    }
+    out.append(stack[0].toBytes())
+    let mut j: Int32 = 1
+    while j < count {
+        out.push(47)
+        out.append(stack[j].toBytes())
+        j += 1
+    }
+    return bytesToUtf8Strict(out)
+}
+
+@doc("Joins two slash-path elements and cleans the result, matching Go path.Join(a, b) semantics.")
+pub fn join(a: String, b: String) -> String
+    ensures (a.isEmpty() && b.isEmpty()) implies result == ""
+{
+    if a.isEmpty() && b.isEmpty() {
+        return ""
+    }
+    if a.isEmpty() {
+        return clean(b)
+    }
+    if b.isEmpty() {
+        return clean(a)
+    }
+    let total: Int64 = Int64.fromInt32(a.len()) + Int64.fromInt32(b.len()) + 1
+    let mut hint: Int32 = 67108864
+    if total < 67108864 {
+        hint = Int32.truncFrom(total)
+    }
+    let mut out = safeBytesWithCapacity(hint)
+    out.append(a.toBytes())
+    out.push(47)
+    out.append(b.toBytes())
+    return clean(bytesToUtf8Strict(out))
+}
+
+@doc("Joins a list of slash-path elements, ignoring empty parts, and cleans the result, matching Go path.Join(parts...) semantics.")
+pub fn joinAll(parts: List<String>) -> String
+    ensures parts.isEmpty() implies result == ""
+{
+    let n = parts.len()
+    let mut total: Int64 = 0
+    let mut nonEmpty: Int32 = 0
+    let mut i: Int32 = 0
+    while i < n {
+        let plen = parts[i].len()
+        if plen > 0 {
+            total += Int64.fromInt32(plen)
+            nonEmpty += 1
+        }
+        i += 1
+    }
+    if nonEmpty == 0 {
+        return ""
+    }
+    total += Int64.fromInt32(nonEmpty - 1)
+    let mut hint: Int32 = 67108864
+    if total < 67108864 {
+        hint = Int32.truncFrom(total)
+    }
+    let mut out = safeBytesWithCapacity(hint)
+    let mut first = true
+    let mut j: Int32 = 0
+    while j < n {
+        if !parts[j].isEmpty() {
+            if !first {
+                out.push(47)
+            }
+            out.append(parts[j].toBytes())
+            first = false
+        }
+        j += 1
+    }
+    return clean(bytesToUtf8Strict(out))
+}
+
+@doc("Returns all but the last element of p, cleaned, matching Go path.Dir semantics.")
+pub fn dir(p: String) -> String
+    ensures !result.isEmpty()
+{
+    let idx = lastSlashIndex(p)
+    if idx < 0 {
+        return "."
+    }
+    return clean(p.slice(0..<(idx + 1)))
+}
+
+@doc("Returns the last element of p after stripping trailing slashes, matching Go path.Base semantics.")
+pub fn base(p: String) -> String
+    ensures !result.isEmpty()
+{
+    if p.isEmpty() {
+        return "."
+    }
+    let mut end = p.len()
+    while end > 0 && p.byteAt(end - 1) == 47 {
+        end -= 1
+    }
+    if end == 0 {
+        return "/"
+    }
+    let mut i = end - 1
+    while i >= 0 && p.byteAt(i) != 47 {
+        i -= 1
+    }
+    return p.slice((i + 1)..<end)
+}
+
+@doc("Returns the file name extension used by p (starting from the final '.' in the final slash-separated element), matching Go path.Ext semantics.")
+pub fn ext(p: String) -> String {
+    let n = p.len()
+    let mut i = n - 1
+    while i >= 0 && p.byteAt(i) != 47 {
+        if p.byteAt(i) == 46 {
+            return p.slice(i..<n)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+@doc("Returns the base filename of p with its final extension stripped when ext(base(p)) is non-empty and shorter than base(p); preserves '.', '..', '/', and leading-dot filenames like '.bashrc'.")
+pub fn stem(p: String) -> String
+    ensures !result.isEmpty()
+{
+    let b = base(p)
+    if b == "." || b == ".." || b == "/" {
+        return b
+    }
+    let e = ext(b)
+    if e.len() > 0 && e.len() < b.len() {
+        return b.slice(0..<(b.len() - e.len()))
+    }
+    return b
+}
+
+@doc("Reports whether normalizeSlashes(p) contains any '..' path traversal segment.")
+pub fn hasTraversal(p: String) -> Bool {
+    let norm = normalizeSlashes(p)
+    let segs = splitSegments(norm)
+    for seg in segs {
+        if seg == ".." {
+            return true
+        }
+    }
+    return false
+}

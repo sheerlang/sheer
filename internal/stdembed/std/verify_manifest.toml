@@ -3,8 +3,8 @@ spec_version = "0.0.3"
 
 [modules."std.collections"]
 file = "std/collections.sheer"
-verify_level = "no_obligations"
-rationale = "Reserved pure standard collections namespace placeholder with no declarations."
+verify_level = "l2_algo_checked"
+rationale = "Two-stack amortized O(1) Deque and iterative stable merge sort, binary search, dedup, and higher-order list algorithms verified via Z3 ContractsOnly plus Go slices oracle differential tests."
 
 [modules."std.encoding.base64"]
 file = "std/encoding/base64.sheer"
@@ -53,6 +53,11 @@ rationale = "Root effect Stdio is backed by closed Host ABI v1 runtime bindings.
 file = "std/os/net.sheer"
 verify_level = "l2_runtime_checked"
 rationale = "Root effect Net is backed by closed Host ABI v1 runtime bindings."
+
+[modules."std.path"]
+file = "std/path.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Pure lexical POSIX-style slash-normalized path utilities verified via Z3 ContractsOnly plus Go path oracle differential tests."
 
 [modules."std.random"]
 file = "std/random.sheer"
