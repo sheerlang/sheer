@@ -43,6 +43,11 @@ var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
 		TestFile:   "internal/codegen/m3a_json_diff_test.go",
 		OracleNote: "Go encoding/json oracle plus RFC 8259 / JSONTestSuite cross-backend differential suite covering strict JSON parsing, canonical stringify/stringifyPretty, and typed accessors.",
 	},
+	"std.encoding.toml": {
+		TestFile:   "internal/codegen/m3a_toml_diff_test.go",
+		OracleNote: "Strict TOML v1.0 subset and sheer.toml / verify_manifest.toml cross-backend differential suite covering structural table-path disambiguation, canonical stringify, and typed accessors.",
+		RFCMarkers: []string{"TOML v1.0", "sheer.toml"},
+	},
 	"std.encoding.utf8": {
 		TestFile:   "internal/codegen/m3a_encodings_diff_test.go",
 		OracleNote: "Go unicode/utf8 oracle cross-backend differential suite covering strict RFC 3629 UTF-8 scalar codecs and maximal-subpart lossy decoding.",

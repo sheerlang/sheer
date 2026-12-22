@@ -25,6 +25,11 @@ file = "std/encoding/json.sheer"
 verify_level = "l2_algo_checked"
 rationale = "Strict RFC 8259 JSON parser with duplicate-key and lone-surrogate rejection plus deterministic canonical serializer verified via Z3 ContractsOnly plus Go encoding/json and RFC 8259 / JSONTestSuite differential tests."
 
+[modules."std.encoding.toml"]
+file = "std/encoding/toml.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Strict TOML v1.0 subset parser with structural table-path disambiguation and deterministic canonical serializer verified via Z3 ContractsOnly plus TOML v1.0 and sheer.toml differential tests."
+
 [modules."std.encoding.utf8"]
 file = "std/encoding/utf8.sheer"
 verify_level = "l2_algo_checked"

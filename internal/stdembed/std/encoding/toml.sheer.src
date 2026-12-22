@@ -1,0 +1,1410 @@
+@doc("""
+Strict TOML v1.0 subset parser, deterministic canonical serializer, and typed value accessors.
+
+Supported TOML v1.0 features:
+- Top-level key-value pairs, standard table headers `[a]`, `[a.b]`, `["a.b"]`, and dotted keys.
+- Bare keys (`[A-Za-z0-9_-]+`) and single-line quoted keys (`"..."` and `'...'`).
+- Basic strings (`"..."`) with TOML v1.0 escapes (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`, `\UXXXXXXXX`).
+- Literal strings (`'...'`) with no escaping (horizontal tab `0x09` permitted; newlines and other control chars rejected).
+- Signed 64-bit integers with `_` separators and `0x` / `0o` / `0b` prefixes.
+- Finite IEEE-754 `Float64` values with `_` separators and scientific notation.
+- Booleans (`true`, `false`), multi-line arrays `[...]` with comments and optional trailing commas, single-line inline tables `{ ... }` without trailing commas, and `#` comments.
+
+Intentionally excluded (cleanly rejected with `Err`):
+- Multi-line basic (triple-double-quoted) and literal (triple-single-quoted) strings.
+- Array of tables (`[[...]]`).
+- TOML date/time literals and non-finite floats (`nan`, `inf`).
+""")
+module std.encoding.toml
+
+import std.collections.{sortString}
+import std.encoding.utf8.{encodeScalar}
+import std.text.conv.{formatFloat64, formatInt64, parseFloat64, parseInt64, parseInt64Radix}
+
+@doc("Maximum permitted nesting depth across tables, inline tables, arrays, and dotted keys.")
+pub const MAX_DEPTH: Int32 = 64
+
+@doc("A parsed or constructed value in Sheer's strict TOML v1.0 subset.")
+pub enum TomlValue {
+    Bool(Bool),
+    Int(Int64),
+    Float(Float64),
+    String(String),
+    Array(List<TomlValue>),
+    Table(Map<String, TomlValue>),
+}
+
+@doc("A parsed or constructed TOML document rooted at a top-level table.")
+pub struct TomlDoc {
+    pub root: Map<String, TomlValue>,
+}
+
+enum TableKind {
+    Root,
+    Implicit,
+    ExplicitHeader,
+    Dotted,
+}
+
+enum ParseEntry {
+    Val(TomlValue),
+    Tbl(TableNode),
+}
+
+struct TableNode {
+    kind: TableKind,
+    entries: Map<String, ParseEntry>,
+}
+
+struct ParseStringResult {
+    value: String,
+    next: Int32,
+}
+
+struct ParseKeyPathResult {
+    segments: List<String>,
+    next: Int32,
+}
+
+struct ParseValueResult {
+    value: TomlValue,
+    next: Int32,
+}
+
+fn isWs(b: Int32) -> Bool {
+    return b == 32 || b == 9
+}
+
+fn isDigit(b: Int32) -> Bool {
+    return b >= 48 && b <= 57
+}
+
+fn isBareKeyByte(b: Int32) -> Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
+}
+
+fn isBareKey(s: String) -> Bool {
+    let n = s.len()
+    if n == 0 {
+        return false
+    }
+    let mut i: Int32 = 0
+    while i < n {
+        if !isBareKeyByte(s.byteAt(i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn isDisallowedControl(b: Int32) -> Bool {
+    return (b >= 0 && b <= 8) || b == 11 || b == 12 || (b >= 14 && b <= 31) || b == 127
+}
+
+fn isBareValueDelim(b: Int32) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 35 || b == 44 || b == 93 || b == 125
+}
+
+fn hexVal(b: Int32) -> Int32 {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    return -1
+}
+
+fn hexDigitLower(d: Int32) -> Int32 {
+    if d < 10 {
+        return 48 + d
+    }
+    return 87 + d
+}
+
+fn radixDigitValid(b: Int32, radix: Int32) -> Bool {
+    if radix == 16 {
+        return hexVal(b) >= 0
+    }
+    if radix == 8 {
+        return b >= 48 && b <= 55
+    }
+    return b == 48 || b == 49
+}
+
+fn validateInputHygiene(s: String) -> Result<Unit, String> {
+    let n = s.len()
+    if n >= 3 && s.byteAt(0) == 239 && s.byteAt(1) == 187 && s.byteAt(2) == 191 {
+        return Err("UTF-8 BOM is not permitted in TOML")
+    }
+    let mut i: Int32 = 0
+    while i < n {
+        let b = s.byteAt(i)
+        if b == 13 {
+            if i + 1 >= n || s.byteAt(i + 1) != 10 {
+                return Err("bare CR is not permitted in TOML")
+            }
+        } else if isDisallowedControl(b) {
+            return Err("disallowed control character in TOML input")
+        }
+        i += 1
+    }
+    return Ok(())
+}
+
+fn skipWs(s: String, start: Int32) -> Int32 {
+    let n = s.len()
+    let mut i = start
+    while i < n && isWs(s.byteAt(i)) {
+        i += 1
+    }
+    return i
+}
+
+fn skipComment(s: String, start: Int32) -> Int32 {
+    let n = s.len()
+    let mut i = start
+    if i < n && s.byteAt(i) == 35 {
+        i += 1
+        while i < n && s.byteAt(i) != 10 && s.byteAt(i) != 13 {
+            i += 1
+        }
+    }
+    return i
+}
+
+fn skipBlankLinesAndComments(s: String, start: Int32) -> Int32 {
+    let n = s.len()
+    let mut i = start
+    let mut advanced = true
+    while advanced && i < n {
+        let prev = i
+        i = skipWs(s: s, start: i)
+        i = skipComment(s: s, start: i)
+        if i < n {
+            let b = s.byteAt(i)
+            if b == 10 {
+                i += 1
+            } else if b == 13 {
+                i += 2
+            }
+        }
+        if i == prev {
+            advanced = false
+        }
+    }
+    return i
+}
+
+fn skipLineEnd(s: String, start: Int32) -> Result<Int32, String> {
+    let n = s.len()
+    let mut i = skipWs(s: s, start: start)
+    i = skipComment(s: s, start: i)
+    if i >= n {
+        return Ok(i)
+    }
+    let b = s.byteAt(i)
+    if b == 10 {
+        return Ok(i + 1)
+    }
+    if b == 13 {
+        return Ok(i + 2)
+    }
+    return Err("unexpected trailing characters at end of TOML line")
+}
+
+fn parseHexScalar(s: String, start: Int32, count: Int32) -> Result<Int32, String> {
+    if s.len() - start < count {
+        return Err("truncated unicode escape in TOML string")
+    }
+    let mut acc: Int64 = 0
+    let mut k: Int32 = 0
+    while k < count {
+        let d = hexVal(s.byteAt(start + k))
+        if d < 0 {
+            return Err("invalid hex digit in TOML unicode escape")
+        }
+        acc = acc * 16 + Int64.fromInt32(d)
+        k += 1
+    }
+    if acc > 1114111 || (acc >= 55296 && acc <= 57343) {
+        return Err("invalid unicode scalar value in TOML escape")
+    }
+    return Ok(Int32.truncFrom(acc))
+}
+
+fn parseBasicString(s: String, start: Int32) -> Result<ParseStringResult, String> {
+    let n = s.len()
+    if start >= n || s.byteAt(start) != 34 {
+        return Err("expected '\"' at start of TOML basic string")
+    }
+    if n - start >= 3 && s.byteAt(start + 1) == 34 && s.byteAt(start + 2) == 34 {
+        return Err("multi-line basic strings are not supported in this TOML subset")
+    }
+    let mut i = start + 1
+    let mut out = Bytes.new()
+    while i < n {
+        let b = s.byteAt(i)
+        if b == 34 {
+            match String.fromUtf8(out) {
+                Ok(decoded) => {
+                    return Ok(ParseStringResult { value: decoded, next: i + 1 })
+                },
+                Err(_) => {
+                    return Err("invalid UTF-8 in TOML basic string")
+                },
+            }
+        }
+        if b == 10 || b == 13 {
+            return Err("unescaped newline in TOML basic string")
+        }
+        if isDisallowedControl(b) {
+            return Err("disallowed control character in TOML basic string")
+        }
+        if b == 92 {
+            i += 1
+            if i >= n {
+                return Err("unterminated escape sequence in TOML basic string")
+            }
+            let esc = s.byteAt(i)
+            if esc == 34 {
+                out.push(34)
+                i += 1
+            } else if esc == 92 {
+                out.push(92)
+                i += 1
+            } else if esc == 98 {
+                out.push(8)
+                i += 1
+            } else if esc == 102 {
+                out.push(12)
+                i += 1
+            } else if esc == 110 {
+                out.push(10)
+                i += 1
+            } else if esc == 114 {
+                out.push(13)
+                i += 1
+            } else if esc == 116 {
+                out.push(9)
+                i += 1
+            } else if esc == 117 {
+                i += 1
+                let cp = parseHexScalar(s: s, start: i, count: 4)?
+                let encoded = encodeScalar(cp)?
+                out.append(encoded)
+                i += 4
+            } else if esc == 85 {
+                i += 1
+                let cp = parseHexScalar(s: s, start: i, count: 8)?
+                let encoded = encodeScalar(cp)?
+                out.append(encoded)
+                i += 8
+            } else {
+                return Err("invalid escape sequence in TOML basic string")
+            }
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    return Err("unterminated TOML basic string")
+}
+
+fn parseLiteralString(s: String, start: Int32) -> Result<ParseStringResult, String> {
+    let n = s.len()
+    if start >= n || s.byteAt(start) != 39 {
+        return Err("expected '\\'' at start of TOML literal string")
+    }
+    if n - start >= 3 && s.byteAt(start + 1) == 39 && s.byteAt(start + 2) == 39 {
+        return Err("multi-line literal strings are not supported in this TOML subset")
+    }
+    let mut i = start + 1
+    while i < n {
+        let b = s.byteAt(i)
+        if b == 39 {
+            return Ok(ParseStringResult { value: s.slice((start + 1)..<i), next: i + 1 })
+        }
+        if b == 10 || b == 13 {
+            return Err("newline in TOML literal string")
+        }
+        if isDisallowedControl(b) {
+            return Err("disallowed control character in TOML literal string")
+        }
+        i += 1
+    }
+    return Err("unterminated TOML literal string")
+}
+
+fn parseSimpleKey(s: String, start: Int32) -> Result<ParseStringResult, String> {
+    let n = s.len()
+    if start >= n {
+        return Err("expected TOML key")
+    }
+    let b = s.byteAt(start)
+    if b == 34 {
+        return parseBasicString(s: s, start: start)
+    }
+    if b == 39 {
+        return parseLiteralString(s: s, start: start)
+    }
+    if !isBareKeyByte(b) {
+        return Err("invalid character at start of TOML key")
+    }
+    let mut i = start
+    while i < n && isBareKeyByte(s.byteAt(i)) {
+        i += 1
+    }
+    return Ok(ParseStringResult { value: s.slice(start..<i), next: i })
+}
+
+fn parseKeyPath(s: String, start: Int32) -> Result<ParseKeyPathResult, String> {
+    let n = s.len()
+    let mut segs: List<String> = List.new()
+    let first = parseSimpleKey(s: s, start: start)?
+    segs.push(first.value)
+    let mut i = first.next
+    let mut more = true
+    while more {
+        let afterWs = skipWs(s: s, start: i)
+        if afterWs < n && s.byteAt(afterWs) == 46 {
+            let nextStart = skipWs(s: s, start: afterWs + 1)
+            let segRes = parseSimpleKey(s: s, start: nextStart)?
+            segs.push(segRes.value)
+            if segs.len() > MAX_DEPTH + 1 {
+                return Err("TOML key path nesting depth exceeds maximum")
+            }
+            i = segRes.next
+        } else {
+            more = false
+        }
+    }
+    return Ok(ParseKeyPathResult { segments: segs, next: i })
+}
+
+fn parsePrefixedInt(tok: String, radix: Int32) -> Result<Int64, String> {
+    let n = tok.len()
+    if n <= 2 {
+        return Err("missing digits in prefixed TOML integer")
+    }
+    let mut clean = Bytes.new()
+    let mut i: Int32 = 2
+    let mut prevUnderscore = false
+    let mut digits: Int32 = 0
+    while i < n {
+        let b = tok.byteAt(i)
+        if b == 95 {
+            if digits == 0 || prevUnderscore {
+                return Err("invalid underscore in prefixed TOML integer")
+            }
+            prevUnderscore = true
+        } else if radixDigitValid(b: b, radix: radix) {
+            clean.push(b)
+            prevUnderscore = false
+            digits += 1
+        } else {
+            return Err("invalid digit in prefixed TOML integer")
+        }
+        i += 1
+    }
+    if digits == 0 || prevUnderscore {
+        return Err("invalid prefixed TOML integer")
+    }
+    let cleanStr = String.fromUtf8(clean)?
+    return parseInt64Radix(s: cleanStr, radix: radix)
+}
+
+fn parseDecimalInt(tok: String) -> Result<Int64, String> {
+    let n = tok.len()
+    if n == 0 {
+        return Err("empty TOML integer")
+    }
+    let mut clean = Bytes.new()
+    let mut i: Int32 = 0
+    let b0 = tok.byteAt(0)
+    if b0 == 43 || b0 == 45 {
+        clean.push(b0)
+        i = 1
+    }
+    if i >= n {
+        return Err("invalid TOML integer")
+    }
+    let first = tok.byteAt(i)
+    if first == 48 {
+        if i + 1 != n {
+            return Err("leading zero is not permitted in TOML decimal integer")
+        }
+        return Ok(0)
+    }
+    if first < 49 || first > 57 {
+        return Err("invalid TOML value")
+    }
+    clean.push(first)
+    i += 1
+    let mut prevUnderscore = false
+    while i < n {
+        let b = tok.byteAt(i)
+        if isDigit(b) {
+            clean.push(b)
+            prevUnderscore = false
+        } else if b == 95 {
+            if prevUnderscore {
+                return Err("consecutive underscores in TOML integer")
+            }
+            prevUnderscore = true
+        } else {
+            return Err("invalid character in TOML integer")
+        }
+        i += 1
+    }
+    if prevUnderscore {
+        return Err("trailing underscore in TOML integer")
+    }
+    let cleanStr = String.fromUtf8(clean)?
+    return parseInt64(cleanStr)
+}
+
+fn parseTomlFloat(tok: String) -> Result<Float64, String> {
+    let n = tok.len()
+    if n == 0 {
+        return Err("empty TOML float")
+    }
+    let mut clean = Bytes.new()
+    let mut i: Int32 = 0
+    let b0 = tok.byteAt(0)
+    if b0 == 43 || b0 == 45 {
+        clean.push(b0)
+        i = 1
+    }
+    if i >= n {
+        return Err("invalid TOML float")
+    }
+    let first = tok.byteAt(i)
+    if first == 48 {
+        clean.push(48)
+        i += 1
+    } else if first >= 49 && first <= 57 {
+        clean.push(first)
+        i += 1
+        let mut prevUnderscore = false
+        let mut inInt = true
+        while inInt && i < n {
+            let b = tok.byteAt(i)
+            if isDigit(b) {
+                clean.push(b)
+                prevUnderscore = false
+                i += 1
+            } else if b == 95 {
+                if prevUnderscore {
+                    return Err("consecutive underscores in TOML float")
+                }
+                prevUnderscore = true
+                i += 1
+            } else {
+                inInt = false
+            }
+        }
+        if prevUnderscore {
+            return Err("invalid underscore before decimal point or exponent in TOML float")
+        }
+    } else {
+        return Err("invalid TOML float")
+    }
+
+    let mut hasFrac = false
+    if i < n && tok.byteAt(i) == 46 {
+        hasFrac = true
+        clean.push(46)
+        i += 1
+        if i >= n || !isDigit(tok.byteAt(i)) {
+            return Err("invalid fraction in TOML float")
+        }
+        let mut prevUnderscore = false
+        let mut inFrac = true
+        while inFrac && i < n {
+            let b = tok.byteAt(i)
+            if isDigit(b) {
+                clean.push(b)
+                prevUnderscore = false
+                i += 1
+            } else if b == 95 {
+                if prevUnderscore {
+                    return Err("consecutive underscores in TOML float fraction")
+                }
+                prevUnderscore = true
+                i += 1
+            } else {
+                inFrac = false
+            }
+        }
+        if prevUnderscore {
+            return Err("trailing underscore in TOML float fraction")
+        }
+    }
+
+    let mut hasExp = false
+    if i < n && (tok.byteAt(i) == 101 || tok.byteAt(i) == 69) {
+        hasExp = true
+        clean.push(tok.byteAt(i))
+        i += 1
+        if i < n && (tok.byteAt(i) == 43 || tok.byteAt(i) == 45) {
+            clean.push(tok.byteAt(i))
+            i += 1
+        }
+        if i >= n || !isDigit(tok.byteAt(i)) {
+            return Err("invalid exponent in TOML float")
+        }
+        let mut prevUnderscore = false
+        while i < n {
+            let b = tok.byteAt(i)
+            if isDigit(b) {
+                clean.push(b)
+                prevUnderscore = false
+                i += 1
+            } else if b == 95 {
+                if prevUnderscore {
+                    return Err("consecutive underscores in TOML float exponent")
+                }
+                prevUnderscore = true
+                i += 1
+            } else {
+                return Err("invalid character in TOML float exponent")
+            }
+        }
+        if prevUnderscore {
+            return Err("trailing underscore in TOML float exponent")
+        }
+    }
+
+    if (!hasFrac && !hasExp) || i != n {
+        return Err("invalid TOML float")
+    }
+    let cleanStr = String.fromUtf8(clean)?
+    match parseFloat64(cleanStr) {
+        Ok(num) => {
+            if !num.isFinite() {
+                return Err("TOML float must be finite")
+            }
+            return Ok(num)
+        },
+        Err(_) => {
+            return Err("TOML float out of finite Float64 range")
+        },
+    }
+}
+
+fn parseBareValue(s: String, start: Int32) -> Result<ParseValueResult, String> {
+    let n = s.len()
+    let mut i = start
+    while i < n && !isBareValueDelim(s.byteAt(i)) {
+        i += 1
+    }
+    if i == start {
+        return Err("expected TOML value")
+    }
+    let tok = s.slice(start..<i)
+    if tok == "true" {
+        return Ok(ParseValueResult { value: TomlValue.Bool(true), next: i })
+    }
+    if tok == "false" {
+        return Ok(ParseValueResult { value: TomlValue.Bool(false), next: i })
+    }
+    let tLen = tok.len()
+    if tLen >= 2 && tok.byteAt(0) == 48 {
+        let p = tok.byteAt(1)
+        if p == 120 {
+            let v = parsePrefixedInt(tok: tok, radix: 16)?
+            return Ok(ParseValueResult { value: TomlValue.Int(v), next: i })
+        }
+        if p == 111 {
+            let v = parsePrefixedInt(tok: tok, radix: 8)?
+            return Ok(ParseValueResult { value: TomlValue.Int(v), next: i })
+        }
+        if p == 98 {
+            let v = parsePrefixedInt(tok: tok, radix: 2)?
+            return Ok(ParseValueResult { value: TomlValue.Int(v), next: i })
+        }
+    }
+    let mut looksFloat = false
+    let mut k: Int32 = 0
+    while k < tLen {
+        let ch = tok.byteAt(k)
+        if ch == 46 || ch == 101 || ch == 69 {
+            looksFloat = true
+        }
+        k += 1
+    }
+    if looksFloat {
+        let f = parseTomlFloat(tok)?
+        return Ok(ParseValueResult { value: TomlValue.Float(f), next: i })
+    }
+    let v = parseDecimalInt(tok)?
+    return Ok(ParseValueResult { value: TomlValue.Int(v), next: i })
+}
+
+fn tableNodeToMap(node: TableNode) -> Map<String, TomlValue> {
+    let mut out: Map<String, TomlValue> = Map.new()
+    for entry in node.entries {
+        match entry.value {
+            ParseEntry.Val(v) => {
+                out.insert(key: entry.key, value: v)
+            },
+            ParseEntry.Tbl(child) => {
+                out.insert(key: entry.key, value: TomlValue.Table(tableNodeToMap(child)))
+            },
+        }
+    }
+    return out
+}
+
+fn insertDottedKey(node: TableNode, keyPath: List<String>, kIdx: Int32, entry: ParseEntry) -> Result<TableNode, String> {
+    let seg = keyPath[kIdx]
+    let mut entries = node.entries
+    if kIdx == keyPath.len() - 1 {
+        if entries.containsKey(seg) {
+            return Err("duplicate key in TOML table")
+        }
+        entries.insert(key: seg, value: entry)
+        return Ok(TableNode { kind: node.kind, entries: entries })
+    }
+    match entries.get(seg) {
+        None => {
+            let child = TableNode { kind: TableKind.Dotted, entries: Map.new() }
+            let updated = insertDottedKey(
+                node: child,
+                keyPath: keyPath,
+                kIdx: kIdx + 1,
+                entry: entry,
+            )?
+            entries.insert(key: seg, value: ParseEntry.Tbl(updated))
+            return Ok(TableNode { kind: node.kind, entries: entries })
+        },
+        Some(ParseEntry.Tbl(child)) => {
+            match child.kind {
+                TableKind.Dotted | TableKind.Implicit => {
+                    let nextChild = TableNode { kind: TableKind.Dotted, entries: child.entries }
+                    let updated = insertDottedKey(
+                        node: nextChild,
+                        keyPath: keyPath,
+                        kIdx: kIdx + 1,
+                        entry: entry,
+                    )?
+                    entries.insert(key: seg, value: ParseEntry.Tbl(updated))
+                    return Ok(TableNode { kind: node.kind, entries: entries })
+                },
+                TableKind.ExplicitHeader => {
+                    return Err("cannot extend explicitly defined table via dotted key")
+                },
+                TableKind.Root => {
+                    return Err("invalid root table state")
+                },
+            }
+        },
+        Some(ParseEntry.Val(_)) => {
+            return Err("cannot traverse non-table or inline table value with dotted key")
+        },
+    }
+}
+
+fn openHeaderTable(node: TableNode, path: List<String>, idx: Int32) -> Result<TableNode, String> {
+    let seg = path[idx]
+    let mut entries = node.entries
+    if idx == path.len() - 1 {
+        match entries.get(seg) {
+            None => {
+                let child = TableNode { kind: TableKind.ExplicitHeader, entries: Map.new() }
+                entries.insert(key: seg, value: ParseEntry.Tbl(child))
+                return Ok(TableNode { kind: node.kind, entries: entries })
+            },
+            Some(ParseEntry.Tbl(child)) => {
+                match child.kind {
+                    TableKind.Implicit => {
+                        let promoted = TableNode {
+                            kind: TableKind.ExplicitHeader,
+                            entries: child.entries,
+                        }
+                        entries.insert(key: seg, value: ParseEntry.Tbl(promoted))
+                        return Ok(TableNode { kind: node.kind, entries: entries })
+                    },
+                    TableKind.ExplicitHeader => {
+                        return Err("duplicate TOML table header")
+                    },
+                    TableKind.Dotted => {
+                        return Err("cannot redefine table created by dotted key")
+                    },
+                    TableKind.Root => {
+                        return Err("invalid root table state")
+                    },
+                }
+            },
+            Some(ParseEntry.Val(_)) => {
+                return Err("cannot overwrite existing value or inline table with table header")
+            },
+        }
+    }
+    match entries.get(seg) {
+        None => {
+            let child = TableNode { kind: TableKind.Implicit, entries: Map.new() }
+            let updated = openHeaderTable(node: child, path: path, idx: idx + 1)?
+            entries.insert(key: seg, value: ParseEntry.Tbl(updated))
+            return Ok(TableNode { kind: node.kind, entries: entries })
+        },
+        Some(ParseEntry.Tbl(child)) => {
+            let updated = openHeaderTable(node: child, path: path, idx: idx + 1)?
+            entries.insert(key: seg, value: ParseEntry.Tbl(updated))
+            return Ok(TableNode { kind: node.kind, entries: entries })
+        },
+        Some(ParseEntry.Val(_)) => {
+            return Err("cannot define sub-table under non-table or inline table value")
+        },
+    }
+}
+
+fn insertAtTablePath(node: TableNode, tablePath: List<String>, tIdx: Int32, keyPath: List<String>, entry: ParseEntry) -> Result<TableNode, String> {
+    if tIdx >= tablePath.len() {
+        return insertDottedKey(
+            node: node,
+            keyPath: keyPath,
+            kIdx: 0,
+            entry: entry,
+        )
+    }
+    let seg = tablePath[tIdx]
+    let mut entries = node.entries
+    match entries.get(seg) {
+        Some(ParseEntry.Tbl(child)) => {
+            let updated = insertAtTablePath(
+                node: child,
+                tablePath: tablePath,
+                tIdx: tIdx + 1,
+                keyPath: keyPath,
+                entry: entry,
+            )?
+            entries.insert(key: seg, value: ParseEntry.Tbl(updated))
+            return Ok(TableNode { kind: node.kind, entries: entries })
+        },
+        _ => {
+            return Err("internal TOML table path lookup error")
+        },
+    }
+}
+
+fn parseArray(s: String, start: Int32, depth: Int32) -> Result<ParseValueResult, String> {
+    let nextDepth = depth + 1
+    if nextDepth > MAX_DEPTH {
+        return Err("TOML nesting depth exceeds maximum")
+    }
+    let n = s.len()
+    let mut i = skipBlankLinesAndComments(s: s, start: start + 1)
+    let mut items: List<TomlValue> = List.new()
+    if i < n && s.byteAt(i) == 93 {
+        return Ok(ParseValueResult { value: TomlValue.Array(items), next: i + 1 })
+    }
+    let mut done = false
+    while !done {
+        if i >= n {
+            return Err("unterminated TOML array")
+        }
+        let elem = parseValue(s: s, start: i, depth: nextDepth)?
+        items.push(elem.value)
+        i = skipBlankLinesAndComments(s: s, start: elem.next)
+        if i >= n {
+            return Err("unterminated TOML array")
+        }
+        let sep = s.byteAt(i)
+        if sep == 44 {
+            i = skipBlankLinesAndComments(s: s, start: i + 1)
+            if i < n && s.byteAt(i) == 93 {
+                i += 1
+                done = true
+            }
+        } else if sep == 93 {
+            i += 1
+            done = true
+        } else {
+            return Err("expected ',' or ']' in TOML array")
+        }
+    }
+    return Ok(ParseValueResult { value: TomlValue.Array(items), next: i })
+}
+
+fn parseInlineTable(s: String, start: Int32, depth: Int32) -> Result<ParseValueResult, String> {
+    let nextDepth = depth + 1
+    if nextDepth > MAX_DEPTH {
+        return Err("TOML nesting depth exceeds maximum")
+    }
+    let n = s.len()
+    let mut i = skipWs(s: s, start: start + 1)
+    if i < n && s.byteAt(i) == 125 {
+        return Ok(ParseValueResult { value: TomlValue.Table(Map.new()), next: i + 1 })
+    }
+    let mut tbl = TableNode { kind: TableKind.Root, entries: Map.new() }
+    let mut done = false
+    while !done {
+        if i >= n {
+            return Err("unterminated TOML inline table")
+        }
+        let keyRes = parseKeyPath(s: s, start: i)?
+        let valDepth = nextDepth + (keyRes.segments.len() - 1)
+        if valDepth > MAX_DEPTH {
+            return Err("TOML nesting depth exceeds maximum")
+        }
+        i = skipWs(s: s, start: keyRes.next)
+        if i >= n || s.byteAt(i) != 61 {
+            return Err("expected '=' after key in TOML inline table")
+        }
+        i = skipWs(s: s, start: i + 1)
+        let valRes = parseValue(s: s, start: i, depth: valDepth)?
+        tbl = insertDottedKey(
+            node: tbl,
+            keyPath: keyRes.segments,
+            kIdx: 0,
+            entry: ParseEntry.Val(valRes.value),
+        )?
+        i = skipWs(s: s, start: valRes.next)
+        if i >= n {
+            return Err("unterminated TOML inline table")
+        }
+        let sep = s.byteAt(i)
+        if sep == 44 {
+            i = skipWs(s: s, start: i + 1)
+            if i >= n || s.byteAt(i) == 125 {
+                return Err("trailing comma is not permitted in TOML inline table")
+            }
+        } else if sep == 125 {
+            i += 1
+            done = true
+        } else {
+            return Err("expected ',' or '}' in TOML inline table")
+        }
+    }
+    return Ok(ParseValueResult { value: TomlValue.Table(tableNodeToMap(tbl)), next: i })
+}
+
+fn parseValue(s: String, start: Int32, depth: Int32) -> Result<ParseValueResult, String> {
+    let n = s.len()
+    if start >= n {
+        return Err("unexpected end of TOML input while parsing value")
+    }
+    let b = s.byteAt(start)
+    if b == 34 {
+        let strRes = parseBasicString(s: s, start: start)?
+        return Ok(ParseValueResult { value: TomlValue.String(strRes.value), next: strRes.next })
+    }
+    if b == 39 {
+        let strRes = parseLiteralString(s: s, start: start)?
+        return Ok(ParseValueResult { value: TomlValue.String(strRes.value), next: strRes.next })
+    }
+    if b == 91 {
+        return parseArray(s: s, start: start, depth: depth)
+    }
+    if b == 123 {
+        return parseInlineTable(s: s, start: start, depth: depth)
+    }
+    return parseBareValue(s: s, start: start)
+}
+
+@doc("Parses a TOML document in Sheer's strict TOML v1.0 subset into a TomlDoc.")
+pub fn parse(input: String) -> Result<TomlDoc, String>
+    ensures input.len() == 0 implies result.isOk()
+{
+    validateInputHygiene(input)?
+    let n = input.len()
+    let mut root = TableNode { kind: TableKind.Root, entries: Map.new() }
+    let mut currentTable: List<String> = List.new()
+    let mut i = skipBlankLinesAndComments(s: input, start: 0)
+    while i < n {
+        let b = input.byteAt(i)
+        if b == 91 {
+            if i + 1 < n && input.byteAt(i + 1) == 91 {
+                return Err("array of tables [[...]] is not supported in this TOML subset")
+            }
+            let headerStart = skipWs(s: input, start: i + 1)
+            let pathRes = parseKeyPath(s: input, start: headerStart)?
+            if pathRes.segments.len() > MAX_DEPTH {
+                return Err("TOML table header nesting depth exceeds maximum")
+            }
+            let afterPath = skipWs(s: input, start: pathRes.next)
+            if afterPath >= n || input.byteAt(afterPath) != 93 {
+                return Err("expected ']' to close TOML table header")
+            }
+            root = openHeaderTable(node: root, path: pathRes.segments, idx: 0)?
+            currentTable = pathRes.segments
+            i = skipLineEnd(s: input, start: afterPath + 1)?
+        } else {
+            let keyRes = parseKeyPath(s: input, start: i)?
+            let valDepth = currentTable.len() + (keyRes.segments.len() - 1)
+            if valDepth > MAX_DEPTH {
+                return Err("TOML nesting depth exceeds maximum")
+            }
+            let afterKey = skipWs(s: input, start: keyRes.next)
+            if afterKey >= n || input.byteAt(afterKey) != 61 {
+                return Err("expected '=' after TOML key")
+            }
+            let valStart = skipWs(s: input, start: afterKey + 1)
+            let valRes = parseValue(s: input, start: valStart, depth: valDepth)?
+            root = insertAtTablePath(
+                node: root,
+                tablePath: currentTable,
+                tIdx: 0,
+                keyPath: keyRes.segments,
+                entry: ParseEntry.Val(valRes.value),
+            )?
+            i = skipLineEnd(s: input, start: valRes.next)?
+        }
+        i = skipBlankLinesAndComments(s: input, start: i)
+    }
+    return Ok(TomlDoc { root: tableNodeToMap(root) })
+}
+
+fn writeTomlBasicString(mut out: Bytes, s: String) -> Unit {
+    out.push(34)
+    let n = s.len()
+    let mut i: Int32 = 0
+    while i < n {
+        let b = s.byteAt(i)
+        if b == 34 {
+            out.push(92)
+            out.push(34)
+        } else if b == 92 {
+            out.push(92)
+            out.push(92)
+        } else if b == 8 {
+            out.push(92)
+            out.push(98)
+        } else if b == 12 {
+            out.push(92)
+            out.push(102)
+        } else if b == 10 {
+            out.push(92)
+            out.push(110)
+        } else if b == 13 {
+            out.push(92)
+            out.push(114)
+        } else if b == 9 {
+            out.push(92)
+            out.push(116)
+        } else if (b >= 0 && b < 32) || b == 127 {
+            out.push(92)
+            out.push(117)
+            out.push(48)
+            out.push(48)
+            out.push(hexDigitLower(b / 16))
+            out.push(hexDigitLower(b % 16))
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push(34)
+}
+
+fn writeTomlKeySegment(mut out: Bytes, seg: String) -> Unit {
+    if isBareKey(seg) {
+        out.append(seg.toBytes())
+    } else {
+        writeTomlBasicString(out: mut out, s: seg)
+    }
+}
+
+fn writeTomlKeyPath(mut out: Bytes, path: List<String>) -> Unit {
+    let n = path.len()
+    let mut i: Int32 = 0
+    while i < n {
+        if i > 0 {
+            out.push(46)
+        }
+        writeTomlKeySegment(out: mut out, seg: path[i])
+        i += 1
+    }
+}
+
+fn writeTomlInlineValue(mut out: Bytes, val: TomlValue, depth: Int32) -> Result<Unit, String> {
+    match val {
+        TomlValue.Bool(b) => {
+            if b {
+                out.append("true".toBytes())
+            } else {
+                out.append("false".toBytes())
+            }
+            return Ok(())
+        },
+        TomlValue.Int(v) => {
+            out.append(formatInt64(v).toBytes())
+            return Ok(())
+        },
+        TomlValue.Float(f) => {
+            if !f.isFinite() {
+                return Err("cannot serialize non-finite Float64 to TOML")
+            }
+            out.append(formatFloat64(f).toBytes())
+            return Ok(())
+        },
+        TomlValue.String(s) => {
+            writeTomlBasicString(out: mut out, s: s)
+            return Ok(())
+        },
+        TomlValue.Array(items) => {
+            let nextDepth = depth + 1
+            if nextDepth > MAX_DEPTH {
+                return Err("TOML nesting depth exceeds maximum")
+            }
+            out.push(91)
+            let count = items.len()
+            let mut i: Int32 = 0
+            while i < count {
+                if i > 0 {
+                    out.push(44)
+                    out.push(32)
+                }
+                writeTomlInlineValue(out: mut out, val: items[i], depth: nextDepth)?
+                i += 1
+            }
+            out.push(93)
+            return Ok(())
+        },
+        TomlValue.Table(m) => {
+            let nextDepth = depth + 1
+            if nextDepth > MAX_DEPTH {
+                return Err("TOML nesting depth exceeds maximum")
+            }
+            if m.isEmpty() {
+                out.push(123)
+                out.push(125)
+                return Ok(())
+            }
+            out.push(123)
+            out.push(32)
+            let keys = sortString(m.keys())
+            let count = keys.len()
+            let mut i: Int32 = 0
+            while i < count {
+                if i > 0 {
+                    out.push(44)
+                    out.push(32)
+                }
+                let k = keys[i]
+                writeTomlKeySegment(out: mut out, seg: k)
+                out.push(32)
+                out.push(61)
+                out.push(32)
+                match m.get(k) {
+                    Some(v) => {
+                        writeTomlInlineValue(out: mut out, val: v, depth: nextDepth)?
+                    },
+                    None => {
+                        assert false
+                    },
+                }
+                i += 1
+            }
+            out.push(32)
+            out.push(125)
+            return Ok(())
+        },
+    }
+}
+
+fn isTableValue(val: TomlValue) -> Bool {
+    match val {
+        TomlValue.Table(_) => {
+            return true
+        },
+        _ => {
+            return false
+        },
+    }
+}
+
+fn writeTomlTableSection(mut out: Bytes, path: List<String>, tbl: Map<String, TomlValue>, depth: Int32) -> Result<Unit, String> {
+    if depth > MAX_DEPTH {
+        return Err("TOML nesting depth exceeds maximum")
+    }
+    let keys = sortString(tbl.keys())
+    let mut nonTableKeys: List<String> = List.new()
+    let mut tableKeys: List<String> = List.new()
+    let count = keys.len()
+    let mut i: Int32 = 0
+    while i < count {
+        let k = keys[i]
+        match tbl.get(k) {
+            Some(v) => {
+                if isTableValue(v) {
+                    tableKeys.push(k)
+                } else {
+                    nonTableKeys.push(k)
+                }
+            },
+            None => {
+                assert false
+            },
+        }
+        i += 1
+    }
+
+    if !nonTableKeys.isEmpty() || tableKeys.isEmpty() {
+        if !out.isEmpty() {
+            out.push(10)
+        }
+        out.push(91)
+        writeTomlKeyPath(out: mut out, path: path)
+        out.push(93)
+        out.push(10)
+        let ntLen = nonTableKeys.len()
+        let mut j: Int32 = 0
+        while j < ntLen {
+            let k = nonTableKeys[j]
+            writeTomlKeySegment(out: mut out, seg: k)
+            out.push(32)
+            out.push(61)
+            out.push(32)
+            match tbl.get(k) {
+                Some(v) => {
+                    writeTomlInlineValue(out: mut out, val: v, depth: depth)?
+                },
+                None => {
+                    assert false
+                },
+            }
+            out.push(10)
+            j += 1
+        }
+    }
+
+    let tLen = tableKeys.len()
+    let mut t: Int32 = 0
+    while t < tLen {
+        let k = tableKeys[t]
+        let mut childPath = path
+        childPath.push(k)
+        match tbl.get(k) {
+            Some(TomlValue.Table(childMap)) => {
+                writeTomlTableSection(
+                    out: mut out,
+                    path: childPath,
+                    tbl: childMap,
+                    depth: depth + 1,
+                )?
+            },
+            _ => {
+                assert false
+            },
+        }
+        t += 1
+    }
+    return Ok(())
+}
+
+@doc("Serializes a TomlDoc into canonical deterministic TOML with lexicographically sorted keys and table sections.")
+pub fn stringify(doc: TomlDoc) -> Result<String, String>
+    ensures doc.root.isEmpty() implies result == Ok("")
+{
+    if doc.root.isEmpty() {
+        return Ok("")
+    }
+    let mut out = Bytes.new()
+    let keys = sortString(doc.root.keys())
+    let mut nonTableKeys: List<String> = List.new()
+    let mut tableKeys: List<String> = List.new()
+    let count = keys.len()
+    let mut i: Int32 = 0
+    while i < count {
+        let k = keys[i]
+        match doc.root.get(k) {
+            Some(v) => {
+                if isTableValue(v) {
+                    tableKeys.push(k)
+                } else {
+                    nonTableKeys.push(k)
+                }
+            },
+            None => {
+                assert false
+            },
+        }
+        i += 1
+    }
+
+    let ntLen = nonTableKeys.len()
+    let mut j: Int32 = 0
+    while j < ntLen {
+        let k = nonTableKeys[j]
+        writeTomlKeySegment(out: mut out, seg: k)
+        out.push(32)
+        out.push(61)
+        out.push(32)
+        match doc.root.get(k) {
+            Some(v) => {
+                writeTomlInlineValue(out: mut out, val: v, depth: 0)?
+            },
+            None => {
+                assert false
+            },
+        }
+        out.push(10)
+        j += 1
+    }
+
+    let tLen = tableKeys.len()
+    let mut t: Int32 = 0
+    while t < tLen {
+        let k = tableKeys[t]
+        match doc.root.get(k) {
+            Some(TomlValue.Table(childMap)) => {
+                writeTomlTableSection(
+                    out: mut out,
+                    path: [k],
+                    tbl: childMap,
+                    depth: 1,
+                )?
+            },
+            _ => {
+                assert false
+            },
+        }
+        t += 1
+    }
+    return String.fromUtf8(out)
+}
+
+@doc("Looks up a value by an exact sequence of key segments starting from doc.root, distinguishing [\"a.b\"] from [a.b].")
+pub fn get(doc: TomlDoc, path: List<String>) -> Option<TomlValue> {
+    let n = path.len()
+    if n == 0 {
+        return None
+    }
+    let mut cur = TomlValue.Table(doc.root)
+    let mut i: Int32 = 0
+    while i < n {
+        match cur {
+            TomlValue.Table(m) => {
+                match m.get(path[i]) {
+                    Some(nextVal) => {
+                        cur = nextVal
+                    },
+                    None => {
+                        return None
+                    },
+                }
+            },
+            _ => {
+                return None
+            },
+        }
+        i += 1
+    }
+    return Some(cur)
+}
+
+@doc("Looks up key in val if val is TomlValue.Table, otherwise returns None.")
+pub fn getField(val: TomlValue, key: String) -> Option<TomlValue> {
+    match val {
+        TomlValue.Table(m) => {
+            return m.get(key)
+        },
+        _ => {
+            return None
+        },
+    }
+}
+
+@doc("Extracts the Bool payload if val is TomlValue.Bool, otherwise returns None.")
+pub fn asBool(val: TomlValue) -> Option<Bool>
+    ensures match val {
+        TomlValue.Bool(b) => result == Some(b),
+        _ => result == None,
+    }
+{
+    match val {
+        TomlValue.Bool(b) => {
+            return Some(b)
+        },
+        _ => {
+            return None
+        },
+    }
+}
+
+@doc("Extracts the Int64 payload if val is TomlValue.Int, otherwise returns None.")
+pub fn asInt(val: TomlValue) -> Option<Int64>
+    ensures match val {
+        TomlValue.Int(v) => result == Some(v),
+        _ => result == None,
+    }
+{
+    match val {
+        TomlValue.Int(v) => {
+            return Some(v)
+        },
+        _ => {
+            return None
+        },
+    }
+}
+
+@doc("Extracts the Float64 payload if val is TomlValue.Float, otherwise returns None.")
+pub fn asFloat(val: TomlValue) -> Option<Float64> {
+    match val {
+        TomlValue.Float(f) => {
+            return Some(f)
+        },
+        _ => {
+            return None
+        },
+    }
+}
+
+@doc("Extracts the String payload if val is TomlValue.String, otherwise returns None.")
+pub fn asString(val: TomlValue) -> Option<String>
+    ensures match val {
+        TomlValue.String(s) => result == Some(s),
+        _ => result == None,
+    }
+{
+    match val {
+        TomlValue.String(s) => {
+            return Some(s)
+        },
+        _ => {
+            return None
+        },
+    }
+}
+
+@doc("Extracts the element list if val is TomlValue.Array, otherwise returns None.")
+pub fn asArray(val: TomlValue) -> Option<List<TomlValue>>
+    ensures match val {
+        TomlValue.Array(_) => result.isSome(),
+        _ => result.isNone(),
+    }
+{
+    match val {
+        TomlValue.Array(xs) => {
+            return Some(xs)
+        },
+        _ => {
+            return None
+        },
+    }
+}
+
+@doc("Extracts the key-value map if val is TomlValue.Table, otherwise returns None.")
+pub fn asTable(val: TomlValue) -> Option<Map<String, TomlValue>>
+    ensures match val {
+        TomlValue.Table(_) => result.isSome(),
+        _ => result.isNone(),
+    }
+{
+    match val {
+        TomlValue.Table(m) => {
+            return Some(m)
+        },
+        _ => {
+            return None
+        },
+    }
+}
