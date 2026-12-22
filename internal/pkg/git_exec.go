@@ -3,6 +3,7 @@ package pkg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -52,11 +53,25 @@ func isAllowedGitEnvKey(upperKey string) bool {
 	}
 }
 
+func isAllowedProxyEnvKey(upperKey string) bool {
+	switch upperKey {
+	case "HTTP_PROXY",
+		"HTTPS_PROXY",
+		"NO_PROXY",
+		"ALL_PROXY":
+		return true
+	default:
+		return false
+	}
+}
+
 // CleanGitEnv strips ALL inherited GIT_* variables (case-insensitively) and
-// retains only the safe OS allowlist, then sets deterministic non-interactive
-// Git configuration and GIT_ALLOW_PROTOCOL.
+// retains only the safe OS allowlist (plus standard proxy variables when online
+// protocols are enabled), then sets deterministic non-interactive Git
+// configuration and GIT_ALLOW_PROTOCOL.
 func CleanGitEnv(allowProtocol string) []string {
 	raw := os.Environ()
+	allowProxy := allowProtocol != ""
 	env := make([]string, 0, len(raw)+8)
 	for _, entry := range raw {
 		eq := strings.IndexByte(entry, '=')
@@ -67,7 +82,7 @@ func CleanGitEnv(allowProtocol string) []string {
 		if strings.HasPrefix(upperKey, "GIT_") {
 			continue
 		}
-		if isAllowedGitEnvKey(upperKey) {
+		if isAllowedGitEnvKey(upperKey) || (allowProxy && isAllowedProxyEnvKey(upperKey)) {
 			env = append(env, entry)
 		}
 	}
@@ -266,6 +281,22 @@ func newHardenedGitCmd(ctx context.Context, opts GitCmdOptions, args ...string) 
 	return cmd, nil
 }
 
+var errLimitedBufferOverflow = errors.New("output exceeds maximum size limit")
+
+type limitedBuffer struct {
+	buf      bytes.Buffer
+	limit    int64
+	overflow bool
+}
+
+func (lb *limitedBuffer) Write(p []byte) (int, error) {
+	if int64(lb.buf.Len())+int64(len(p)) > lb.limit {
+		lb.overflow = true
+		return 0, errLimitedBufferOverflow
+	}
+	return lb.buf.Write(p)
+}
+
 func runGitCommand(ctx context.Context, opts GitCmdOptions, args ...string) ([]byte, error) {
 	cmd, err := newHardenedGitCmd(ctx, opts, args...)
 	if err != nil {
@@ -282,6 +313,29 @@ func runGitCommand(ctx context.Context, opts GitCmdOptions, args ...string) ([]b
 		return nil, WrapError(CodePkgGit, opts.WorkDir, "git command failed", err)
 	}
 	return stdoutBuf.Bytes(), nil
+}
+
+func runGitCommandLimited(ctx context.Context, opts GitCmdOptions, maxStdoutBytes int64, args ...string) ([]byte, error) {
+	cmd, err := newHardenedGitCmd(ctx, opts, args...)
+	if err != nil {
+		return nil, err
+	}
+	stdoutBuf := &limitedBuffer{limit: maxStdoutBytes}
+	var stderrBuf bytes.Buffer
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Run(); err != nil {
+		if stdoutBuf.overflow {
+			return nil, NewError(CodePkgLimit, opts.WorkDir,
+				fmt.Sprintf("git command stdout exceeds maximum cap (%d bytes)", maxStdoutBytes))
+		}
+		msg := strings.TrimSpace(stderrBuf.String())
+		if msg != "" {
+			return nil, WrapError(CodePkgGit, opts.WorkDir, fmt.Sprintf("git command failed: %s", msg), err)
+		}
+		return nil, WrapError(CodePkgGit, opts.WorkDir, "git command failed", err)
+	}
+	return stdoutBuf.buf.Bytes(), nil
 }
 
 // ParseLsRemoteTagOutput parses `git ls-remote` output using exact refname

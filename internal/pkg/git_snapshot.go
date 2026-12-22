@@ -121,18 +121,25 @@ func ParseLsTreeZ(data []byte) ([]GitTreeEntry, error) {
 	return entries, nil
 }
 
+// MaxGitLsTreeBytes caps raw `git ls-tree -r -z` stdout buffering to prevent
+// memory exhaustion on repositories containing millions of non-Sheer entries.
+const MaxGitLsTreeBytes = 64 * 1024 * 1024
+
 // ReadGitTreeEntries reads all tree entries for commitOID in repoDir using
-// `--no-replace-objects ls-tree -r -z --full-tree`.
+// `--no-replace-objects ls-tree -r -z --full-tree` with a bounded stdout cap.
 func ReadGitTreeEntries(ctx context.Context, repoDir, commitOID, hooksDir string) ([]GitTreeEntry, error) {
 	if err := ValidateGitRev(commitOID); err != nil {
 		return nil, err
 	}
-	out, err := runGitCommand(ctx, GitCmdOptions{
+	out, err := runGitCommandLimited(ctx, GitCmdOptions{
 		WorkDir:  repoDir,
 		HooksDir: hooksDir,
 		Online:   false,
-	}, "ls-tree", "-r", "-z", "--full-tree", commitOID)
+	}, MaxGitLsTreeBytes, "ls-tree", "-r", "-z", "--full-tree", commitOID)
 	if err != nil {
+		if ErrorCode(err) == CodePkgLimit {
+			return nil, err
+		}
 		return nil, WrapError(CodePkgGit, repoDir, fmt.Sprintf("git ls-tree failed for %s", commitOID), err)
 	}
 	return ParseLsTreeZ(out)
@@ -404,14 +411,32 @@ func ReadGitPackageFilesFromEntries(
 		return ""
 	}
 
-	// Pass 2: Validate all non-nested entries before extracting any blobs.
+	// Pass 2: Validate all non-nested entries (including every directory prefix
+	// for cross-OS case-collision parity with ReadLocalPackageFiles) before
+	// extracting any blobs.
 	var allRelPaths []string
+	seenExactPaths := make(map[string]bool)
+	recordRelPathAndDirs := func(p string) {
+		if !seenExactPaths[p] {
+			seenExactPaths[p] = true
+			allRelPaths = append(allRelPaths, p)
+		}
+		for idx := strings.LastIndexByte(p, '/'); idx > 0; idx = strings.LastIndexByte(p[:idx], '/') {
+			dir := p[:idx]
+			if !seenExactPaths[dir] {
+				seenExactPaths[dir] = true
+				allRelPaths = append(allRelPaths, dir)
+			}
+		}
+	}
+
 	var selected []SelectedGitBlob
 	hasManifest := false
 	nestedHasSheer := make(map[string]bool)
 
 	for _, item := range scoped {
 		if owner := matchNestedOwner(item.relPath); owner != "" {
+			recordRelPathAndDirs(owner)
 			if strings.HasSuffix(item.relPath, ".sheer") && (item.entry.Mode == "100644" || item.entry.Mode == "100755") {
 				nestedHasSheer[owner] = true
 			}
@@ -436,7 +461,7 @@ func ReadGitPackageFilesFromEntries(
 		if err := ValidatePackageRelPath(rel); err != nil {
 			return nil, err
 		}
-		allRelPaths = append(allRelPaths, rel)
+		recordRelPathAndDirs(rel)
 
 		if rel == "sheer.toml" {
 			hasManifest = true

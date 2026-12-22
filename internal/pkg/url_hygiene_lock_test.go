@@ -390,3 +390,65 @@ func TestAcquireFileLockExclusive(t *testing.T) {
 		t.Fatalf("expected lock file to exist: %v", err)
 	}
 }
+
+func TestP1A_GitSnapshotDirectoryCaseCollisionAndProxyEnv(t *testing.T) {
+	t.Run("directory case collision in git snapshot rejected across all OSes", func(t *testing.T) {
+		entries := []GitTreeEntry{
+			{Mode: "100644", ObjType: "blob", OID: strings.Repeat("1", 40), RawPath: "sheer.toml"},
+			{Mode: "100644", ObjType: "blob", OID: strings.Repeat("2", 40), RawPath: "Foo/a.sheer"},
+			{Mode: "100644", ObjType: "blob", OID: strings.Repeat("3", 40), RawPath: "foo/b.sheer"},
+		}
+		_, err := ReadGitPackageFilesFromEntries(context.Background(), t.TempDir(), entries, "", true, "")
+		if err == nil {
+			t.Fatalf("expected SHR-PKG-UNSAFE-FILE for Foo/a.sheer + foo/b.sheer directory case collision")
+		}
+		if ErrorCode(err) != CodePkgUnsafeFile {
+			t.Fatalf("expected %s, got %s (%v)", CodePkgUnsafeFile, ErrorCode(err), err)
+		}
+	})
+
+	t.Run("nested package directory vs root directory case collision rejected", func(t *testing.T) {
+		entries := []GitTreeEntry{
+			{Mode: "100644", ObjType: "blob", OID: strings.Repeat("1", 40), RawPath: "sheer.toml"},
+			{Mode: "100644", ObjType: "blob", OID: strings.Repeat("2", 40), RawPath: "Foo/sheer.toml"},
+			{Mode: "100644", ObjType: "blob", OID: strings.Repeat("3", 40), RawPath: "Foo/sub.sheer"},
+			{Mode: "100644", ObjType: "blob", OID: strings.Repeat("4", 40), RawPath: "foo/b.sheer"},
+		}
+		_, err := ReadGitPackageFilesFromEntries(context.Background(), t.TempDir(), entries, "", false, "")
+		if err == nil {
+			t.Fatalf("expected SHR-PKG-UNSAFE-FILE for nested dir Foo vs root dir foo collision")
+		}
+		if ErrorCode(err) != CodePkgUnsafeFile {
+			t.Fatalf("expected %s, got %s (%v)", CodePkgUnsafeFile, ErrorCode(err), err)
+		}
+	})
+
+	t.Run("CleanGitEnv preserves proxy vars online and strips them offline", func(t *testing.T) {
+		t.Setenv("HTTPS_PROXY", "http://proxy.internal:8080")
+		t.Setenv("NO_PROXY", "localhost,127.0.0.1")
+
+		onlineEnv := CleanGitEnv("https:ssh")
+		onlineMap := make(map[string]string, len(onlineEnv))
+		for _, kv := range onlineEnv {
+			if eq := strings.IndexByte(kv, '='); eq > 0 {
+				onlineMap[strings.ToUpper(kv[:eq])] = kv[eq+1:]
+			}
+		}
+		if onlineMap["HTTPS_PROXY"] != "http://proxy.internal:8080" {
+			t.Errorf("expected HTTPS_PROXY preserved online, got %q", onlineMap["HTTPS_PROXY"])
+		}
+		if onlineMap["NO_PROXY"] != "localhost,127.0.0.1" {
+			t.Errorf("expected NO_PROXY preserved online, got %q", onlineMap["NO_PROXY"])
+		}
+
+		offlineEnv := CleanGitEnv("")
+		for _, kv := range offlineEnv {
+			if eq := strings.IndexByte(kv, '='); eq > 0 {
+				uk := strings.ToUpper(kv[:eq])
+				if uk == "HTTPS_PROXY" || uk == "NO_PROXY" {
+					t.Errorf("expected proxy var %s stripped in offline mode", uk)
+				}
+			}
+		}
+	})
+}

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -910,5 +911,79 @@ pub fn broken(x: MissingType) {}
 	requireNoErrors(t, prog)
 	if prog.CanonicalModule("nested.lib") != nil {
 		t.Fatalf("expected nested.lib under subpkg/sheer.toml to be skipped")
+	}
+}
+
+func TestWave1_C1_CollidingBindingIDsEndToEndLayerGate(t *testing.T) {
+	// Drives the actual layer gate end-to-end when two modules both allocate
+	// BindingID == 1 for Mode B parameters `h: Alpha` vs `h: Beta`.
+	m, diags := ParseManifest("sheer.toml", `[package]
+name = "c1-layer-gate"
+
+[layers.ports]
+paths = ["src/ports/**"]
+allow_effects = ["self.*"]
+
+[layers.alpha_only]
+paths = ["src/alpha/**"]
+depends_on = ["ports"]
+allow_effects = ["self.app.ports.Alpha"]
+
+[layers.beta_blocked]
+paths = ["src/beta/**"]
+depends_on = ["ports"]
+allow_effects = ["self.app.ports.Alpha"]
+`)
+	if len(diags) > 0 {
+		t.Fatalf("unexpected manifest errors: %s", diagSummary(diags))
+	}
+
+	portsFile := &FileInput{
+		RelPath: "src/ports/effs.sheer",
+		Source: `module app.ports
+pub effect Alpha {
+    fn ping() -> Int32
+}
+pub effect Beta {
+    fn pong() -> Int32
+}
+`,
+	}
+	alphaFile := &FileInput{
+		RelPath: "src/alpha/ok.sheer",
+		Source: `module app.alpha
+import app.ports.{Alpha}
+pub fn useAlpha(h: Alpha) -> Int32 effects { uses(h) } {
+    return h.ping()
+}
+`,
+	}
+	betaFile := &FileInput{
+		RelPath: "src/beta/bad.sheer",
+		Source: `module app.beta
+import app.ports.{Beta}
+pub fn useBeta(h: Beta) -> Int32 effects { uses(h) } {
+    return h.pong()
+}
+`,
+	}
+
+	prog := CheckFiles(m, []*FileInput{portsFile, alphaFile, betaFile}, CheckOptions{})
+
+	// Verify app.alpha has ZERO errors and app.beta has SHR-LAYER-VIOLATION on Beta.
+	var alphaErrs, betaLayerErrs []string
+	for _, d := range prog.Diagnostics {
+		if d.File == "src/alpha/ok.sheer" {
+			alphaErrs = append(alphaErrs, d.String())
+		}
+		if d.File == "src/beta/bad.sheer" && d.Code == "SHR-LAYER-VIOLATION" && strings.Contains(d.Message, "Beta") {
+			betaLayerErrs = append(betaLayerErrs, d.String())
+		}
+	}
+	if len(alphaErrs) > 0 {
+		t.Fatalf("expected app.alpha (allowed Alpha) to have 0 errors, got: %v", alphaErrs)
+	}
+	if len(betaLayerErrs) == 0 {
+		t.Fatalf("expected app.beta (disallowed Beta with colliding BindingID) to emit SHR-LAYER-VIOLATION on Beta; all diags: %s", diagSummary(prog.Diagnostics))
 	}
 }

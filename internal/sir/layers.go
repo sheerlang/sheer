@@ -546,10 +546,15 @@ func (lc *layerChecker) checkEffectAtom(mod *Module, rule *LayerRule, sig *FnSig
 
 	case AtomUses:
 		// C1: Resolve uses(...) provenance target via per-module UsesTargets / sig.Params.
+		// Fail closed if unresolved (Opus P2-1).
 		nt := lc.prog.LookupUsesTarget(mod, sig, atom)
-		if nt != nil {
-			lc.checkNamedEffectAllowed(mod, rule, nt.Module, nt.Name, span)
+		if nt == nil {
+			lc.errorf(mod, span,
+				"unresolved effect provenance `uses(%s)` is forbidden in layer `%s`",
+				atom.Name, rule.Name)
+			return
 		}
+		lc.checkNamedEffectAllowed(mod, rule, nt.Module, nt.Name, span)
 	}
 }
 
@@ -579,7 +584,8 @@ func (lc *layerChecker) matchNamedEffect(mod *Module, patterns []string, effMod,
 
 	isStd := effMod == "std" || strings.HasPrefix(effMod, "std.")
 	effModObj := lc.prog.CanonicalModule(effMod)
-	isSamePkg := !isStd && (effModObj == nil || (effModObj.Package == mod.Package && effModObj.IsExternal == mod.IsExternal))
+	// Fail closed when effModObj is unknown rather than treating it as same-package (Opus P2-2).
+	isSamePkg := !isStd && effModObj != nil && effModObj.Package == mod.Package && effModObj.IsExternal == mod.IsExternal
 
 	fullEff := effName
 	if effMod != "" {
