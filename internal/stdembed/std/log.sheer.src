@@ -1,0 +1,316 @@
+@doc("Pure structured logging primitives: log levels, deterministic logfmt text formatting, and canonical JSON line serialization with exact Int64 timestamps.")
+module std.log
+
+import std.collections.{sortString}
+import std.text.conv.{formatInt64}
+
+@doc("Structured log severity levels ordered Debug < Info < Warn < Error.")
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+@doc("A key-value structured attribute attached to a LogRecord.")
+pub struct LogField {
+    pub key: String,
+    pub value: String,
+}
+
+@doc("A pure structured log entry containing severity, millisecond Unix timestamp, message, and fields.")
+pub struct LogRecord {
+    pub level: LogLevel,
+    pub timestampMs: Int64,
+    pub message: String,
+    pub fields: List<LogField>,
+}
+
+fn bytesToValidString(buf: Bytes) -> String {
+    match String.fromUtf8(buf) {
+        Ok(s) => {
+            return s
+        },
+        Err(_) => {
+            assert false
+            return ""
+        },
+    }
+}
+
+fn hexDigitLower(d: Int32) -> Int32 {
+    if d < 10 {
+        return 48 + d
+    }
+    return 87 + d
+}
+
+fn asciiLower(s: String) -> String {
+    let n = s.len()
+    let mut out = Bytes.new()
+    let mut i: Int32 = 0
+    while i < n {
+        let b = s.byteAt(i)
+        if b >= 65 && b <= 90 {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    return bytesToValidString(out)
+}
+
+fn isValidTextKey(key: String) -> Bool {
+    let n = key.len()
+    if n == 0 {
+        return false
+    }
+    let mut i: Int32 = 0
+    while i < n {
+        let b = key.byteAt(i)
+        if b <= 32 || b >= 127 || b == 61 || b == 34 || b == 92 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn needsLogfmtQuote(s: String) -> Bool {
+    let n = s.len()
+    if n == 0 {
+        return true
+    }
+    let mut i: Int32 = 0
+    while i < n {
+        let b = s.byteAt(i)
+        if b <= 32 || b == 127 || b == 34 || b == 61 || b == 92 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn writeEscapedString(mut out: Bytes, s: String, escapeDel: Bool) -> Unit {
+    out.push(34)
+    let n = s.len()
+    let mut i: Int32 = 0
+    while i < n {
+        let b = s.byteAt(i)
+        if b == 34 {
+            out.push(92)
+            out.push(34)
+        } else if b == 92 {
+            out.push(92)
+            out.push(92)
+        } else if b == 8 {
+            out.push(92)
+            out.push(98)
+        } else if b == 12 {
+            out.push(92)
+            out.push(102)
+        } else if b == 10 {
+            out.push(92)
+            out.push(110)
+        } else if b == 13 {
+            out.push(92)
+            out.push(114)
+        } else if b == 9 {
+            out.push(92)
+            out.push(116)
+        } else if (b >= 0 && b < 32) || (escapeDel && b == 127) {
+            out.push(92)
+            out.push(117)
+            out.push(48)
+            out.push(48)
+            out.push(hexDigitLower(b / 16))
+            out.push(hexDigitLower(b % 16))
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push(34)
+}
+
+fn writeLogfmtValue(mut out: Bytes, s: String) -> Unit {
+    if !needsLogfmtQuote(s) {
+        out.append(s.toBytes())
+        return
+    }
+    writeEscapedString(out: mut out, s: s, escapeDel: true)
+}
+
+@doc("Returns the numeric severity rank for a LogLevel: Debug=10, Info=20, Warn=30, Error=40.")
+pub fn levelRank(level: LogLevel) -> Int32
+    ensures result >= 10 && result <= 40
+{
+    match level {
+        LogLevel.Debug => {
+            return 10
+        },
+        LogLevel.Info => {
+            return 20
+        },
+        LogLevel.Warn => {
+            return 30
+        },
+        LogLevel.Error => {
+            return 40
+        },
+    }
+}
+
+@doc("Returns the canonical uppercase level name: \"DEBUG\", \"INFO\", \"WARN\", or \"ERROR\".")
+pub fn levelName(level: LogLevel) -> String
+    ensures result == "DEBUG" || result == "INFO" || result == "WARN" || result == "ERROR"
+{
+    match level {
+        LogLevel.Debug => {
+            return "DEBUG"
+        },
+        LogLevel.Info => {
+            return "INFO"
+        },
+        LogLevel.Warn => {
+            return "WARN"
+        },
+        LogLevel.Error => {
+            return "ERROR"
+        },
+    }
+}
+
+@doc("Parses a case-insensitive ASCII log level name (\"debug\", \"info\", \"warn\", \"warning\", \"error\").")
+pub fn parseLevel(s: String) -> Result<LogLevel, String>
+    ensures s.len() == 0 implies result.isErr()
+{
+    if s.len() == 0 {
+        return Err("empty log level")
+    }
+    let lower = asciiLower(s)
+    if lower == "debug" {
+        return Ok(LogLevel.Debug)
+    }
+    if lower == "info" {
+        return Ok(LogLevel.Info)
+    }
+    if lower == "warn" || lower == "warning" {
+        return Ok(LogLevel.Warn)
+    }
+    if lower == "error" {
+        return Ok(LogLevel.Error)
+    }
+    return Err("unknown log level")
+}
+
+@doc("Reports whether a record at recordLevel meets or exceeds the minimum threshold minLevel.")
+pub fn shouldLog(minLevel: LogLevel, recordLevel: LogLevel) -> Bool
+    ensures result == (levelRank(recordLevel) >= levelRank(minLevel))
+{
+    return levelRank(recordLevel) >= levelRank(minLevel)
+}
+
+@doc("Constructs a LogField key-value pair.")
+pub fn field(key: String, value: String) -> LogField
+    ensures result.key == key && result.value == value
+{
+    return LogField { key: key, value: value }
+}
+
+@doc("Formats a LogRecord as a deterministic logfmt line: ts=<ms> level=<LVL> msg=<escaped> <k>=<escaped> ... Rejects invalid (empty, whitespace, '=', '\"', '\\', non-ASCII, or control) or duplicate field keys.")
+pub fn formatText(rec: LogRecord) -> Result<String, String>
+    ensures match result {
+        Ok(s) => s.len() >= 1,
+        Err(_) => true,
+    }
+{
+    let mut seen: Map<String, Bool> = Map.new()
+    let numFields = rec.fields.len()
+    let mut fIdx: Int32 = 0
+    while fIdx < numFields {
+        let f = rec.fields[fIdx]
+        if !isValidTextKey(f.key) {
+            return Err("invalid log field key")
+        }
+        if seen.containsKey(f.key) {
+            return Err("duplicate log field key")
+        }
+        seen.insert(key: f.key, value: true)
+        fIdx += 1
+    }
+
+    let mut out = Bytes.new()
+    out.append("ts=".toBytes())
+    out.append(formatInt64(rec.timestampMs).toBytes())
+    out.append(" level=".toBytes())
+    out.append(levelName(rec.level).toBytes())
+    out.append(" msg=".toBytes())
+    writeLogfmtValue(out: mut out, s: rec.message)
+
+    let mut i: Int32 = 0
+    while i < numFields {
+        let f = rec.fields[i]
+        out.push(32)
+        out.append(f.key.toBytes())
+        out.push(61)
+        writeLogfmtValue(out: mut out, s: f.value)
+        i += 1
+    }
+    return Ok(bytesToValidString(out))
+}
+
+@doc("Formats a LogRecord as a canonical RFC 8259 JSON object line with fixed top-level key order (ts, level, msg, fields), exact Int64 timestamp serialization without Float64 precision loss, and lexicographically sorted nested fields object. Rejects duplicate field keys with Err.")
+pub fn formatJson(rec: LogRecord) -> Result<String, String>
+    ensures match result {
+        Ok(s) => s.len() >= 1,
+        Err(_) => true,
+    }
+{
+    let mut fieldMap: Map<String, String> = Map.new()
+    let numFields = rec.fields.len()
+    let mut i: Int32 = 0
+    while i < numFields {
+        let f = rec.fields[i]
+        if fieldMap.containsKey(f.key) {
+            return Err("duplicate log field key")
+        }
+        fieldMap.insert(key: f.key, value: f.value)
+        i += 1
+    }
+
+    let mut out = Bytes.new()
+    out.append("{\"ts\":".toBytes())
+    out.append(formatInt64(rec.timestampMs).toBytes())
+    out.append(",\"level\":\"".toBytes())
+    out.append(levelName(rec.level).toBytes())
+    out.append("\",\"msg\":".toBytes())
+    writeEscapedString(out: mut out, s: rec.message, escapeDel: false)
+    out.append(",\"fields\":{".toBytes())
+
+    let sortedKeys = sortString(fieldMap.keys())
+    let keyCount = sortedKeys.len()
+    let mut kIdx: Int32 = 0
+    while kIdx < keyCount {
+        if kIdx > 0 {
+            out.push(44)
+        }
+        let k = sortedKeys[kIdx]
+        writeEscapedString(out: mut out, s: k, escapeDel: false)
+        out.push(58)
+        match fieldMap.get(k) {
+            Some(v) => {
+                writeEscapedString(out: mut out, s: v, escapeDel: false)
+            },
+            None => {
+                assert false
+            },
+        }
+        kIdx += 1
+    }
+
+    out.append("}}".toBytes())
+    return Ok(bytesToValidString(out))
+}

@@ -1,0 +1,284 @@
+@doc("Pure Sheer RFC 4180 CSV parser and formatter matching Go encoding/csv semantics with safe single-empty-field round-tripping.")
+module std.encoding.csv
+
+@doc("Configuration options for CSV parsing and formatting. Delimiter must be ASCII tab (9) or printable ASCII [32..126] excluding '\"' (34).")
+pub struct CsvOptions {
+    pub delimiter: Int32,
+    pub strictColumns: Bool,
+}
+
+fn isValidDelimiter(delim: Int32) -> Bool {
+    return delim == 9 || (delim >= 32 && delim <= 126 && delim != 34)
+}
+
+fn bytesToValidString(buf: Bytes) -> String {
+    match String.fromUtf8(buf) {
+        Ok(s) => {
+            return s
+        },
+        Err(_) => {
+            assert false
+            return ""
+        },
+    }
+}
+
+@doc("Returns default RFC 4180 CSV options: comma delimiter (44) and strict column-count checking enabled.")
+pub fn defaultOptions() -> CsvOptions
+    ensures result.delimiter == 44 && result.strictColumns
+{
+    return CsvOptions { delimiter: 44, strictColumns: true }
+}
+
+@doc("Parses CSV text using default options (comma delimiter, strict column counts). Empty input or blank lines only return Ok([]).")
+pub fn parse(input: String) -> Result<List<List<String>>, String>
+    ensures input.len() == 0 implies result.isOk()
+{
+    return parseWith(input: input, opts: defaultOptions())
+}
+
+@doc("Parses CSV text using the supplied CsvOptions, matching Go encoding/csv.Reader semantics: skips blank lines (\\n or \\r\\n), drops a single trailing \\r before EOF, normalizes \\r\\n to \\n inside quoted fields, preserves bare \\r as data, unescapes \"\" to \", and rejects bare quotes in unquoted fields, unclosed quotes, trailing characters after a closing quote, invalid delimiters, and column-count mismatches when strictColumns is true.")
+pub fn parseWith(input: String, opts: CsvOptions) -> Result<List<List<String>>, String>
+    ensures !(opts.delimiter == 9 || (opts.delimiter >= 32 && opts.delimiter <= 126 && opts.delimiter != 34)) implies result.isErr()
+    ensures (input.len() == 0 && (opts.delimiter == 9 || (opts.delimiter >= 32 && opts.delimiter <= 126 && opts.delimiter != 34))) implies result.isOk()
+{
+    if !isValidDelimiter(opts.delimiter) {
+        return Err("invalid CSV delimiter")
+    }
+    let delim = opts.delimiter
+    let mut n = input.len()
+    if n > 0 && input.byteAt(n - 1) == 13 {
+        n -= 1
+    }
+    let mut rows: List<List<String>> = List.new()
+    if n == 0 {
+        return Ok(rows)
+    }
+    let mut i: Int32 = 0
+    let mut expectedCols: Int32 = -1
+    let mut outerDone = false
+    while !outerDone {
+        let mut skippingBlank = true
+        while skippingBlank && i < n {
+            let ch = input.byteAt(i)
+            if ch == 10 {
+                i += 1
+            } else if ch == 13 && i + 1 < n && input.byteAt(i + 1) == 10 {
+                i += 2
+            } else {
+                skippingBlank = false
+            }
+        }
+        if i >= n {
+            outerDone = true
+        } else {
+            let mut row: List<String> = List.new()
+            let mut rowDone = false
+            while !rowDone {
+                let mut fieldBuf = Bytes.new()
+                if i < n && input.byteAt(i) == 34 {
+                    i += 1
+                    let mut closed = false
+                    while i < n && !closed {
+                        let b = input.byteAt(i)
+                        if b == 34 {
+                            if i + 1 < n && input.byteAt(i + 1) == 34 {
+                                fieldBuf.push(34)
+                                i += 2
+                            } else {
+                                i += 1
+                                closed = true
+                            }
+                        } else if b == 13 && i + 1 < n && input.byteAt(i + 1) == 10 {
+                            fieldBuf.push(10)
+                            i += 2
+                        } else {
+                            fieldBuf.push(b)
+                            i += 1
+                        }
+                    }
+                    if !closed {
+                        return Err("unterminated quoted CSV field")
+                    }
+                    row.push(bytesToValidString(fieldBuf))
+                    if i >= n {
+                        rowDone = true
+                    } else {
+                        let next = input.byteAt(i)
+                        if next == delim {
+                            i += 1
+                        } else if next == 10 {
+                            i += 1
+                            rowDone = true
+                        } else if next == 13 && i + 1 < n && input.byteAt(i + 1) == 10 {
+                            i += 2
+                            rowDone = true
+                        } else {
+                            return Err("unexpected character after closing quote in CSV field")
+                        }
+                    }
+                } else {
+                    let mut fieldDone = false
+                    while i < n && !fieldDone {
+                        let b = input.byteAt(i)
+                        if b == delim {
+                            i += 1
+                            fieldDone = true
+                        } else if b == 10 {
+                            i += 1
+                            fieldDone = true
+                            rowDone = true
+                        } else if b == 13 && i + 1 < n && input.byteAt(i + 1) == 10 {
+                            i += 2
+                            fieldDone = true
+                            rowDone = true
+                        } else if b == 34 {
+                            return Err("bare quote in unquoted CSV field")
+                        } else {
+                            fieldBuf.push(b)
+                            i += 1
+                        }
+                    }
+                    if !fieldDone {
+                        rowDone = true
+                    }
+                    row.push(bytesToValidString(fieldBuf))
+                }
+            }
+            if opts.strictColumns {
+                if expectedCols < 0 {
+                    expectedCols = row.len()
+                } else if row.len() != expectedCols {
+                    return Err("CSV column count mismatch")
+                }
+            }
+            rows.push(row)
+        }
+    }
+    return Ok(rows)
+}
+
+@doc("Parses CSV text into a list of header-keyed maps using row 0 as column names. Always enforces strict column counts and rejects empty input, invalid delimiters, duplicate header names, and column-count mismatches.")
+pub fn parseRecords(input: String, opts: CsvOptions) -> Result<List<Map<String, String>>, String>
+    ensures input.len() == 0 implies result.isErr()
+    ensures !(opts.delimiter == 9 || (opts.delimiter >= 32 && opts.delimiter <= 126 && opts.delimiter != 34)) implies result.isErr()
+{
+    let strictOpts = CsvOptions { delimiter: opts.delimiter, strictColumns: true }
+    let rows = parseWith(input: input, opts: strictOpts)?
+    if rows.len() == 0 {
+        return Err("CSV input has no header row")
+    }
+    let headers = rows[0]
+    let numCols = headers.len()
+    let mut seen: Map<String, Bool> = Map.new()
+    let mut h: Int32 = 0
+    while h < numCols {
+        let name = headers[h]
+        if seen.containsKey(name) {
+            return Err("duplicate CSV header column")
+        }
+        seen.insert(key: name, value: true)
+        h += 1
+    }
+    let mut records: List<Map<String, String>> = List.new()
+    let mut r: Int32 = 1
+    while r < rows.len() {
+        let row = rows[r]
+        if row.len() != numCols {
+            return Err("CSV column count mismatch")
+        }
+        let mut rec: Map<String, String> = Map.new()
+        let mut c: Int32 = 0
+        while c < numCols {
+            rec.insert(key: headers[c], value: row[c])
+            c += 1
+        }
+        records.push(rec)
+        r += 1
+    }
+    return Ok(records)
+}
+
+fn fieldNeedsQuotes(field: String, delim: Int32, isSingleEmptyField: Bool) -> Bool {
+    if isSingleEmptyField {
+        return true
+    }
+    let n = field.len()
+    let mut i: Int32 = 0
+    while i < n {
+        let b = field.byteAt(i)
+        if b == delim || b == 34 || b == 13 || b == 10 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn writeCsvField(mut out: Bytes, field: String, delim: Int32, isSingleEmptyField: Bool) -> Unit {
+    if !fieldNeedsQuotes(field: field, delim: delim, isSingleEmptyField: isSingleEmptyField) {
+        out.append(field.toBytes())
+        return
+    }
+    out.push(34)
+    let n = field.len()
+    let mut i: Int32 = 0
+    while i < n {
+        let b = field.byteAt(i)
+        if b == 34 {
+            out.push(34)
+            out.push(34)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push(34)
+}
+
+fn formatRowsInternal(rows: List<List<String>>, delim: Int32) -> String {
+    let mut out = Bytes.new()
+    let numRows = rows.len()
+    let mut r: Int32 = 0
+    while r < numRows {
+        let row = rows[r]
+        let numCols = row.len()
+        if numCols > 0 {
+            let mut c: Int32 = 0
+            while c < numCols {
+                if c > 0 {
+                    out.push(delim)
+                }
+                let field = row[c]
+                let isSingleEmpty = numCols == 1 && field.len() == 0
+                writeCsvField(
+                    out: mut out,
+                    field: field,
+                    delim: delim,
+                    isSingleEmptyField: isSingleEmpty,
+                )
+                c += 1
+            }
+            out.push(10)
+        }
+        r += 1
+    }
+    return bytesToValidString(out)
+}
+
+@doc("Formats CSV rows with comma delimiter and LF line endings. Empty rows [] are skipped. Intentional improvement over Go encoding/csv.Writer: a single empty field row [\"\"] is quoted as \"\"\\n so it round-trips through parse without being skipped as a blank line.")
+pub fn format(rows: List<List<String>>) -> String
+    ensures rows.len() == 0 implies result.len() == 0
+{
+    return formatRowsInternal(rows: rows, delim: 44)
+}
+
+@doc("Formats CSV rows using opts.delimiter and LF line endings, returning Err on invalid delimiter. Empty rows [] are skipped (consistent with format). A single empty field row [\"\"] is quoted as \"\"\\n so it round-trips cleanly through parseWith without being skipped as a blank line.")
+pub fn formatWith(rows: List<List<String>>, opts: CsvOptions) -> Result<String, String>
+    ensures !(opts.delimiter == 9 || (opts.delimiter >= 32 && opts.delimiter <= 126 && opts.delimiter != 34)) implies result.isErr()
+{
+    if !isValidDelimiter(opts.delimiter) {
+        return Err("invalid CSV delimiter")
+    }
+    return Ok(formatRowsInternal(rows: rows, delim: opts.delimiter))
+}

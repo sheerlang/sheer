@@ -40,6 +40,11 @@ rationale = "Strict RFC 4648 standard and URL-safe Base64 codecs verified via Z3
 file = "std/encoding/binary.sheer"
 verify_level = "l2_proved"
 
+[modules."std.encoding.csv"]
+file = "std/encoding/csv.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Pure Sheer RFC 4180 CSV parser and formatter matching Go encoding/csv semantics with safe single-empty-field round-tripping, verified via Z3 ContractsOnly plus Go encoding/csv oracle differential tests."
+
 [modules."std.encoding.hex"]
 file = "std/encoding/hex.sheer"
 verify_level = "l2_algo_checked"
@@ -59,6 +64,11 @@ rationale = "Strict TOML v1.0 subset parser with structural table-path disambigu
 file = "std/encoding/utf8.sheer"
 verify_level = "l2_algo_checked"
 rationale = "Strict RFC 3629 UTF-8 codec and maximal-subpart lossy decoder verified via Z3 ContractsOnly plus Go unicode/utf8 oracle differential tests."
+
+[modules."std.log"]
+file = "std/log.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Pure Sheer structured log levels, deterministic logfmt text formatting, and canonical RFC 8259 JSON line serialization with exact Int64 timestamps verified via Z3 ContractsOnly plus Go encoding/json oracle differential tests."
 
 [modules."std.math"]
 file = "std/math.sheer"

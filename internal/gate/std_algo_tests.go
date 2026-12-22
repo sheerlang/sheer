@@ -63,6 +63,11 @@ var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
 		ExpectedOracleImport: "encoding/base64",
 		OracleNote:           "Go encoding/base64 Strict oracle cross-backend differential suite covering RFC 4648 Std/URL padded/raw codecs and canonical trailing-bit rejection.",
 	},
+	"std.encoding.csv": {
+		TestFile:             "internal/codegen/m3b_csv_log_diff_test.go",
+		ExpectedOracleImport: "encoding/csv",
+		OracleNote:           "Go encoding/csv oracle cross-backend differential suite covering RFC 4180 CSV/TSV parsing, parseRecords, format, formatWith, single-empty-field round-trip, and malformed input rejections.",
+	},
 	"std.encoding.hex": {
 		TestFile:             "internal/codegen/m3a_encodings_diff_test.go",
 		ExpectedOracleImport: "encoding/hex",
@@ -82,6 +87,11 @@ var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
 		TestFile:             "internal/codegen/m3a_encodings_diff_test.go",
 		ExpectedOracleImport: "unicode/utf8",
 		OracleNote:           "Go unicode/utf8 oracle cross-backend differential suite covering strict RFC 3629 UTF-8 scalar codecs and maximal-subpart lossy decoding.",
+	},
+	"std.log": {
+		TestFile:             "internal/codegen/m3b_csv_log_diff_test.go",
+		ExpectedOracleImport: "encoding/json",
+		OracleNote:           "Go encoding/json oracle cross-backend differential suite covering log levels, parseLevel, shouldLog, field, deterministic logfmt formatText, and canonical exact-Int64 JSON line formatJson.",
 	},
 	"std.path": {
 		TestFile:             "internal/codegen/m3a_collections_path_diff_test.go",
