@@ -19,7 +19,7 @@ import (
 )
 
 // Version is the semantic version reported by `sheer version`.
-const Version = "0.0.1"
+const Version = "0.0.2"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))

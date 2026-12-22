@@ -20,8 +20,8 @@ func TestLoadRepoManifestAndClassifyAllExamples(t *testing.T) {
 	if m.CanonicalName != "sheer_examples" {
 		t.Errorf("CanonicalName = %q, want %q", m.CanonicalName, "sheer_examples")
 	}
-	if m.Version != "0.0.1" {
-		t.Errorf("Version = %q, want %q", m.Version, "0.0.1")
+	if m.Version != "0.0.2" {
+		t.Errorf("Version = %q, want %q", m.Version, "0.0.2")
 	}
 	if m.Edition != "2026" {
 		t.Errorf("Edition = %q, want %q", m.Edition, "2026")

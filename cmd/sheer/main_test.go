@@ -29,8 +29,8 @@ func TestVersionAndHelp(t *testing.T) {
 		if code != 0 {
 			t.Errorf("%v: expected exit 0, got %d (stderr=%q)", args, code, errOut)
 		}
-		if out != "sheer 0.0.1\n" {
-			t.Errorf("%v: expected stdout %q, got %q", args, "sheer 0.0.1\n", out)
+		if out != "sheer 0.0.2\n" {
+			t.Errorf("%v: expected stdout %q, got %q", args, "sheer 0.0.2\n", out)
 		}
 		if errOut != "" {
 			t.Errorf("%v: expected empty stderr, got %q", args, errOut)

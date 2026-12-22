@@ -446,35 +446,35 @@ func shrI32BitNot(a int32) int32         { return ^a }
 
 func shrI32Shl(a, n int32, sp shrSpan) int32 {
 	if n < 0 || n >= 32 {
-		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int32.shl shift count %d out of range 0..<32", n))
+		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int32.shl shift count %d out of bounds (must be 0..<32)", n))
 	}
 	return int32(uint32(a) << uint(n))
 }
 
 func shrI32ShrU(a, n int32, sp shrSpan) int32 {
 	if n < 0 || n >= 32 {
-		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int32.shrU shift count %d out of range 0..<32", n))
+		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int32.shrU shift count %d out of bounds (must be 0..<32)", n))
 	}
 	return int32(uint32(a) >> uint(n))
 }
 
 func shrI32ShrS(a, n int32, sp shrSpan) int32 {
 	if n < 0 || n >= 32 {
-		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int32.shrS shift count %d out of range 0..<32", n))
+		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int32.shrS shift count %d out of bounds (must be 0..<32)", n))
 	}
 	return a >> uint(n)
 }
 
 func shrI32Rotl(a, n int32, sp shrSpan) int32 {
 	if n < 0 || n >= 32 {
-		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int32.rotl rotate count %d out of range 0..<32", n))
+		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int32.rotl shift count %d out of bounds (must be 0..<32)", n))
 	}
 	return int32(bits.RotateLeft32(uint32(a), int(n)))
 }
 
 func shrI32Rotr(a, n int32, sp shrSpan) int32 {
 	if n < 0 || n >= 32 {
-		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int32.rotr rotate count %d out of range 0..<32", n))
+		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int32.rotr shift count %d out of bounds (must be 0..<32)", n))
 	}
 	return int32(bits.RotateLeft32(uint32(a), -int(n)))
 }
@@ -505,35 +505,35 @@ func shrI64BitNot(a int64) int64    { return ^a }
 
 func shrI64Shl(a int64, n int32, sp shrSpan) int64 {
 	if n < 0 || n >= 64 {
-		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int64.shl shift count %d out of range 0..<64", n))
+		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int64.shl shift count %d out of bounds (must be 0..<64)", n))
 	}
 	return int64(uint64(a) << uint(n))
 }
 
 func shrI64ShrU(a int64, n int32, sp shrSpan) int64 {
 	if n < 0 || n >= 64 {
-		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int64.shrU shift count %d out of range 0..<64", n))
+		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int64.shrU shift count %d out of bounds (must be 0..<64)", n))
 	}
 	return int64(uint64(a) >> uint(n))
 }
 
 func shrI64ShrS(a int64, n int32, sp shrSpan) int64 {
 	if n < 0 || n >= 64 {
-		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int64.shrS shift count %d out of range 0..<64", n))
+		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int64.shrS shift count %d out of bounds (must be 0..<64)", n))
 	}
 	return a >> uint(n)
 }
 
 func shrI64Rotl(a int64, n int32, sp shrSpan) int64 {
 	if n < 0 || n >= 64 {
-		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int64.rotl rotate count %d out of range 0..<64", n))
+		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int64.rotl shift count %d out of bounds (must be 0..<64)", n))
 	}
 	return int64(bits.RotateLeft64(uint64(a), int(n)))
 }
 
 func shrI64Rotr(a int64, n int32, sp shrSpan) int64 {
 	if n < 0 || n >= 64 {
-		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int64.rotr rotate count %d out of range 0..<64", n))
+		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Int64.rotr shift count %d out of bounds (must be 0..<64)", n))
 	}
 	return int64(bits.RotateLeft64(uint64(a), -int(n)))
 }
@@ -598,7 +598,7 @@ func shrStringSlice(s string, r shrRangeI32, sp shrSpan) string {
 		shrThrow(shrTrapBounds, sp, fmt.Sprintf("String.slice range %d..<%d out of bounds for length %d", r.start, r.end, len(s)))
 	}
 	if !shrIsUtf8Boundary(s, int(r.start)) || !shrIsUtf8Boundary(s, int(r.end)) {
-		shrThrow(shrTrapBounds, sp, fmt.Sprintf("String.slice range %d..<%d is not on a UTF-8 character boundary", r.start, r.end))
+		shrThrow(shrTrapBounds, sp, fmt.Sprintf("String.slice range %d..<%d does not lie on UTF-8 scalar boundaries", r.start, r.end))
 	}
 	return s[r.start:r.end]
 }
@@ -629,14 +629,18 @@ func shrStringIndexOf(s, sub string, sp shrSpan) shrOption[int32] {
 
 func shrStringSplit(s, sep string, sp shrSpan) shrList[string] {
 	if sep == "" {
-		shrThrow(shrTrapBounds, sp, "String.split separator must not be empty")
+		shrThrow(shrTrapBounds, sp, "String.split: empty separator")
 	}
-	return shrListFromOwned(strings.Split(s, sep))
+	parts := strings.Split(s, sep)
+	if len(parts) > math.MaxInt32 {
+		shrThrow(shrTrapOverflow, sp, fmt.Sprintf("String.split result length %d overflows Int32", len(parts)))
+	}
+	return shrListFromOwned(parts)
 }
 
 func shrStringReplace(s, oldStr, newStr string, sp shrSpan) string {
 	if oldStr == "" {
-		shrThrow(shrTrapBounds, sp, "String.replace target ` + "`old`" + ` must not be empty")
+		shrThrow(shrTrapBounds, sp, "String.replace: empty old substring")
 	}
 	return strings.ReplaceAll(s, oldStr, newStr)
 }
@@ -661,7 +665,7 @@ func shrStringToBytes(s string) shrBytes {
 func shrStringFromUtf8(b shrBytes) shrResult[string, string] {
 	view := b.sliceView()
 	if !utf8.Valid(view) {
-		return shrErr[string, string]("invalid UTF-8 bytes")
+		return shrErr[string, string]("invalid UTF-8 byte sequence")
 	}
 	return shrOk[string, string](string(view))
 }
@@ -1114,7 +1118,7 @@ func shrBytesFromList(l shrList[int32]) shrResult[shrBytes, string] {
 	out := make([]byte, len(view))
 	for i, v := range view {
 		if v < 0 || v > 255 {
-			return shrErr[shrBytes, string](fmt.Sprintf("Bytes.fromList element %d at index %d out of range 0..255", v, i))
+			return shrErr[shrBytes, string]("byte value out of range 0..255")
 		}
 		out[i] = byte(v)
 	}
@@ -1176,7 +1180,7 @@ func (b shrBytes) set(idx int64, val int32, sp shrSpan) shrBytes {
 
 func (b shrBytes) push(val int32, sp shrSpan) shrBytes {
 	if val < 0 || val > 255 {
-		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Bytes element value %d out of range 0..255", val))
+		shrThrow(shrTrapBounds, sp, fmt.Sprintf("Bytes.push value %d out of range 0..255", val))
 	}
 	newLen64 := int64(b.ln) + 1
 	if newLen64 > math.MaxInt32 {
