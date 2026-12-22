@@ -166,7 +166,7 @@ func TestLexStringsAndNumbersAndContextualKeywords(t *testing.T) {
 	})
 
 	t.Run("floats_and_ints", func(t *testing.T) {
-		toks, diags := Lex("num.sheer", "0 42 1_000_000 3.141_59 0.5 0.005")
+		toks, diags := Lex("num.sheer", "0 42 1_000_000 3.141_59 0.5 0.005 1e10 1.5e-3 1E+5 0e0")
 		if len(diags) != 0 {
 			t.Fatalf("unexpected diagnostics: %v", diags)
 		}
@@ -180,6 +180,10 @@ func TestLexStringsAndNumbersAndContextualKeywords(t *testing.T) {
 			{TokFloat, "3.141_59"},
 			{TokFloat, "0.5"},
 			{TokFloat, "0.005"},
+			{TokFloat, "1e10"},
+			{TokFloat, "1.5e-3"},
+			{TokFloat, "1E+5"},
+			{TokFloat, "0e0"},
 			{TokEOF, ""},
 		}
 		if len(toks) != len(want) {
@@ -188,6 +192,76 @@ func TestLexStringsAndNumbersAndContextualKeywords(t *testing.T) {
 		for i, w := range want {
 			if toks[i].Kind != w.kind || toks[i].Literal != w.lit {
 				t.Errorf("tok[%d] = (%v, %q), want (%v, %q)", i, toks[i].Kind, toks[i].Literal, w.kind, w.lit)
+			}
+		}
+	})
+
+	t.Run("hex_and_binary_literals_methods_ranges_and_unary_minus", func(t *testing.T) {
+		src := "0x0 0xFF 0xdead_beef 0x00_FF 0b0 0b1010_0101 0b0000_1111 -0x8000_0000 0xFF.bitAnd(1) 0x0..<0x10 1.toInt64()"
+		toks, diags := Lex("radix.sheer", src)
+		if len(diags) != 0 {
+			t.Fatalf("unexpected diagnostics: %v", diags)
+		}
+		want := []struct {
+			kind TokenKind
+			lit  string
+		}{
+			{TokInt, "0x0"},
+			{TokInt, "0xFF"},
+			{TokInt, "0xdead_beef"},
+			{TokInt, "0x00_FF"},
+			{TokInt, "0b0"},
+			{TokInt, "0b1010_0101"},
+			{TokInt, "0b0000_1111"},
+			{TokMinus, "-"},
+			{TokInt, "0x8000_0000"},
+			{TokInt, "0xFF"},
+			{TokDot, "."},
+			{TokIdent, "bitAnd"},
+			{TokLParen, "("},
+			{TokInt, "1"},
+			{TokRParen, ")"},
+			{TokInt, "0x0"},
+			{TokRange, "..<"},
+			{TokInt, "0x10"},
+			{TokInt, "1"},
+			{TokDot, "."},
+			{TokIdent, "toInt64"},
+			{TokLParen, "("},
+			{TokRParen, ")"},
+			{TokEOF, ""},
+		}
+		if len(toks) != len(want) {
+			t.Fatalf("got %d tokens, want %d: %+v", len(toks), len(want), toks)
+		}
+		for i, w := range want {
+			if toks[i].Kind != w.kind || toks[i].Literal != w.lit {
+				t.Errorf("tok[%d] = (%v, %q), want (%v, %q)", i, toks[i].Kind, toks[i].Literal, w.kind, w.lit)
+			}
+		}
+	})
+
+	t.Run("valid_unicode_escapes_and_raw_multiline", func(t *testing.T) {
+		cases := []struct {
+			src  string
+			kind TokenKind
+		}{
+			{`"\u{0}"`, TokString},
+			{`"\u{41}"`, TokString},
+			{`"\u{000041}"`, TokString},
+			{`"\u{1F680}"`, TokString},
+			{`"\u{10FFFF}"`, TokString},
+			{`"hi \u{41} ${x} \u{1f680}"`, TokString},
+			{`"""\u{41}"""`, TokMultilineString},
+			{`"""\u{D800}\u{bad}"""`, TokMultilineString},
+		}
+		for _, tc := range cases {
+			toks, diags := Lex("unicode.sheer", tc.src)
+			if len(diags) != 0 {
+				t.Errorf("case %s: unexpected diagnostics: %v", tc.src, diags)
+			}
+			if len(toks) != 2 || toks[0].Kind != tc.kind || toks[0].Literal != tc.src {
+				t.Errorf("case %s: got %+v", tc.src, toks)
 			}
 		}
 	})
@@ -252,6 +326,43 @@ func TestLexNegativeCases(t *testing.T) {
 		{"trailing_underscore_float", "1.5_", "SHR-LEX-NUM-001"},
 		{"underscore_before_dot", "1_.5", "SHR-LEX-NUM-001"},
 		{"underscore_after_dot", "1._5", "SHR-LEX-NUM-001"},
+		// Hex, binary, octal, and longest-run numeric literal validation
+		{"hex_uppercase_prefix", "0X1", "SHR-LEX-NUM-001"},
+		{"bin_uppercase_prefix", "0B1", "SHR-LEX-NUM-001"},
+		{"octal_lower_prefix", "0o17", "SHR-LEX-NUM-001"},
+		{"octal_upper_prefix", "0O17", "SHR-LEX-NUM-001"},
+		{"hex_empty", "0x", "SHR-LEX-NUM-001"},
+		{"bin_empty", "0b", "SHR-LEX-NUM-001"},
+		{"hex_leading_underscore", "0x_1", "SHR-LEX-NUM-001"},
+		{"bin_leading_underscore", "0b_1", "SHR-LEX-NUM-001"},
+		{"hex_double_underscore", "0x1__2", "SHR-LEX-NUM-001"},
+		{"bin_double_underscore", "0b1__0", "SHR-LEX-NUM-001"},
+		{"hex_trailing_underscore", "0x1_", "SHR-LEX-NUM-001"},
+		{"bin_trailing_underscore", "0b1_", "SHR-LEX-NUM-001"},
+		{"bin_non_binary_digit", "0b102", "SHR-LEX-NUM-001"},
+		{"hex_non_hex_digit_G", "0x1G", "SHR-LEX-NUM-001"},
+		{"hex_float_p_exponent", "0x1p3", "SHR-LEX-NUM-001"},
+		{"hex_trailing_alpha_g", "0xFFg", "SHR-LEX-NUM-001"},
+		{"decimal_trailing_alpha", "1abc", "SHR-LEX-NUM-001"},
+		{"decimal_trailing_alpha_xyz", "123xyz", "SHR-LEX-NUM-001"},
+		{"decimal_lone_e", "1e", "SHR-LEX-NUM-001"},
+		{"float_trailing_alpha", "1.5foo", "SHR-LEX-NUM-001"},
+		{"float_exp_trailing_alpha", "1e10bar", "SHR-LEX-NUM-001"},
+		{"float_underscore_before_exp", "1_e5", "SHR-LEX-NUM-001"},
+		{"float_underscore_after_exp", "1e_5", "SHR-LEX-NUM-001"},
+		// Unicode scalar escape validation
+		{"unicode_bare", `"\u"`, "SHR-LEX-STR-002"},
+		{"unicode_no_brace", `"\u41"`, "SHR-LEX-STR-002"},
+		{"unicode_empty", `"\u{}"`, "SHR-LEX-STR-002"},
+		{"unicode_too_many_digits", `"\u{0000041}"`, "SHR-LEX-STR-002"},
+		{"unicode_surrogate_low", `"\u{D800}"`, "SHR-LEX-STR-002"},
+		{"unicode_surrogate_high", `"\u{DFFF}"`, "SHR-LEX-STR-002"},
+		{"unicode_above_max", `"\u{110000}"`, "SHR-LEX-STR-002"},
+		{"unicode_invalid_hex", `"\u{1G}"`, "SHR-LEX-STR-002"},
+		{"unicode_underscore", `"\u{1_2}"`, "SHR-LEX-STR-002"},
+		{"unicode_space", `"\u{ 41}"`, "SHR-LEX-STR-002"},
+		{"unicode_sign", `"\u{+41}"`, "SHR-LEX-STR-002"},
+		{"unicode_unclosed", `"\u{41"`, "SHR-LEX-STR-002"},
 	}
 
 	for _, tc := range cases {
@@ -272,6 +383,30 @@ func TestLexNegativeCases(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("longest_run_single_token_for_invalid_numbers", func(t *testing.T) {
+		for _, raw := range []string{"0xFFg", "0x1p3", "0b102", "1abc", "123xyz", "0X1", "0o17"} {
+			toks, diags := Lex("lr.sheer", raw)
+			if len(diags) != 1 || diags[0].Code != "SHR-LEX-NUM-001" {
+				t.Errorf("%q: expected single SHR-LEX-NUM-001, got %v", raw, diags)
+			}
+			if len(toks) != 2 || toks[0].Kind != TokInt || toks[0].Literal != raw || toks[1].Kind != TokEOF {
+				t.Errorf("%q: expected single TokInt(%q) + TokEOF, got %+v", raw, raw, toks)
+			}
+		}
+	})
+
+	t.Run("malformed_unicode_escape_does_not_swallow_closing_quote", func(t *testing.T) {
+		for _, src := range []string{`"\u"`, `"\u{41"`} {
+			toks, diags := Lex("ue.sheer", src)
+			if len(diags) != 1 || diags[0].Code != "SHR-LEX-STR-002" {
+				t.Errorf("%s: expected single SHR-LEX-STR-002, got %v", src, diags)
+			}
+			if len(toks) != 2 || toks[0].Kind != TokString || toks[1].Kind != TokEOF {
+				t.Errorf("%s: expected TokString + TokEOF, got %+v", src, toks)
+			}
+		}
+	})
 
 	t.Run("utf8_bom_single_diagnostic_and_clean_skip", func(t *testing.T) {
 		toks, diags := Lex("bom.sheer", "\xEF\xBB\xBFmodule t\n")

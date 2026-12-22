@@ -745,7 +745,7 @@ func (f *formatter) formatExpr(expr Expr, indent int, col int, inStmtPos bool) s
 	case *SelfExpr:
 		return "self"
 	case *IntLit:
-		return e.Raw
+		return formatIntLitRaw(e.Raw)
 	case *FloatLit:
 		return e.Raw
 	case *BoolLit:
@@ -1678,6 +1678,29 @@ func (f *formatter) formatQuantifierExpr(e *QuantifierExpr, indent int, col int)
 	bodyCol := colAfter(b.String(), col)
 	b.WriteString(f.formatExpr(e.Body, indent, bodyCol, false))
 	return b.String()
+}
+
+func formatIntLitRaw(raw string) string {
+	if !strings.HasPrefix(raw, "0x") {
+		return raw
+	}
+	hasLower := false
+	for i := 2; i < len(raw); i++ {
+		if raw[i] >= 'a' && raw[i] <= 'f' {
+			hasLower = true
+			break
+		}
+	}
+	if !hasLower {
+		return raw
+	}
+	b := []byte(raw)
+	for i := 2; i < len(b); i++ {
+		if b[i] >= 'a' && b[i] <= 'f' {
+			b[i] -= 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 func (f *formatter) formatPattern(pat Pattern) string {

@@ -1242,3 +1242,66 @@ func assertPatternEqual(t *testing.T, ctx string, a, b Pattern) {
 		t.Fatalf("%s: unhandled Pattern %T", ctx, a)
 	}
 }
+
+func TestFormatHexBinaryAndUnicodeLiterals(t *testing.T) {
+	input := "module test.literals\n\n" +
+		"@doc(\"\"\"\nraw \\u{1f680} escape\n\"\"\")\n" +
+		"pub const MASK: Int32 = 0xdead_beef\n\n" +
+		"pub fn demo(x: Int32) -> String {\n" +
+		"    let a = 0x00_ab_cd\n" +
+		"    let b = 0b1010_0101\n" +
+		"    let c = 1_000_000\n" +
+		"    let d = -0x8000_0000\n" +
+		"    let e = 0xff.bitAnd(0x0f)\n" +
+		"    for i in 0x0..<0x1a {\n" +
+		"        let s = \"\\u{41}\\u{1f680}\\u{0}\"\n" +
+		"    }\n" +
+		"    return match x {\n" +
+		"        0xdead_beef | -0x0a => \"\\u{10ffff}\",\n" +
+		"        0b0010_0100 => \"bin\",\n" +
+		"        _ => \"other\",\n" +
+		"    }\n" +
+		"}\n"
+
+	expected := "module test.literals\n\n" +
+		"@doc(\"\"\"\nraw \\u{1f680} escape\n\"\"\")\n" +
+		"pub const MASK: Int32 = 0xDEAD_BEEF\n\n" +
+		"pub fn demo(x: Int32) -> String {\n" +
+		"    let a = 0x00_AB_CD\n" +
+		"    let b = 0b1010_0101\n" +
+		"    let c = 1_000_000\n" +
+		"    let d = -0x8000_0000\n" +
+		"    let e = 0xFF.bitAnd(0x0F)\n" +
+		"    for i in 0x0..<0x1A {\n" +
+		"        let s = \"\\u{41}\\u{1f680}\\u{0}\"\n" +
+		"    }\n" +
+		"    return match x {\n" +
+		"        0xDEAD_BEEF | -0x0A => \"\\u{10ffff}\",\n" +
+		"        0b0010_0100 => \"bin\",\n" +
+		"        _ => \"other\",\n" +
+		"    }\n" +
+		"}\n"
+
+	out1, diags1 := FormatSource("literals.sheer", input)
+	if len(diags1) != 0 {
+		t.Fatalf("FormatSource pass 1 failed: %v", diags1)
+	}
+	if out1 != expected {
+		t.Fatalf("formatted output mismatch:\n--- got ---\n%s\n--- want ---\n%s", out1, expected)
+	}
+
+	// Double-format idempotence check.
+	ast2, diags2 := Parse("literals.sheer", out1)
+	if len(diags2) != 0 {
+		t.Fatalf("re-parse failed: %v", diags2)
+	}
+	out2 := Format(ast2)
+	if out2 != out1 {
+		t.Fatalf("formatter not idempotent:\n--- pass 1 ---\n%s\n--- pass 2 ---\n%s", out1, out2)
+	}
+	ast3, diags3 := Parse("literals.sheer", out2)
+	if len(diags3) != 0 {
+		t.Fatalf("third parse failed: %v", diags3)
+	}
+	assertASTEqual(t, ast2, ast3)
+}

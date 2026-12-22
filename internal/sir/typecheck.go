@@ -3,7 +3,6 @@ package sir
 import (
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 
 	"github.com/sheerlang/sheer/internal/cst"
@@ -1137,22 +1136,32 @@ func (tc *typeChecker) freshIntLitVar(info *intLitInfo) *InferVar {
 }
 
 func (tc *typeChecker) parseIntLitInfo(raw string, negative bool, span cst.Span) *intLitInfo {
-	cleaned := strings.ReplaceAll(raw, "_", "")
-	s := cleaned
+	disp := raw
 	if negative {
-		s = "-" + cleaned
+		disp = "-" + raw
 	}
-	val, err := strconv.ParseInt(s, 10, 64)
+	bigVal, parsed := cst.ParseIntLitValue(raw, negative)
+	var val int64
+	okInt64 := false
+	okInt32 := false
+	if parsed && bigVal != nil && bigVal.IsInt64() {
+		val = bigVal.Int64()
+		okInt64 = true
+		okInt32 = val >= math.MinInt32 && val <= math.MaxInt32
+	}
 	info := &intLitInfo{
-		raw:      s,
+		raw:      disp,
 		negative: negative,
 		val:      val,
-		okInt64:  err == nil,
-		okInt32:  err == nil && val >= math.MinInt32 && val <= math.MaxInt32,
+		okInt64:  okInt64,
+		okInt32:  okInt32,
 		span:     span,
 	}
-	if !info.okInt64 {
-		tc.errorf(span, "SHR-TYPE-INT-OVERFLOW", "integer literal %s overflows 64-bit signed integer range", s)
+	if !parsed {
+		// Malformed numeric literal already diagnosed by lexer.
+		info.reported = true
+	} else if !info.okInt64 {
+		tc.errorf(span, "SHR-TYPE-INT-OVERFLOW", "integer literal %s overflows 64-bit signed integer range", disp)
 		info.reported = true
 	}
 	return info
@@ -1375,7 +1384,7 @@ func isCovariantNamedType(nt *NamedType) bool {
 		return false
 	}
 	switch nt.Name {
-	case "List", "Option", "Result", "Range", "Task":
+	case "List", "MapEntry", "Option", "Result", "Range", "Task":
 		return true
 	default:
 		return false
@@ -3379,9 +3388,11 @@ func (tc *typeChecker) checkForStmt(s *cst.ForStmt) *EffectRow {
 		elemType = elem
 	} else if elem, ok := IsSetType(iterPruned); ok {
 		elemType = elem
+	} else if k, v, ok := IsMapType(iterPruned); ok {
+		elemType = namedMapEntry(k, v)
 	} else if !IsErrorType(iterPruned) {
 		tc.errorf(s.Iter.NodeSpan(), "SHR-TYPE-MISMATCH",
-			"`for` loop iterable must have type `Range<T>`, `List<T>`, or `Set<T>`, got `%s`",
+			"`for` loop iterable must have type `Range<T>`, `List<T>`, `Set<T>`, or `Map<K, V>`, got `%s`",
 			tc.displayType(iterPruned))
 	}
 
@@ -3577,6 +3588,10 @@ func (tc *typeChecker) checkStringInterpolations(s *cst.StringLit) {
 	var interpRefs []InterpSegmentRef
 	for i := 0; i < len(raw); {
 		if raw[i] == '\\' {
+			if _, nextIdx, ok := cst.DecodeStringEscape(raw, i); ok {
+				i = nextIdx
+				continue
+			}
 			i += 2
 			continue
 		}
@@ -3586,6 +3601,10 @@ func (tc *typeChecker) checkStringInterpolations(s *cst.StringLit) {
 			depth := 1
 			for i < len(raw) && depth > 0 {
 				if raw[i] == '\\' {
+					if _, nextIdx, ok := cst.DecodeStringEscape(raw, i); ok {
+						i = nextIdx
+						continue
+					}
 					i += 2
 					continue
 				}
@@ -4173,7 +4192,9 @@ func (tc *typeChecker) checkStructLit(e *cst.StructLit, expected Type) (Type, *E
 
 func (tc *typeChecker) checkUnaryExpr(e *cst.UnaryExpr, expected Type) (Type, *EffectRow) {
 	if e.Op == cst.TokMinus {
-		if intLit, ok := unwrapParenExpr(e.Operand).(*cst.IntLit); ok {
+		// Opus L5: unary `-` folds into the integer literal ONLY for a bare *cst.IntLit
+		// (not parenthesized `-(0x8000_0000)` or method call `-0x8000_0000.bitAnd(x)`).
+		if intLit, ok := e.Operand.(*cst.IntLit); ok {
 			t, eff := tc.checkIntLit(intLit, true, expected)
 			return tc.recordExpr(e, t, eff)
 		}
@@ -7449,9 +7470,11 @@ func (tc *typeChecker) checkQuantifierExpr(e *cst.QuantifierExpr) (Type, *Effect
 			varType = elem
 		} else if elem, ok := IsSetType(dp); ok {
 			varType = elem
+		} else if k, v, ok := IsMapType(dp); ok {
+			varType = namedMapEntry(k, v)
 		} else if !IsErrorType(dp) {
 			tc.errorf(e.Domain.NodeSpan(), "SHR-TYPE-MISMATCH",
-				"`%s` domain must be `Range<T>`, `List<T>`, or `Set<T>`, got `%s`",
+				"`%s` domain must be `Range<T>`, `List<T>`, `Set<T>`, or `Map<K, V>`, got `%s`",
 				e.Kind, tc.displayType(dp))
 		}
 	}

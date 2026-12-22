@@ -1052,10 +1052,11 @@ func containsUnresolvedTypeParamOrInfer(t Type) bool {
 // type violates Sheer's Eq constraint.
 func ContainsMapOrSetInvalidEq(t Type, lookup func(mod, name string) *TypeDeclInfo) (badType Type, badContainer string, found bool) {
 	visited := make(map[string]bool)
-	return containsMapOrSetInvalidEqRec(t, lookup, visited, 0)
+	inProgress := make(map[string]int)
+	return containsMapOrSetInvalidEqRec(t, lookup, visited, inProgress, 0)
 }
 
-func containsMapOrSetInvalidEqRec(t Type, lookup func(mod, name string) *TypeDeclInfo, visited map[string]bool, depth int) (Type, string, bool) {
+func containsMapOrSetInvalidEqRec(t Type, lookup func(mod, name string) *TypeDeclInfo, visited map[string]bool, inProgress map[string]int, depth int) (Type, string, bool) {
 	if t == nil || depth > 64 {
 		return nil, "", false
 	}
@@ -1087,27 +1088,37 @@ func containsMapOrSetInvalidEqRec(t Type, lookup func(mod, name string) *TypeDec
 			}
 		}
 		for _, arg := range v.Args {
-			if bad, cont, ok := containsMapOrSetInvalidEqRec(arg, lookup, visited, depth+1); ok {
+			if bad, cont, ok := containsMapOrSetInvalidEqRec(arg, lookup, visited, inProgress, depth+1); ok {
 				return bad, cont, true
 			}
 		}
 		if lookup == nil {
 			return nil, "", false
 		}
-		key := v.String()
-		if visited[key] {
+		declKey := namedTypeKey(v.Module, v.Name)
+		if inProgress[declKey] >= 2 {
 			return nil, "", false
+		}
+		var cacheKey string
+		if inProgress[declKey] == 0 {
+			cacheKey = v.String()
+			if visited[cacheKey] {
+				return nil, "", false
+			}
 		}
 		decl := lookup(v.Module, v.Name)
 		if decl == nil {
 			return nil, "", false
 		}
-		visited[key] = true
+		inProgress[declKey]++
+		defer func() {
+			inProgress[declKey]--
+		}()
 		switch decl.Kind {
 		case SymStruct:
 			for _, f := range decl.Fields {
 				ft := substituteTypeParams(f.Type, decl.TypeParams, v.Args)
-				if bad, cont, ok := containsMapOrSetInvalidEqRec(ft, lookup, visited, depth+1); ok {
+				if bad, cont, ok := containsMapOrSetInvalidEqRec(ft, lookup, visited, inProgress, depth+1); ok {
 					return bad, cont, true
 				}
 			}
@@ -1115,25 +1126,28 @@ func containsMapOrSetInvalidEqRec(t Type, lookup func(mod, name string) *TypeDec
 			for _, vr := range decl.Variants {
 				for _, pt := range vr.Payload {
 					sub := substituteTypeParams(pt, decl.TypeParams, v.Args)
-					if bad, cont, ok := containsMapOrSetInvalidEqRec(sub, lookup, visited, depth+1); ok {
+					if bad, cont, ok := containsMapOrSetInvalidEqRec(sub, lookup, visited, inProgress, depth+1); ok {
 						return bad, cont, true
 					}
 				}
 			}
 		case SymTypeWrapper:
 			inner := substituteTypeParams(decl.InnerType, decl.TypeParams, v.Args)
-			if bad, cont, ok := containsMapOrSetInvalidEqRec(inner, lookup, visited, depth+1); ok {
+			if bad, cont, ok := containsMapOrSetInvalidEqRec(inner, lookup, visited, inProgress, depth+1); ok {
 				return bad, cont, true
 			}
+		}
+		if cacheKey != "" {
+			visited[cacheKey] = true
 		}
 		return nil, "", false
 	case *FnType:
 		for _, p := range v.Params {
-			if bad, cont, ok := containsMapOrSetInvalidEqRec(p.Type, lookup, visited, depth+1); ok {
+			if bad, cont, ok := containsMapOrSetInvalidEqRec(p.Type, lookup, visited, inProgress, depth+1); ok {
 				return bad, cont, true
 			}
 		}
-		return containsMapOrSetInvalidEqRec(v.Return, lookup, visited, depth+1)
+		return containsMapOrSetInvalidEqRec(v.Return, lookup, visited, inProgress, depth+1)
 	default:
 		return nil, "", false
 	}
@@ -1145,10 +1159,11 @@ func containsMapOrSetInvalidEqRec(t Type, lookup func(mod, name string) *TypeDec
 // composite type transitively containing them.
 func SupportsEquality(t Type, lookup func(mod, name string) *TypeDeclInfo) bool {
 	visited := make(map[string]bool)
-	return supportsEqualityRec(t, lookup, visited, 0)
+	inProgress := make(map[string]int)
+	return supportsEqualityRec(t, lookup, visited, inProgress, 0)
 }
 
-func supportsEqualityRec(t Type, lookup func(mod, name string) *TypeDeclInfo, visited map[string]bool, depth int) bool {
+func supportsEqualityRec(t Type, lookup func(mod, name string) *TypeDeclInfo, visited map[string]bool, inProgress map[string]int, depth int) bool {
 	if t == nil {
 		return false
 	}
@@ -1175,16 +1190,23 @@ func supportsEqualityRec(t Type, lookup func(mod, name string) *TypeDeclInfo, vi
 			return false
 		}
 		for _, arg := range v.Args {
-			if !supportsEqualityRec(arg, lookup, visited, depth+1) {
+			if !supportsEqualityRec(arg, lookup, visited, inProgress, depth+1) {
 				return false
 			}
 		}
 		if lookup == nil {
 			return true
 		}
-		key := v.String()
-		if visited[key] {
+		declKey := namedTypeKey(v.Module, v.Name)
+		if inProgress[declKey] >= 2 {
 			return true
+		}
+		var cacheKey string
+		if inProgress[declKey] == 0 {
+			cacheKey = v.String()
+			if visited[cacheKey] {
+				return true
+			}
 		}
 		decl := lookup(v.Module, v.Name)
 		if decl == nil {
@@ -1193,12 +1215,15 @@ func supportsEqualityRec(t Type, lookup func(mod, name string) *TypeDeclInfo, vi
 		if decl.Kind == SymEffect || decl.Kind == SymActor || decl.Kind == SymInterface {
 			return false
 		}
-		visited[key] = true
+		inProgress[declKey]++
+		defer func() {
+			inProgress[declKey]--
+		}()
 		switch decl.Kind {
 		case SymStruct:
 			for _, f := range decl.Fields {
 				ft := substituteTypeParams(f.Type, decl.TypeParams, v.Args)
-				if !supportsEqualityRec(ft, lookup, visited, depth+1) {
+				if !supportsEqualityRec(ft, lookup, visited, inProgress, depth+1) {
 					return false
 				}
 			}
@@ -1206,16 +1231,19 @@ func supportsEqualityRec(t Type, lookup func(mod, name string) *TypeDeclInfo, vi
 			for _, vr := range decl.Variants {
 				for _, pt := range vr.Payload {
 					sub := substituteTypeParams(pt, decl.TypeParams, v.Args)
-					if !supportsEqualityRec(sub, lookup, visited, depth+1) {
+					if !supportsEqualityRec(sub, lookup, visited, inProgress, depth+1) {
 						return false
 					}
 				}
 			}
 		case SymTypeWrapper:
 			inner := substituteTypeParams(decl.InnerType, decl.TypeParams, v.Args)
-			if !supportsEqualityRec(inner, lookup, visited, depth+1) {
+			if !supportsEqualityRec(inner, lookup, visited, inProgress, depth+1) {
 				return false
 			}
+		}
+		if cacheKey != "" {
+			visited[cacheKey] = true
 		}
 		return true
 	default:

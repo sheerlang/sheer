@@ -30,10 +30,10 @@ const (
 // both public and private struct fields, enum variant payloads, actor constructor
 // parameters, function types, and derived effect handles). Cycle-safe via visited.
 func ContainsSensitive(prog *Program, t Type) bool {
-	return containsSensitiveRec(prog, t, make(map[string]bool))
+	return containsSensitiveRec(prog, t, make(map[string]bool), make(map[string]int))
 }
 
-func containsSensitiveRec(prog *Program, t Type, visited map[string]bool) bool {
+func containsSensitiveRec(prog *Program, t Type, visited map[string]bool, inProgress map[string]int) bool {
 	if t == nil {
 		return false
 	}
@@ -44,24 +44,24 @@ func containsSensitiveRec(prog *Program, t Type, visited map[string]bool) bool {
 
 	switch v := t.(type) {
 	case *FnType:
-		if containsSensitiveRec(prog, v.Return, visited) {
+		if containsSensitiveRec(prog, v.Return, visited, inProgress) {
 			return true
 		}
 		for _, p := range v.Params {
-			if containsSensitiveRec(prog, p.Type, visited) {
+			if containsSensitiveRec(prog, p.Type, visited, inProgress) {
 				return true
 			}
 		}
 		return false
 
 	case *DerivedHandleType:
-		return containsSensitiveRec(prog, v.Effect, visited)
+		return containsSensitiveRec(prog, v.Effect, visited, inProgress)
 
 	case *NamedType:
 		// Check ALL type arguments first: catches Prelude containers (List<ApiToken>)
 		// and arbitrary user generics (Env2<ApiToken>, Box<ApiToken>).
 		for _, arg := range v.Args {
-			if containsSensitiveRec(prog, arg, visited) {
+			if containsSensitiveRec(prog, arg, visited, inProgress) {
 				return true
 			}
 		}
@@ -75,16 +75,26 @@ func containsSensitiveRec(prog *Program, t Type, visited map[string]bool) bool {
 		if decl.Sensitive {
 			return true
 		}
-		key := v.String()
-		if visited[key] {
+		declKey := namedTypeKey(v.Module, v.Name)
+		if inProgress[declKey] >= 2 {
 			return false
 		}
-		visited[key] = true
+		var cacheKey string
+		if inProgress[declKey] == 0 {
+			cacheKey = v.String()
+			if visited[cacheKey] {
+				return false
+			}
+		}
+		inProgress[declKey]++
+		defer func() {
+			inProgress[declKey]--
+		}()
 
 		switch decl.Kind {
 		case SymTypeWrapper:
 			inner := substSensitiveTypeParams(decl.InnerType, decl.TypeParams, v.Args)
-			if containsSensitiveRec(prog, inner, visited) {
+			if containsSensitiveRec(prog, inner, visited, inProgress) {
 				return true
 			}
 		case SymStruct:
@@ -97,7 +107,7 @@ func containsSensitiveRec(prog *Program, t Type, visited map[string]bool) bool {
 					return true
 				}
 				ft := substSensitiveTypeParams(f.Type, decl.TypeParams, v.Args)
-				if containsSensitiveRec(prog, ft, visited) {
+				if containsSensitiveRec(prog, ft, visited, inProgress) {
 					return true
 				}
 			}
@@ -108,7 +118,7 @@ func containsSensitiveRec(prog *Program, t Type, visited map[string]bool) bool {
 				}
 				for _, pt := range vr.Payload {
 					sub := substSensitiveTypeParams(pt, decl.TypeParams, v.Args)
-					if containsSensitiveRec(prog, sub, visited) {
+					if containsSensitiveRec(prog, sub, visited, inProgress) {
 						return true
 					}
 				}
@@ -119,10 +129,13 @@ func containsSensitiveRec(prog *Program, t Type, visited map[string]bool) bool {
 					continue
 				}
 				sub := substSensitiveTypeParams(cp.Type, decl.TypeParams, v.Args)
-				if containsSensitiveRec(prog, sub, visited) {
+				if containsSensitiveRec(prog, sub, visited, inProgress) {
 					return true
 				}
 			}
+		}
+		if cacheKey != "" {
+			visited[cacheKey] = true
 		}
 		return false
 
@@ -141,10 +154,10 @@ func containsSensitiveRec(prog *Program, t Type, visited map[string]bool) bool {
 // Option<fn(ApiToken) -> Unit>, List<fn(ApiToken) -> Unit>, and structs/enums
 // holding callbacks are caught.
 func LeaksAtPolarity(prog *Program, t Type, pol Polarity) bool {
-	return leaksAtPolarityRec(prog, t, pol, make(map[string]bool))
+	return leaksAtPolarityRec(prog, t, pol, make(map[string]bool), make(map[string]int))
 }
 
-func leaksAtPolarityRec(prog *Program, t Type, pol Polarity, visited map[string]bool) bool {
+func leaksAtPolarityRec(prog *Program, t Type, pol Polarity, visited map[string]bool, inProgress map[string]int) bool {
 	if t == nil {
 		return false
 	}
@@ -153,25 +166,24 @@ func leaksAtPolarityRec(prog *Program, t Type, pol Polarity, visited map[string]
 		return false
 	}
 
-	key := fmt.Sprintf("%d:%s", int(pol), t.String())
-	if visited[key] {
-		return false
-	}
-	visited[key] = true
-
 	switch v := t.(type) {
 	case *FnType:
+		key := fmt.Sprintf("%d:%s", int(pol), v.String())
+		if visited[key] {
+			return false
+		}
+		visited[key] = true
 		if pol == PolarityOutward {
 			// Returned closure or mut fn param: invoking it exposes Return outward
 			// and accepts Params inward (or outward as well if mut).
-			if leaksAtPolarityRec(prog, v.Return, PolarityOutward, visited) {
+			if leaksAtPolarityRec(prog, v.Return, PolarityOutward, visited, inProgress) {
 				return true
 			}
 			for _, p := range v.Params {
-				if p.Mutable && leaksAtPolarityRec(prog, p.Type, PolarityOutward, visited) {
+				if p.Mutable && leaksAtPolarityRec(prog, p.Type, PolarityOutward, visited, inProgress) {
 					return true
 				}
-				if leaksAtPolarityRec(prog, p.Type, PolarityInward, visited) {
+				if leaksAtPolarityRec(prog, p.Type, PolarityInward, visited, inProgress) {
 					return true
 				}
 			}
@@ -181,20 +193,20 @@ func leaksAtPolarityRec(prog *Program, t Type, pol Polarity, visited map[string]
 		// Calling the callback passes each parameter outward to the caller, while
 		// its return flows back inward.
 		for _, p := range v.Params {
-			if leaksAtPolarityRec(prog, p.Type, PolarityOutward, visited) {
+			if leaksAtPolarityRec(prog, p.Type, PolarityOutward, visited, inProgress) {
 				return true
 			}
 		}
-		return leaksAtPolarityRec(prog, v.Return, PolarityInward, visited)
+		return leaksAtPolarityRec(prog, v.Return, PolarityInward, visited, inProgress)
 
 	case *DerivedHandleType:
-		return leaksAtPolarityRec(prog, v.Effect, pol, visited)
+		return leaksAtPolarityRec(prog, v.Effect, pol, visited, inProgress)
 
 	case *NamedType:
 		// Always recurse through type arguments at the current polarity (catches
 		// Option<fn(ApiToken) -> Unit>, List<fn(ApiToken) -> Unit>, Env2<ApiToken>, etc.).
 		for _, arg := range v.Args {
-			if leaksAtPolarityRec(prog, arg, pol, visited) {
+			if leaksAtPolarityRec(prog, arg, pol, visited, inProgress) {
 				return true
 			}
 		}
@@ -208,10 +220,26 @@ func leaksAtPolarityRec(prog *Program, t Type, pol Polarity, visited map[string]
 		if pol == PolarityOutward && decl.Sensitive {
 			return true
 		}
+		declKey := fmt.Sprintf("%d:%s", int(pol), namedTypeKey(v.Module, v.Name))
+		if inProgress[declKey] >= 2 {
+			return false
+		}
+		var cacheKey string
+		if inProgress[declKey] == 0 {
+			cacheKey = fmt.Sprintf("%d:%s", int(pol), v.String())
+			if visited[cacheKey] {
+				return false
+			}
+		}
+		inProgress[declKey]++
+		defer func() {
+			inProgress[declKey]--
+		}()
+
 		switch decl.Kind {
 		case SymTypeWrapper:
 			inner := substSensitiveTypeParams(decl.InnerType, decl.TypeParams, v.Args)
-			if leaksAtPolarityRec(prog, inner, pol, visited) {
+			if leaksAtPolarityRec(prog, inner, pol, visited, inProgress) {
 				return true
 			}
 		case SymStruct:
@@ -223,7 +251,7 @@ func leaksAtPolarityRec(prog *Program, t Type, pol Polarity, visited map[string]
 					return true
 				}
 				ft := substSensitiveTypeParams(f.Type, decl.TypeParams, v.Args)
-				if leaksAtPolarityRec(prog, ft, pol, visited) {
+				if leaksAtPolarityRec(prog, ft, pol, visited, inProgress) {
 					return true
 				}
 			}
@@ -234,7 +262,7 @@ func leaksAtPolarityRec(prog *Program, t Type, pol Polarity, visited map[string]
 				}
 				for _, pt := range vr.Payload {
 					sub := substSensitiveTypeParams(pt, decl.TypeParams, v.Args)
-					if leaksAtPolarityRec(prog, sub, pol, visited) {
+					if leaksAtPolarityRec(prog, sub, pol, visited, inProgress) {
 						return true
 					}
 				}
@@ -245,10 +273,13 @@ func leaksAtPolarityRec(prog *Program, t Type, pol Polarity, visited map[string]
 					continue
 				}
 				sub := substSensitiveTypeParams(cp.Type, decl.TypeParams, v.Args)
-				if leaksAtPolarityRec(prog, sub, pol, visited) {
+				if leaksAtPolarityRec(prog, sub, pol, visited, inProgress) {
 					return true
 				}
 			}
+		}
+		if cacheKey != "" {
+			visited[cacheKey] = true
 		}
 		return false
 
@@ -2017,8 +2048,16 @@ func ExtractInterpPaths(raw string) []string {
 	}
 	var paths []string
 	for i := 0; i < len(raw); {
-		if raw[i] == '\\' && i+1 < len(raw) {
-			i += 2
+		if raw[i] == '\\' {
+			if _, nextIdx, ok := cst.DecodeStringEscape(raw, i); ok {
+				i = nextIdx
+				continue
+			}
+			if i+1 < len(raw) {
+				i += 2
+			} else {
+				i++
+			}
 			continue
 		}
 		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {

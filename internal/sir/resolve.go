@@ -111,7 +111,10 @@ func ResolveProgramWithOptions(manifest *Manifest, inputs []*FileInput, opts Che
 	r.pass4ResolveSignatures()
 
 	// Pass 4b: Detect direct value type cycles (SHR-TYPE-CYCLE).
-	r.checkValueTypeCycles()
+	cycleReported := r.checkValueTypeCycles()
+
+	// Pass 4c: Detect inductively uninhabited nominal types & instantiations (SHR-TYPE-UNINHABITED).
+	r.checkInductiveInhabitation(cycleReported)
 
 	// Pass 5: Resolve & Verify impl Blocks (Coherence, Orphan, @sealed, @exclusive, Signatures, Effects).
 	r.pass5ResolveImpls()
@@ -2968,7 +2971,7 @@ type directTypeDep struct {
 	span cst.Span
 }
 
-func (r *resolver) checkValueTypeCycles() {
+func (r *resolver) checkValueTypeCycles() map[*TypeDeclInfo]bool {
 	state := make(map[*TypeDeclInfo]int) // 0=unvisited, 1=visiting, 2=done
 	reported := make(map[*TypeDeclInfo]bool)
 
@@ -3016,6 +3019,7 @@ func (r *resolver) checkValueTypeCycles() {
 			}
 		}
 	}
+	return reported
 }
 
 func (r *resolver) directValueTypeDeps(td *TypeDeclInfo) []directTypeDep {

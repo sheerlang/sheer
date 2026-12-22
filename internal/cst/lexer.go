@@ -265,6 +265,8 @@ func (l *lexer) lexString() {
 			switch esc {
 			case '"', '\\', 'n', 'r', 't', '0', '$':
 				// valid escape
+			case 'u':
+				l.lexUnicodeEscape(escStart)
 			default:
 				l.errorf("SHR-LEX-STR-002", escStart, "invalid escape sequence `\\%c` in string literal", esc)
 			}
@@ -305,6 +307,61 @@ func (l *lexer) lexString() {
 
 	l.errorf("SHR-LEX-STR-001", start, "unterminated string literal")
 	l.emit(TokIllegal, l.src[start.Offset:l.offset], start)
+}
+
+func (l *lexer) lexUnicodeEscape(escStart Pos) {
+	if l.offset >= len(l.src) || l.src[l.offset] != '{' {
+		l.errorf("SHR-LEX-STR-002", escStart, "unicode escape must have the form `\\u{...}` with 1 to 6 hexadecimal digits")
+		return
+	}
+	l.advanceByte() // '{'
+	bodyStart := l.offset
+	closed := false
+	hasUTF8Err := false
+	for l.offset < len(l.src) {
+		ch := l.src[l.offset]
+		if ch == '}' {
+			body := l.src[bodyStart:l.offset]
+			l.advanceByte() // '}'
+			closed = true
+			if !hasUTF8Err {
+				if msg, ok := validateUnicodeEscapeBody(body); !ok {
+					l.errorf("SHR-LEX-STR-002", escStart, "%s", msg)
+				}
+			}
+			break
+		}
+		if ch == '"' || ch == '\n' {
+			break
+		}
+		if _, _, ok := l.advanceRuneChecked(); !ok {
+			hasUTF8Err = true
+		}
+	}
+	if !closed {
+		l.errorf("SHR-LEX-STR-002", escStart, "unterminated unicode escape `\\u{...}` in string literal")
+	}
+}
+
+func validateUnicodeEscapeBody(body string) (string, bool) {
+	if len(body) < 1 || len(body) > 6 {
+		return fmt.Sprintf("unicode escape `\\u{%s}` must contain 1 to 6 hexadecimal digits", body), false
+	}
+	var cp uint32
+	for i := 0; i < len(body); i++ {
+		d, ok := hexDigitValue(body[i])
+		if !ok {
+			return fmt.Sprintf("invalid hexadecimal digit %q in unicode escape `\\u{%s}`", body[i], body), false
+		}
+		cp = (cp << 4) | d
+	}
+	if cp >= 0xD800 && cp <= 0xDFFF {
+		return fmt.Sprintf("unicode escape `\\u{%s}` is a surrogate code point and not a valid Unicode scalar value", body), false
+	}
+	if cp > 0x10FFFF {
+		return fmt.Sprintf("unicode escape `\\u{%s}` exceeds maximum Unicode scalar value U+10FFFF", body), false
+	}
+	return "", true
 }
 
 // isValidInterpolationPath validates that content inside `${...}` matches
@@ -350,19 +407,112 @@ func (l *lexer) hasFractionalPart() bool {
 	return isDigit(l.peek(delta))
 }
 
+func (l *lexer) hasExponentPart() bool {
+	if l.offset >= len(l.src) {
+		return false
+	}
+	c := l.src[l.offset]
+	if c != 'e' && c != 'E' {
+		return false
+	}
+	delta := 1
+	if l.peek(delta) == '+' || l.peek(delta) == '-' {
+		delta++
+	}
+	for l.peek(delta) == '_' {
+		delta++
+	}
+	return isDigit(l.peek(delta))
+}
+
+func validatePrefixedIntLit(lit string) (string, bool) {
+	if len(lit) < 2 || lit[0] != '0' {
+		return fmt.Sprintf("invalid numeric literal %q", lit), false
+	}
+	prefix := lit[1]
+	body := lit[2:]
+	switch prefix {
+	case 'X':
+		return fmt.Sprintf("uppercase hexadecimal prefix '0X' is not allowed in numeric literal %q; use lowercase '0x'", lit), false
+	case 'B':
+		return fmt.Sprintf("uppercase binary prefix '0B' is not allowed in numeric literal %q; use lowercase '0b'", lit), false
+	case 'o', 'O':
+		return fmt.Sprintf("octal numeric literal %q is not supported", lit), false
+	case 'x':
+		if body == "" {
+			return fmt.Sprintf("expected hexadecimal digits after '0x' in numeric literal %q", lit), false
+		}
+		if body[0] == '_' {
+			return fmt.Sprintf("leading underscore is not allowed immediately after '0x' in numeric literal %q", lit), false
+		}
+		if body[len(body)-1] == '_' {
+			return fmt.Sprintf("trailing underscore is not allowed in numeric literal %q", lit), false
+		}
+		if strings.Contains(body, "__") {
+			return fmt.Sprintf("consecutive underscores are not allowed in numeric literal %q", lit), false
+		}
+		for i := 0; i < len(body); i++ {
+			if body[i] != '_' && !isHexDigit(body[i]) {
+				return fmt.Sprintf("invalid hexadecimal digit %q in numeric literal %q", body[i], lit), false
+			}
+		}
+		return "", true
+	case 'b':
+		if body == "" {
+			return fmt.Sprintf("expected binary digits after '0b' in numeric literal %q", lit), false
+		}
+		if body[0] == '_' {
+			return fmt.Sprintf("leading underscore is not allowed immediately after '0b' in numeric literal %q", lit), false
+		}
+		if body[len(body)-1] == '_' {
+			return fmt.Sprintf("trailing underscore is not allowed in numeric literal %q", lit), false
+		}
+		if strings.Contains(body, "__") {
+			return fmt.Sprintf("consecutive underscores are not allowed in numeric literal %q", lit), false
+		}
+		for i := 0; i < len(body); i++ {
+			if body[i] != '_' && !isBinDigit(body[i]) {
+				return fmt.Sprintf("invalid binary digit %q in numeric literal %q", body[i], lit), false
+			}
+		}
+		return "", true
+	default:
+		return fmt.Sprintf("invalid numeric literal %q", lit), false
+	}
+}
+
 func validateNumberLit(lit string, isFloat bool) (string, bool) {
-	intPart := lit
-	fracPart := ""
+	mantissa := lit
+	expPart := ""
+	hasExp := false
 	if isFloat {
-		intPart, fracPart, _ = strings.Cut(lit, ".")
+		if idx := strings.IndexAny(lit, "eE"); idx >= 0 {
+			mantissa = lit[:idx]
+			expPart = lit[idx+1:]
+			hasExp = true
+		}
+	}
+
+	intPart := mantissa
+	fracPart := ""
+	hasDot := false
+	if isFloat {
+		if before, after, ok := strings.Cut(mantissa, "."); ok {
+			intPart = before
+			fracPart = after
+			hasDot = true
+		}
 	}
 
 	if len(intPart) > 1 && intPart[0] == '0' {
 		return fmt.Sprintf("leading zeros are not allowed in numeric literal %q", lit), false
 	}
 	if strings.HasSuffix(intPart, "_") {
-		if isFloat {
+		if hasDot {
 			return fmt.Sprintf("underscore is not allowed immediately before decimal point in numeric literal %q", lit), false
+		}
+		if hasExp {
+			return fmt.Sprintf("underscore is not allowed immediately before exponent in numeric literal %q", lit), false
 		}
 		return fmt.Sprintf("trailing underscore is not allowed in numeric literal %q", lit), false
 	}
@@ -370,11 +520,14 @@ func validateNumberLit(lit string, isFloat bool) (string, bool) {
 		return fmt.Sprintf("consecutive underscores are not allowed in numeric literal %q", lit), false
 	}
 
-	if isFloat {
+	if hasDot {
 		if strings.HasPrefix(fracPart, "_") {
 			return fmt.Sprintf("underscore is not allowed immediately after decimal point in numeric literal %q", lit), false
 		}
 		if strings.HasSuffix(fracPart, "_") {
+			if hasExp {
+				return fmt.Sprintf("underscore is not allowed immediately before exponent in numeric literal %q", lit), false
+			}
 			return fmt.Sprintf("trailing underscore is not allowed in numeric literal %q", lit), false
 		}
 		if strings.Contains(fracPart, "__") {
@@ -382,32 +535,101 @@ func validateNumberLit(lit string, isFloat bool) (string, bool) {
 		}
 	}
 
+	if hasExp {
+		expDigits := expPart
+		if strings.HasPrefix(expDigits, "+") || strings.HasPrefix(expDigits, "-") {
+			expDigits = expDigits[1:]
+		}
+		if expDigits == "" {
+			return fmt.Sprintf("expected exponent digits in numeric literal %q", lit), false
+		}
+		if strings.HasPrefix(expDigits, "_") {
+			return fmt.Sprintf("underscore is not allowed immediately after exponent in numeric literal %q", lit), false
+		}
+		if strings.HasSuffix(expDigits, "_") {
+			return fmt.Sprintf("trailing underscore is not allowed in numeric literal %q", lit), false
+		}
+		if strings.Contains(expDigits, "__") {
+			return fmt.Sprintf("consecutive underscores are not allowed in numeric literal %q", lit), false
+		}
+	}
+
 	return "", true
+}
+
+func (l *lexer) lexPrefixedNumber(start Pos) {
+	l.advanceByte() // '0'
+	l.advanceByte() // prefix char: x/X/b/B/o/O
+	// Consume the longest contiguous run of [0-9a-zA-Z_] without ever entering
+	// hasFractionalPart(), so `0xFF.bitAnd(1)` and `0x0..<0x10` lex cleanly.
+	for l.offset < len(l.src) && isNumCont(l.src[l.offset]) {
+		l.advanceByte()
+	}
+	lit := l.src[start.Offset:l.offset]
+	if msg, ok := validatePrefixedIntLit(lit); !ok {
+		l.errorf("SHR-LEX-NUM-001", start, "%s", msg)
+	}
+	l.emit(TokInt, lit, start)
 }
 
 func (l *lexer) lexNumber() {
 	start := l.pos()
+	if l.src[l.offset] == '0' {
+		switch l.peek(1) {
+		case 'x', 'X', 'b', 'B', 'o', 'O':
+			l.lexPrefixedNumber(start)
+			return
+		}
+	}
+
 	l.advanceByte()
 	for l.offset < len(l.src) && (isDigit(l.src[l.offset]) || l.src[l.offset] == '_') {
 		l.advanceByte()
 	}
+
+	isFloat := false
 	// Only treat '.' as a decimal point when followed by a digit (or `_`+digit),
-	// so range expressions like `0..<n` lex as TokInt, TokRange, TokIdent.
+	// so range expressions like `0..<n` and method calls like `1.toInt64()` lex cleanly.
 	if l.hasFractionalPart() {
+		isFloat = true
 		l.advanceByte() // '.'
 		for l.offset < len(l.src) && (isDigit(l.src[l.offset]) || l.src[l.offset] == '_') {
 			l.advanceByte()
 		}
-		lit := l.src[start.Offset:l.offset]
-		if msg, ok := validateNumberLit(lit, true); !ok {
-			l.errorf("SHR-LEX-NUM-001", start, "%s", msg)
+	}
+
+	// Optional scientific-notation exponent: (e|E)[+|-][0-9_]+
+	if l.hasExponentPart() {
+		isFloat = true
+		l.advanceByte() // 'e' or 'E'
+		if l.offset < len(l.src) && (l.src[l.offset] == '+' || l.src[l.offset] == '-') {
+			l.advanceByte()
 		}
+		for l.offset < len(l.src) && (isDigit(l.src[l.offset]) || l.src[l.offset] == '_') {
+			l.advanceByte()
+		}
+	}
+
+	// Longest-run check: if immediately followed by an ASCII letter (e.g. `1abc`,
+	// `123xyz`, `1.5foo`, `1e`), consume the contiguous `[0-9a-zA-Z_]` run and
+	// diagnose SHR-LEX-NUM-001 instead of splitting into number + identifier.
+	hasTrailingAlpha := false
+	if l.offset < len(l.src) && isASCIIAlpha(l.src[l.offset]) {
+		hasTrailingAlpha = true
+		for l.offset < len(l.src) && isNumCont(l.src[l.offset]) {
+			l.advanceByte()
+		}
+	}
+
+	lit := l.src[start.Offset:l.offset]
+	if hasTrailingAlpha {
+		l.errorf("SHR-LEX-NUM-001", start, "invalid numeric literal %q", lit)
+	} else if msg, ok := validateNumberLit(lit, isFloat); !ok {
+		l.errorf("SHR-LEX-NUM-001", start, "%s", msg)
+	}
+	if isFloat {
 		l.emit(TokFloat, lit, start)
 		return
-	}
-	lit := l.src[start.Offset:l.offset]
-	if msg, ok := validateNumberLit(lit, false); !ok {
-		l.errorf("SHR-LEX-NUM-001", start, "%s", msg)
 	}
 	l.emit(TokInt, lit, start)
 }
@@ -610,6 +832,22 @@ func (l *lexer) lexPunctOrOp() {
 
 func isDigit(b byte) bool {
 	return b >= '0' && b <= '9'
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isHexDigit(b byte) bool {
+	return isDigit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isBinDigit(b byte) bool {
+	return b == '0' || b == '1'
+}
+
+func isNumCont(b byte) bool {
+	return isDigit(b) || isASCIIAlpha(b) || b == '_'
 }
 
 func isIdentStart(b byte) bool {

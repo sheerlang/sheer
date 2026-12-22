@@ -274,8 +274,16 @@ func stringLitMentionsPlaceOverlap(raw string, mutPath []string) ([]string, bool
 		raw = raw[:len(raw)-1]
 	}
 	for i := 0; i < len(raw); {
-		if raw[i] == '\\' && i+1 < len(raw) {
-			i += 2
+		if raw[i] == '\\' {
+			if _, nextIdx, ok := cst.DecodeStringEscape(raw, i); ok {
+				i = nextIdx
+				continue
+			}
+			if i+1 < len(raw) {
+				i += 2
+			} else {
+				i++
+			}
 			continue
 		}
 		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
