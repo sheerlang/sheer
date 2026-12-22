@@ -1,0 +1,724 @@
+@doc("Strict RFC 8259 JSON parser, deterministic canonical serializer, and typed value accessors.")
+module std.encoding.json
+
+import std.collections.{sortString}
+import std.encoding.utf8.{encodeScalar}
+import std.text.conv.{formatFloat64, parseFloat64}
+
+@doc("Maximum permitted nesting depth for JSON arrays and objects.")
+pub const MAX_DEPTH: Int32 = 128
+
+@doc("A parsed or constructed RFC 8259 JSON value.")
+pub enum JsonValue {
+    Null,
+    Bool(Bool),
+    Number(Float64),
+    String(String),
+    Array(List<JsonValue>),
+    Object(Map<String, JsonValue>),
+}
+
+struct ParseValueResult {
+    value: JsonValue,
+    next: Int32,
+}
+
+struct ParseStringResult {
+    value: String,
+    next: Int32,
+}
+
+fn isJsonWs(b: Int32) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn isDigit(b: Int32) -> Bool {
+    return b >= 48 && b <= 57
+}
+
+fn skipWs(s: String, start: Int32) -> Int32 {
+    let n = s.len()
+    let mut i = start
+    while i < n && isJsonWs(s.byteAt(i)) {
+        i += 1
+    }
+    return i
+}
+
+fn hexVal(b: Int32) -> Int32 {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    return -1
+}
+
+fn hexDigitLower(d: Int32) -> Int32 {
+    if d < 10 {
+        return 48 + d
+    }
+    return 87 + d
+}
+
+fn parseHex4(s: String, start: Int32) -> Result<Int32, String> {
+    if s.len() - start < 4 {
+        return Err("truncated unicode escape in JSON string")
+    }
+    let d0 = hexVal(s.byteAt(start))
+    let d1 = hexVal(s.byteAt(start + 1))
+    let d2 = hexVal(s.byteAt(start + 2))
+    let d3 = hexVal(s.byteAt(start + 3))
+    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+        return Err("invalid hex digit in unicode escape")
+    }
+    return Ok(d0 * 4096 + d1 * 256 + d2 * 16 + d3)
+}
+
+fn parseString(s: String, start: Int32) -> Result<ParseStringResult, String> {
+    let n = s.len()
+    if start >= n || s.byteAt(start) != 34 {
+        return Err("expected '\"' at start of JSON string")
+    }
+    let mut i = start + 1
+    let mut out = Bytes.new()
+    while i < n {
+        let b = s.byteAt(i)
+        if b == 34 {
+            match String.fromUtf8(out) {
+                Ok(decoded) => {
+                    return Ok(ParseStringResult { value: decoded, next: i + 1 })
+                },
+                Err(_) => {
+                    return Err("invalid UTF-8 in JSON string")
+                },
+            }
+        }
+        if b < 32 {
+            return Err("unescaped control character in JSON string")
+        }
+        if b == 92 {
+            i += 1
+            if i >= n {
+                return Err("unterminated escape sequence in JSON string")
+            }
+            let esc = s.byteAt(i)
+            if esc == 34 {
+                out.push(34)
+                i += 1
+            } else if esc == 92 {
+                out.push(92)
+                i += 1
+            } else if esc == 47 {
+                out.push(47)
+                i += 1
+            } else if esc == 98 {
+                out.push(8)
+                i += 1
+            } else if esc == 102 {
+                out.push(12)
+                i += 1
+            } else if esc == 110 {
+                out.push(10)
+                i += 1
+            } else if esc == 114 {
+                out.push(13)
+                i += 1
+            } else if esc == 116 {
+                out.push(9)
+                i += 1
+            } else if esc == 117 {
+                i += 1
+                let u1 = parseHex4(s: s, start: i)?
+                i += 4
+                if u1 >= 55296 && u1 <= 56319 {
+                    if n - i < 6 || s.byteAt(i) != 92 || s.byteAt(i + 1) != 117 {
+                        return Err("lone high surrogate in JSON string")
+                    }
+                    let u2 = parseHex4(s: s, start: i + 2)?
+                    if u2 < 56320 || u2 > 57343 {
+                        return Err("invalid low surrogate in JSON string")
+                    }
+                    i += 6
+                    let cp = 65536 + (u1 - 55296) * 1024 + (u2 - 56320)
+                    let encoded = encodeScalar(cp)?
+                    out.append(encoded)
+                } else if u1 >= 56320 && u1 <= 57343 {
+                    return Err("lone low surrogate in JSON string")
+                } else {
+                    let encoded = encodeScalar(u1)?
+                    out.append(encoded)
+                }
+            } else {
+                return Err("invalid escape sequence in JSON string")
+            }
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    return Err("unterminated JSON string")
+}
+
+fn parseNumber(s: String, start: Int32) -> Result<ParseValueResult, String> {
+    let n = s.len()
+    let mut i = start
+    if i < n && s.byteAt(i) == 45 {
+        i += 1
+    }
+    if i >= n {
+        return Err("invalid JSON number")
+    }
+    let firstDigit = s.byteAt(i)
+    if firstDigit == 48 {
+        i += 1
+        if i < n && isDigit(s.byteAt(i)) {
+            return Err("leading zero in JSON number")
+        }
+    } else if firstDigit >= 49 && firstDigit <= 57 {
+        i += 1
+        while i < n && isDigit(s.byteAt(i)) {
+            i += 1
+        }
+    } else {
+        return Err("invalid JSON number")
+    }
+    if i < n && s.byteAt(i) == 46 {
+        i += 1
+        if i >= n || !isDigit(s.byteAt(i)) {
+            return Err("invalid fraction in JSON number")
+        }
+        while i < n && isDigit(s.byteAt(i)) {
+            i += 1
+        }
+    }
+    if i < n && (s.byteAt(i) == 101 || s.byteAt(i) == 69) {
+        i += 1
+        if i < n && (s.byteAt(i) == 43 || s.byteAt(i) == 45) {
+            i += 1
+        }
+        if i >= n || !isDigit(s.byteAt(i)) {
+            return Err("invalid exponent in JSON number")
+        }
+        while i < n && isDigit(s.byteAt(i)) {
+            i += 1
+        }
+    }
+    let numStr = s.slice(start..<i)
+    match parseFloat64(numStr) {
+        Ok(num) => {
+            if !num.isFinite() {
+                return Err("JSON number out of finite Float64 range")
+            }
+            return Ok(ParseValueResult { value: JsonValue.Number(num), next: i })
+        },
+        Err(_) => {
+            return Err("JSON number out of finite Float64 range")
+        },
+    }
+}
+
+fn parseArray(s: String, start: Int32, depth: Int32) -> Result<ParseValueResult, String> {
+    let nextDepth = depth + 1
+    if nextDepth > MAX_DEPTH {
+        return Err("JSON nesting depth exceeds maximum")
+    }
+    let n = s.len()
+    let mut i = skipWs(s: s, start: start + 1)
+    let mut items: List<JsonValue> = List.new()
+    if i < n && s.byteAt(i) == 93 {
+        return Ok(ParseValueResult { value: JsonValue.Array(items), next: i + 1 })
+    }
+    let mut done = false
+    while !done {
+        if i >= n {
+            return Err("unterminated JSON array")
+        }
+        let elem = parseValue(s: s, start: i, depth: nextDepth)?
+        items.push(elem.value)
+        i = skipWs(s: s, start: elem.next)
+        if i >= n {
+            return Err("unterminated JSON array")
+        }
+        let sep = s.byteAt(i)
+        if sep == 44 {
+            i = skipWs(s: s, start: i + 1)
+        } else if sep == 93 {
+            i += 1
+            done = true
+        } else {
+            return Err("expected ',' or ']' in JSON array")
+        }
+    }
+    return Ok(ParseValueResult { value: JsonValue.Array(items), next: i })
+}
+
+fn parseObject(s: String, start: Int32, depth: Int32) -> Result<ParseValueResult, String> {
+    let nextDepth = depth + 1
+    if nextDepth > MAX_DEPTH {
+        return Err("JSON nesting depth exceeds maximum")
+    }
+    let n = s.len()
+    let mut i = skipWs(s: s, start: start + 1)
+    let mut obj: Map<String, JsonValue> = Map.new()
+    if i < n && s.byteAt(i) == 125 {
+        return Ok(ParseValueResult { value: JsonValue.Object(obj), next: i + 1 })
+    }
+    let mut done = false
+    while !done {
+        if i >= n {
+            return Err("unterminated JSON object")
+        }
+        if s.byteAt(i) != 34 {
+            return Err("expected string key in JSON object")
+        }
+        let keyRes = parseString(s: s, start: i)?
+        if obj.containsKey(keyRes.value) {
+            return Err("duplicate key in JSON object")
+        }
+        i = skipWs(s: s, start: keyRes.next)
+        if i >= n || s.byteAt(i) != 58 {
+            return Err("expected ':' after JSON object key")
+        }
+        i = skipWs(s: s, start: i + 1)
+        if i >= n {
+            return Err("unexpected end of JSON object value")
+        }
+        let valRes = parseValue(s: s, start: i, depth: nextDepth)?
+        obj.insert(key: keyRes.value, value: valRes.value)
+        i = skipWs(s: s, start: valRes.next)
+        if i >= n {
+            return Err("unterminated JSON object")
+        }
+        let sep = s.byteAt(i)
+        if sep == 44 {
+            i = skipWs(s: s, start: i + 1)
+        } else if sep == 125 {
+            i += 1
+            done = true
+        } else {
+            return Err("expected ',' or '}' in JSON object")
+        }
+    }
+    return Ok(ParseValueResult { value: JsonValue.Object(obj), next: i })
+}
+
+fn parseValue(s: String, start: Int32, depth: Int32) -> Result<ParseValueResult, String> {
+    let n = s.len()
+    if start >= n {
+        return Err("unexpected end of JSON input")
+    }
+    let b = s.byteAt(start)
+    if b == 110 {
+        if n - start >= 4 && s.byteAt(start + 1) == 117 && s.byteAt(start + 2) == 108 && s.byteAt(
+            start + 3,
+        ) == 108 {
+            return Ok(ParseValueResult { value: JsonValue.Null, next: start + 4 })
+        }
+        return Err("invalid JSON literal")
+    }
+    if b == 116 {
+        if n - start >= 4 && s.byteAt(start + 1) == 114 && s.byteAt(start + 2) == 117 && s.byteAt(
+            start + 3,
+        ) == 101 {
+            return Ok(ParseValueResult { value: JsonValue.Bool(true), next: start + 4 })
+        }
+        return Err("invalid JSON literal")
+    }
+    if b == 102 {
+        if n - start >= 5 && s.byteAt(start + 1) == 97 && s.byteAt(start + 2) == 108 && s.byteAt(
+            start + 3,
+        ) == 115 && s.byteAt(start + 4) == 101 {
+            return Ok(ParseValueResult { value: JsonValue.Bool(false), next: start + 5 })
+        }
+        return Err("invalid JSON literal")
+    }
+    if b == 34 {
+        let strRes = parseString(s: s, start: start)?
+        return Ok(ParseValueResult { value: JsonValue.String(strRes.value), next: strRes.next })
+    }
+    if b == 91 {
+        return parseArray(s: s, start: start, depth: depth)
+    }
+    if b == 123 {
+        return parseObject(s: s, start: start, depth: depth)
+    }
+    if b == 45 || isDigit(b) {
+        return parseNumber(s: s, start: start)
+    }
+    return Err("unexpected character in JSON value")
+}
+
+@doc("Parses a strict RFC 8259 JSON text into a JsonValue, rejecting duplicate keys, invalid surrogates, and depth exceeding MAX_DEPTH.")
+pub fn parse(input: String) -> Result<JsonValue, String>
+    ensures input.len() == 0 implies result.isErr()
+{
+    let start = skipWs(s: input, start: 0)
+    if start >= input.len() {
+        return Err("unexpected end of JSON input")
+    }
+    let parsed = parseValue(s: input, start: start, depth: 0)?
+    let endPos = skipWs(s: input, start: parsed.next)
+    if endPos != input.len() {
+        return Err("trailing characters after JSON value")
+    }
+    return Ok(parsed.value)
+}
+
+fn formatJsonNumber(n: Float64) -> Result<String, String> {
+    if !n.isFinite() {
+        return Err("cannot serialize non-finite Float64 to JSON")
+    }
+    if n == 0.0 {
+        return Ok("0")
+    }
+    let s = formatFloat64(n)
+    if !s.contains("e") && s.endsWith(".0") {
+        return Ok(s.slice(0..<(s.len() - 2)))
+    }
+    return Ok(s)
+}
+
+fn writeSpaces(mut out: Bytes, count: Int32) -> Unit {
+    let mut i: Int32 = 0
+    while i < count {
+        out.push(32)
+        i += 1
+    }
+}
+
+fn writeJsonString(mut out: Bytes, s: String) -> Unit {
+    out.push(34)
+    let n = s.len()
+    let mut i: Int32 = 0
+    while i < n {
+        let b = s.byteAt(i)
+        if b == 34 {
+            out.push(92)
+            out.push(34)
+        } else if b == 92 {
+            out.push(92)
+            out.push(92)
+        } else if b == 8 {
+            out.push(92)
+            out.push(98)
+        } else if b == 12 {
+            out.push(92)
+            out.push(102)
+        } else if b == 10 {
+            out.push(92)
+            out.push(110)
+        } else if b == 13 {
+            out.push(92)
+            out.push(114)
+        } else if b == 9 {
+            out.push(92)
+            out.push(116)
+        } else if b >= 0 && b < 32 {
+            out.push(92)
+            out.push(117)
+            out.push(48)
+            out.push(48)
+            out.push(hexDigitLower(b / 16))
+            out.push(hexDigitLower(b % 16))
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push(34)
+}
+
+fn writeJsonValue(mut out: Bytes, val: JsonValue, depth: Int32, pretty: Bool, indent: Int32) -> Result<Unit, String> {
+    match val {
+        JsonValue.Null => {
+            out.append("null".toBytes())
+            return Ok(())
+        },
+        JsonValue.Bool(b) => {
+            if b {
+                out.append("true".toBytes())
+            } else {
+                out.append("false".toBytes())
+            }
+            return Ok(())
+        },
+        JsonValue.Number(n) => {
+            let formatted = formatJsonNumber(n)?
+            out.append(formatted.toBytes())
+            return Ok(())
+        },
+        JsonValue.String(s) => {
+            writeJsonString(out: mut out, s: s)
+            return Ok(())
+        },
+        JsonValue.Array(items) => {
+            let nextDepth = depth + 1
+            if nextDepth > MAX_DEPTH {
+                return Err("JSON nesting depth exceeds maximum")
+            }
+            let count = items.len()
+            if count == 0 {
+                out.push(91)
+                out.push(93)
+                return Ok(())
+            }
+            out.push(91)
+            let mut i: Int32 = 0
+            while i < count {
+                if i > 0 {
+                    out.push(44)
+                }
+                if pretty {
+                    out.push(10)
+                    writeSpaces(out: mut out, count: nextDepth * indent)
+                }
+                writeJsonValue(
+                    out: mut out,
+                    val: items[i],
+                    depth: nextDepth,
+                    pretty: pretty,
+                    indent: indent,
+                )?
+                i += 1
+            }
+            if pretty {
+                out.push(10)
+                writeSpaces(out: mut out, count: depth * indent)
+            }
+            out.push(93)
+            return Ok(())
+        },
+        JsonValue.Object(obj) => {
+            let nextDepth = depth + 1
+            if nextDepth > MAX_DEPTH {
+                return Err("JSON nesting depth exceeds maximum")
+            }
+            if obj.isEmpty() {
+                out.push(123)
+                out.push(125)
+                return Ok(())
+            }
+            let keys = sortString(obj.keys())
+            let count = keys.len()
+            out.push(123)
+            let mut i: Int32 = 0
+            while i < count {
+                if i > 0 {
+                    out.push(44)
+                }
+                if pretty {
+                    out.push(10)
+                    writeSpaces(out: mut out, count: nextDepth * indent)
+                }
+                let k = keys[i]
+                writeJsonString(out: mut out, s: k)
+                out.push(58)
+                if pretty {
+                    out.push(32)
+                }
+                match obj.get(k) {
+                    Some(v) => {
+                        writeJsonValue(
+                            out: mut out,
+                            val: v,
+                            depth: nextDepth,
+                            pretty: pretty,
+                            indent: indent,
+                        )?
+                    },
+                    None => {
+                        assert false
+                    },
+                }
+                i += 1
+            }
+            if pretty {
+                out.push(10)
+                writeSpaces(out: mut out, count: depth * indent)
+            }
+            out.push(125)
+            return Ok(())
+        },
+    }
+}
+
+@doc("Serializes a JsonValue to compact canonical JSON with lexicographically sorted object keys.")
+pub fn stringify(val: JsonValue) -> Result<String, String>
+    ensures match result {
+        Ok(s) => s.len() >= 1,
+        Err(_) => true,
+    }
+{
+    let mut out = Bytes.new()
+    writeJsonValue(
+        out: mut out,
+        val: val,
+        depth: 0,
+        pretty: false,
+        indent: 0,
+    )?
+    return String.fromUtf8(out)
+}
+
+@doc("Serializes a JsonValue to pretty-printed canonical JSON with indent spaces per level and lexicographically sorted object keys.")
+pub fn stringifyPretty(val: JsonValue, indent: Int32) -> Result<String, String>
+    requires indent >= 0 && indent <= 16
+    ensures match result {
+        Ok(s) => s.len() >= 1,
+        Err(_) => true,
+    }
+{
+    let mut out = Bytes.new()
+    writeJsonValue(
+        out: mut out,
+        val: val,
+        depth: 0,
+        pretty: true,
+        indent: indent,
+    )?
+    return String.fromUtf8(out)
+}
+
+@doc("Reports whether val is JsonValue.Null.")
+pub fn isNull(val: JsonValue) -> Bool
+    ensures result == match val {
+        JsonValue.Null => true,
+        _ => false,
+    }
+{
+    match val {
+        JsonValue.Null => {
+            return true
+        },
+        _ => {
+            return false
+        },
+    }
+}
+
+@doc("Extracts the Bool payload if val is JsonValue.Bool, otherwise returns None.")
+pub fn asBool(val: JsonValue) -> Option<Bool>
+    ensures match val {
+        JsonValue.Bool(b) => result == Some(b),
+        _ => result == None,
+    }
+{
+    match val {
+        JsonValue.Bool(b) => {
+            return Some(b)
+        },
+        _ => {
+            return None
+        },
+    }
+}
+
+@doc("Extracts the Float64 payload if val is JsonValue.Number, otherwise returns None.")
+pub fn asNumber(val: JsonValue) -> Option<Float64>
+    ensures match val {
+        JsonValue.Number(_) => result.isSome(),
+        _ => result.isNone(),
+    }
+{
+    match val {
+        JsonValue.Number(n) => {
+            return Some(n)
+        },
+        _ => {
+            return None
+        },
+    }
+}
+
+@doc("Extracts the String payload if val is JsonValue.String, otherwise returns None.")
+pub fn asString(val: JsonValue) -> Option<String>
+    ensures match val {
+        JsonValue.String(s) => result == Some(s),
+        _ => result == None,
+    }
+{
+    match val {
+        JsonValue.String(s) => {
+            return Some(s)
+        },
+        _ => {
+            return None
+        },
+    }
+}
+
+@doc("Extracts the element list if val is JsonValue.Array, otherwise returns None.")
+pub fn asArray(val: JsonValue) -> Option<List<JsonValue>>
+    ensures match val {
+        JsonValue.Array(_) => result.isSome(),
+        _ => result.isNone(),
+    }
+{
+    match val {
+        JsonValue.Array(xs) => {
+            return Some(xs)
+        },
+        _ => {
+            return None
+        },
+    }
+}
+
+@doc("Extracts the key-value map if val is JsonValue.Object, otherwise returns None.")
+pub fn asObject(val: JsonValue) -> Option<Map<String, JsonValue>>
+    ensures match val {
+        JsonValue.Object(_) => result.isSome(),
+        _ => result.isNone(),
+    }
+{
+    match val {
+        JsonValue.Object(m) => {
+            return Some(m)
+        },
+        _ => {
+            return None
+        },
+    }
+}
+
+@doc("Looks up key in val if val is JsonValue.Object, otherwise returns None.")
+pub fn getField(val: JsonValue, key: String) -> Option<JsonValue>
+    ensures match val {
+        JsonValue.Object(_) => true,
+        _ => result.isNone(),
+    }
+{
+    match val {
+        JsonValue.Object(m) => {
+            return m.get(key)
+        },
+        _ => {
+            return None
+        },
+    }
+}
+
+@doc("Returns the element at index if val is JsonValue.Array and index is in bounds, otherwise returns None.")
+pub fn getIndex(val: JsonValue, index: Int32) -> Option<JsonValue>
+    ensures match val {
+        JsonValue.Array(xs) => result.isSome() == (index >= 0 && index < xs.len()),
+        _ => result.isNone(),
+    }
+{
+    match val {
+        JsonValue.Array(xs) => {
+            if index < 0 || index >= xs.len() {
+                return None
+            }
+            return xs.get(index)
+        },
+        _ => {
+            return None
+        },
+    }
+}

@@ -39,6 +39,10 @@ var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
 		TestFile:   "internal/codegen/m3a_encodings_diff_test.go",
 		OracleNote: "Go encoding/hex oracle cross-backend differential suite covering RFC 4648 base16 lowercase/uppercase encode and strict decode.",
 	},
+	"std.encoding.json": {
+		TestFile:   "internal/codegen/m3a_json_diff_test.go",
+		OracleNote: "Go encoding/json oracle plus RFC 8259 / JSONTestSuite cross-backend differential suite covering strict JSON parsing, canonical stringify/stringifyPretty, and typed accessors.",
+	},
 	"std.encoding.utf8": {
 		TestFile:   "internal/codegen/m3a_encodings_diff_test.go",
 		OracleNote: "Go unicode/utf8 oracle cross-backend differential suite covering strict RFC 3629 UTF-8 scalar codecs and maximal-subpart lossy decoding.",

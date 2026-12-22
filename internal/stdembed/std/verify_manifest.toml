@@ -20,6 +20,11 @@ file = "std/encoding/hex.sheer"
 verify_level = "l2_algo_checked"
 rationale = "Strict RFC 4648 base16 hex codec verified via Z3 ContractsOnly plus Go encoding/hex oracle differential tests."
 
+[modules."std.encoding.json"]
+file = "std/encoding/json.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Strict RFC 8259 JSON parser with duplicate-key and lone-surrogate rejection plus deterministic canonical serializer verified via Z3 ContractsOnly plus Go encoding/json and RFC 8259 / JSONTestSuite differential tests."
+
 [modules."std.encoding.utf8"]
 file = "std/encoding/utf8.sheer"
 verify_level = "l2_algo_checked"
