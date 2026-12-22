@@ -1,0 +1,261 @@
+@doc("Pure Sheer FIPS 180-4 SHA-256 cryptographic hash implementation using streaming 64-byte block processing.")
+module std.crypto.sha256
+
+import std.encoding.hex.{encode as hexEncode}
+
+@doc("Length of a SHA-256 digest in bytes.")
+pub const DIGEST_LEN: Int32 = 32
+
+@doc("Block size of SHA-256 in bytes.")
+pub const BLOCK_LEN: Int32 = 64
+
+const MASK32: Int64 = 4294967295
+
+struct Sha256State {
+    h0: Int64,
+    h1: Int64,
+    h2: Int64,
+    h3: Int64,
+    h4: Int64,
+    h5: Int64,
+    h6: Int64,
+    h7: Int64,
+}
+
+fn sha256K() -> List<Int64> {
+    return [
+        0x428A2F98,
+        0x71374491,
+        0xB5C0FBCF,
+        0xE9B5DBA5,
+        0x3956C25B,
+        0x59F111F1,
+        0x923F82A4,
+        0xAB1C5ED5,
+        0xD807AA98,
+        0x12835B01,
+        0x243185BE,
+        0x550C7DC3,
+        0x72BE5D74,
+        0x80DEB1FE,
+        0x9BDC06A7,
+        0xC19BF174,
+        0xE49B69C1,
+        0xEFBE4786,
+        0x0FC19DC6,
+        0x240CA1CC,
+        0x2DE92C6F,
+        0x4A7484AA,
+        0x5CB0A9DC,
+        0x76F988DA,
+        0x983E5152,
+        0xA831C66D,
+        0xB00327C8,
+        0xBF597FC7,
+        0xC6E00BF3,
+        0xD5A79147,
+        0x06CA6351,
+        0x14292967,
+        0x27B70A85,
+        0x2E1B2138,
+        0x4D2C6DFC,
+        0x53380D13,
+        0x650A7354,
+        0x766A0ABB,
+        0x81C2C92E,
+        0x92722C85,
+        0xA2BFE8A1,
+        0xA81A664B,
+        0xC24B8B70,
+        0xC76C51A3,
+        0xD192E819,
+        0xD6990624,
+        0xF40E3585,
+        0x106AA070,
+        0x19A4C116,
+        0x1E376C08,
+        0x2748774C,
+        0x34B0BCB5,
+        0x391C0CB3,
+        0x4ED8AA4A,
+        0x5B9CCA4F,
+        0x682E6FF3,
+        0x748F82EE,
+        0x78A5636F,
+        0x84C87814,
+        0x8CC70208,
+        0x90BEFFFA,
+        0xA4506CEB,
+        0xBEF9A3F7,
+        0xC67178F2,
+    ]
+}
+
+fn rotr32(x: Int64, r: Int32) -> Int64 {
+    return x.shrU(r).bitOr(x.shl(32 - r)).bitAnd(MASK32)
+}
+
+fn readBeU32(data: Bytes, offset: Int32) -> Int64 {
+    let b0 = Int64.fromInt32(data.byteAt(offset))
+    let b1 = Int64.fromInt32(data.byteAt(offset + 1))
+    let b2 = Int64.fromInt32(data.byteAt(offset + 2))
+    let b3 = Int64.fromInt32(data.byteAt(offset + 3))
+    return b0.shl(24).bitOr(b1.shl(16)).bitOr(b2.shl(8)).bitOr(b3)
+}
+
+fn compressBlock(st: Sha256State, k: List<Int64>, data: Bytes, offset: Int32) -> Sha256State {
+    let mut w: List<Int64> = []
+    let mut j: Int32 = 0
+    while j < 16 {
+        w.push(readBeU32(data: data, offset: offset + j * 4))
+        j += 1
+    }
+    while j < 64 {
+        let w15 = w[j - 15]
+        let s0 = rotr32(x: w15, r: 7).bitXor(rotr32(x: w15, r: 18)).bitXor(w15.shrU(3))
+        let w2 = w[j - 2]
+        let s1 = rotr32(x: w2, r: 17).bitXor(rotr32(x: w2, r: 19)).bitXor(w2.shrU(10))
+        let wj = (w[j - 16] + s0 + w[j - 7] + s1).bitAnd(MASK32)
+        w.push(wj)
+        j += 1
+    }
+
+    let mut a = st.h0
+    let mut b = st.h1
+    let mut c = st.h2
+    let mut d = st.h3
+    let mut e = st.h4
+    let mut f = st.h5
+    let mut g = st.h6
+    let mut h = st.h7
+
+    let mut i: Int32 = 0
+    while i < 64 {
+        let s1 = rotr32(x: e, r: 6).bitXor(rotr32(x: e, r: 11)).bitXor(rotr32(x: e, r: 25))
+        let ch = e.bitAnd(f).bitXor(e.bitNot().bitAnd(MASK32).bitAnd(g))
+        let temp1 = (h + s1 + ch + k[i] + w[i]).bitAnd(MASK32)
+        let s0 = rotr32(x: a, r: 2).bitXor(rotr32(x: a, r: 13)).bitXor(rotr32(x: a, r: 22))
+        let maj = a.bitAnd(b).bitXor(a.bitAnd(c)).bitXor(b.bitAnd(c))
+        let temp2 = (s0 + maj).bitAnd(MASK32)
+
+        h = g
+        g = f
+        f = e
+        e = (d + temp1).bitAnd(MASK32)
+        d = c
+        c = b
+        b = a
+        a = (temp1 + temp2).bitAnd(MASK32)
+        i += 1
+    }
+
+    return Sha256State {
+        h0: (st.h0 + a).bitAnd(MASK32),
+        h1: (st.h1 + b).bitAnd(MASK32),
+        h2: (st.h2 + c).bitAnd(MASK32),
+        h3: (st.h3 + d).bitAnd(MASK32),
+        h4: (st.h4 + e).bitAnd(MASK32),
+        h5: (st.h5 + f).bitAnd(MASK32),
+        h6: (st.h6 + g).bitAnd(MASK32),
+        h7: (st.h7 + h).bitAnd(MASK32),
+    }
+}
+
+@doc("Computes the 32-byte FIPS 180-4 SHA-256 digest of data.")
+pub fn hash(data: Bytes) -> Bytes
+    ensures result.len() == 32
+{
+    let k = sha256K()
+    let mut st = Sha256State {
+        h0: 0x6A09E667,
+        h1: 0xBB67AE85,
+        h2: 0x3C6EF372,
+        h3: 0xA54FF53A,
+        h4: 0x510E527F,
+        h5: 0x9B05688C,
+        h6: 0x1F83D9AB,
+        h7: 0x5BE0CD19,
+    }
+
+    let n = data.len()
+    let mut offset: Int32 = 0
+    while n - offset >= BLOCK_LEN {
+        st = compressBlock(
+            st: st,
+            k: k,
+            data: data,
+            offset: offset,
+        )
+        offset += BLOCK_LEN
+    }
+
+    let rem = n - offset
+    let mut tailLen: Int32 = 128
+    if rem < 56 {
+        tailLen = 64
+    }
+    let mut tail = Bytes.withCapacity(tailLen)
+    let mut r: Int32 = 0
+    while r < rem {
+        tail.push(data.byteAt(offset + r))
+        r += 1
+    }
+    tail.push(128)
+    let padZeros = tailLen - rem - 9
+    let mut z: Int32 = 0
+    while z < padZeros {
+        tail.push(0)
+        z += 1
+    }
+    let bitLen: Int64 = Int64.fromInt32(n) * 8
+    tail.push(Int32.truncFrom(bitLen.shrU(56).bitAnd(255)))
+    tail.push(Int32.truncFrom(bitLen.shrU(48).bitAnd(255)))
+    tail.push(Int32.truncFrom(bitLen.shrU(40).bitAnd(255)))
+    tail.push(Int32.truncFrom(bitLen.shrU(32).bitAnd(255)))
+    tail.push(Int32.truncFrom(bitLen.shrU(24).bitAnd(255)))
+    tail.push(Int32.truncFrom(bitLen.shrU(16).bitAnd(255)))
+    tail.push(Int32.truncFrom(bitLen.shrU(8).bitAnd(255)))
+    tail.push(Int32.truncFrom(bitLen.bitAnd(255)))
+
+    st = compressBlock(
+        st: st,
+        k: k,
+        data: tail,
+        offset: 0,
+    )
+    if tailLen == 128 {
+        st = compressBlock(
+            st: st,
+            k: k,
+            data: tail,
+            offset: 64,
+        )
+    }
+
+    let words: List<Int64> = [st.h0, st.h1, st.h2, st.h3, st.h4, st.h5, st.h6, st.h7]
+    let mut out = Bytes.withCapacity(DIGEST_LEN)
+    let mut i: Int32 = 0
+    while i < 8 {
+        let word = words[i]
+        out.push(Int32.truncFrom(word.shrU(24).bitAnd(255)))
+        out.push(Int32.truncFrom(word.shrU(16).bitAnd(255)))
+        out.push(Int32.truncFrom(word.shrU(8).bitAnd(255)))
+        out.push(Int32.truncFrom(word.bitAnd(255)))
+        i += 1
+    }
+    return out
+}
+
+@doc("Computes the 32-byte FIPS 180-4 SHA-256 digest of a UTF-8 string's raw bytes.")
+pub fn hashString(s: String) -> Bytes
+    ensures result.len() == 32
+{
+    return hash(s.toBytes())
+}
+
+@doc("Computes the FIPS 180-4 SHA-256 digest of data encoded as a 64-character lowercase hexadecimal string.")
+pub fn hashHex(data: Bytes) -> String
+    ensures result.len() == 64
+{
+    return hexEncode(hash(data))
+}

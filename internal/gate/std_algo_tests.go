@@ -38,6 +38,26 @@ var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
 		ExpectedOracleImport: "slices",
 		OracleNote:           "Go slices stdlib oracle cross-backend differential suite covering Deque, stable merge sort, binary search, dedup, and list combinators.",
 	},
+	"std.crypto.constant_time": {
+		TestFile:             "internal/codegen/m3b_crypto_diff_test.go",
+		ExpectedOracleImport: "crypto/subtle",
+		OracleNote:           "Go crypto/subtle oracle cross-backend differential suite covering branchless constantTimeEq, constantTimeByteEq, and constantTimeSelect.",
+	},
+	"std.crypto.hkdf": {
+		TestFile:             "internal/codegen/m3b_crypto_diff_test.go",
+		ExpectedOracleImport: "crypto/hkdf",
+		OracleNote:           "Go crypto/hkdf oracle and RFC 5869 Appendix A cross-backend differential suite covering extractSha256, expandSha256, deriveSha256, zero-length, max-length 8160, and error bounds.",
+	},
+	"std.crypto.hmac": {
+		TestFile:             "internal/codegen/m3b_crypto_diff_test.go",
+		ExpectedOracleImport: "crypto/hmac",
+		OracleNote:           "Go crypto/hmac oracle and RFC 4231 cases 1-7 cross-backend differential suite covering sha256, sha256Hex, and verifySha256 across short, block-size, and over-block keys.",
+	},
+	"std.crypto.sha256": {
+		TestFile:             "internal/codegen/m3b_crypto_diff_test.go",
+		ExpectedOracleImport: "crypto/sha256",
+		OracleNote:           "Go crypto/sha256 oracle and NIST FIPS 180-4 cross-backend differential suite covering hash, hashString, hashHex, 55/56/63/64/65/119/120/128-byte boundaries, and 1,000,000 'a' codegen test.",
+	},
 	"std.encoding.base64": {
 		TestFile:             "internal/codegen/m3a_encodings_diff_test.go",
 		ExpectedOracleImport: "encoding/base64",

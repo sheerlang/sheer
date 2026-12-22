@@ -1,0 +1,76 @@
+@doc("Pure Sheer RFC 5869 HKDF-SHA256 key derivation function (Extract, Expand, and one-shot Derive).")
+module std.crypto.hkdf
+
+import std.crypto.hmac.{sha256 as hmacSha256}
+import std.crypto.sha256.{DIGEST_LEN}
+
+@doc("Maximum RFC 5869 HKDF-SHA256 output length in bytes (255 * 32).")
+pub const MAX_OUTPUT_LEN: Int32 = 8160
+
+@doc("Performs RFC 5869 §2.2 HKDF-Extract using HMAC-SHA256. Empty salt is treated as 32 zero bytes.")
+pub fn extractSha256(salt: Bytes, ikm: Bytes) -> Bytes
+    ensures result.len() == 32
+{
+    let mut effectiveSalt = salt
+    if effectiveSalt.len() == 0 {
+        let mut zeros = Bytes.withCapacity(DIGEST_LEN)
+        let mut i: Int32 = 0
+        while i < DIGEST_LEN {
+            zeros.push(0)
+            i += 1
+        }
+        effectiveSalt = zeros
+    }
+    return hmacSha256(key: effectiveSalt, msg: ikm)
+}
+
+@doc("Performs RFC 5869 §2.3 HKDF-Expand using HMAC-SHA256. Rejects prk shorter than 32 bytes or length outside [0, 8160].")
+pub fn expandSha256(prk: Bytes, info: Bytes, length: Int32) -> Result<Bytes, String>
+    ensures (length < 0 || length > 8160 || prk.len() < 32) implies result.isErr()
+    ensures match result {
+        Ok(b) => b.len() == length,
+        Err(_) => true,
+    }
+{
+    if prk.len() < DIGEST_LEN {
+        return Err("hkdf prk length must be at least 32 bytes")
+    }
+    if length < 0 || length > MAX_OUTPUT_LEN {
+        return Err("hkdf output length out of range [0, 8160]")
+    }
+    if length == 0 {
+        return Ok(Bytes.new())
+    }
+    let blocks = (length + DIGEST_LEN - 1) / DIGEST_LEN
+    let mut okm = Bytes.withCapacity(length)
+    let mut tPrev = Bytes.new()
+    let mut counter: Int32 = 1
+    while counter <= blocks {
+        let mut input = Bytes.new()
+        input.append(tPrev)
+        input.append(info)
+        input.push(counter)
+        tPrev = hmacSha256(key: prk, msg: input)
+        okm.append(tPrev)
+        counter += 1
+    }
+    if okm.len() > length {
+        return Ok(okm.slice(0..<length))
+    }
+    return Ok(okm)
+}
+
+@doc("Performs RFC 5869 HKDF-Extract followed by HKDF-Expand using HMAC-SHA256.")
+pub fn deriveSha256(salt: Bytes, ikm: Bytes, info: Bytes, length: Int32) -> Result<Bytes, String>
+    ensures (length < 0 || length > 8160) implies result.isErr()
+    ensures match result {
+        Ok(b) => b.len() == length,
+        Err(_) => true,
+    }
+{
+    if length < 0 || length > MAX_OUTPUT_LEN {
+        return Err("hkdf output length out of range [0, 8160]")
+    }
+    let prk = extractSha256(salt: salt, ikm: ikm)
+    return expandSha256(prk: prk, info: info, length: length)
+}

@@ -1,0 +1,38 @@
+@doc("Pure Sheer constant-time comparison and selection primitives. Eliminates data-dependent early-return branches at the algorithm level; note that Sheer executes on immutable value types in a managed/compiled runtime, so compiler codegen or hardware microarchitecture may still introduce timing variations.")
+module std.crypto.constant_time
+
+@doc("Compares two byte sequences for equality without short-circuiting on byte mismatch. Returns false immediately when lengths differ.")
+pub fn constantTimeEq(a: Bytes, b: Bytes) -> Bool
+    ensures (a.len() != b.len()) implies !result
+{
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let mut diff: Int32 = 0
+    let mut i: Int32 = 0
+    while i < n {
+        diff = diff.bitOr(a.byteAt(i).bitXor(b.byteAt(i)))
+        i += 1
+    }
+    return diff == 0
+}
+
+@doc("Returns 1 if bytes a and b (in [0, 255]) are equal, or 0 otherwise, without data-dependent branches.")
+pub fn constantTimeByteEq(a: Int32, b: Int32) -> Int32
+    requires a >= 0 && a <= 255 && b >= 0 && b <= 255
+    ensures result == 0 || result == 1
+    ensures (a == b implies result == 1) && (a != b implies result == 0)
+{
+    let diff = a.bitXor(b)
+    return (diff - 1).shrU(31)
+}
+
+@doc("Returns a if cond == 1, or b if cond == 0, using branchless bitmasking.")
+pub fn constantTimeSelect(cond: Int32, a: Int32, b: Int32) -> Int32
+    requires cond == 0 || cond == 1
+    ensures (cond == 1 implies result == a) && (cond == 0 implies result == b)
+{
+    let mask = 0 - cond
+    return mask.bitAnd(a).bitOr(mask.bitNot().bitAnd(b))
+}

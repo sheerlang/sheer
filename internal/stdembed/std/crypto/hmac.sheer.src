@@ -1,0 +1,47 @@
+@doc("Pure Sheer RFC 2104 HMAC-SHA256 message authentication code implementation.")
+module std.crypto.hmac
+
+import std.crypto.constant_time.{constantTimeEq}
+import std.crypto.sha256.{BLOCK_LEN, hash as sha256Hash}
+import std.encoding.hex.{encode as hexEncode}
+
+@doc("Computes the 32-byte RFC 2104 HMAC-SHA256 authentication tag for msg under key.")
+pub fn sha256(key: Bytes, msg: Bytes) -> Bytes
+    ensures result.len() == 32
+{
+    let mut k = key
+    if k.len() > BLOCK_LEN {
+        k = sha256Hash(k)
+    }
+    let kLen = k.len()
+    let mut ipad = Bytes.withCapacity(BLOCK_LEN)
+    let mut opad = Bytes.withCapacity(96)
+    let mut i: Int32 = 0
+    while i < BLOCK_LEN {
+        let mut kb: Int32 = 0
+        if i < kLen {
+            kb = k.byteAt(i)
+        }
+        ipad.push(kb.bitXor(54))
+        opad.push(kb.bitXor(92))
+        i += 1
+    }
+    ipad.append(msg)
+    let innerDigest = sha256Hash(ipad)
+    opad.append(innerDigest)
+    return sha256Hash(opad)
+}
+
+@doc("Computes the RFC 2104 HMAC-SHA256 authentication tag encoded as a 64-character lowercase hexadecimal string.")
+pub fn sha256Hex(key: Bytes, msg: Bytes) -> String
+    ensures result.len() == 64
+{
+    return hexEncode(sha256(key: key, msg: msg))
+}
+
+@doc("Verifies expectedMac against HMAC-SHA256(key, msg) using constant-time byte comparison.")
+pub fn verifySha256(key: Bytes, msg: Bytes, expectedMac: Bytes) -> Bool
+    ensures (expectedMac.len() != 32) implies !result
+{
+    return constantTimeEq(a: sha256(key: key, msg: msg), b: expectedMac)
+}

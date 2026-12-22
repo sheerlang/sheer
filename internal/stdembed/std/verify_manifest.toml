@@ -11,6 +11,26 @@ file = "std/collections.sheer"
 verify_level = "l2_algo_checked"
 rationale = "Two-stack amortized O(1) Deque and iterative stable merge sort, binary search, dedup, and higher-order list algorithms verified via Z3 ContractsOnly plus Go slices oracle differential tests."
 
+[modules."std.crypto.constant_time"]
+file = "std/crypto/constant_time.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Pure Sheer branchless constant-time byte/slice comparison and selection primitives verified via Z3 ContractsOnly plus Go crypto/subtle oracle differential tests."
+
+[modules."std.crypto.hkdf"]
+file = "std/crypto/hkdf.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Pure Sheer RFC 5869 HKDF-SHA256 Extract/Expand/Derive verified via Z3 ContractsOnly plus Go crypto/hkdf and RFC 5869 Appendix A oracle differential tests."
+
+[modules."std.crypto.hmac"]
+file = "std/crypto/hmac.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Pure Sheer RFC 2104 HMAC-SHA256 tag generation and constant-time verification verified via Z3 ContractsOnly plus Go crypto/hmac and RFC 4231 oracle differential tests."
+
+[modules."std.crypto.sha256"]
+file = "std/crypto/sha256.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Pure Sheer FIPS 180-4 streaming-block SHA-256 verified via Z3 ContractsOnly plus Go crypto/sha256 and NIST FIPS 180-4 oracle differential tests."
+
 [modules."std.encoding.base64"]
 file = "std/encoding/base64.sheer"
 verify_level = "l2_algo_checked"
