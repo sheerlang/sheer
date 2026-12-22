@@ -51,6 +51,8 @@ type LoadedWorkspace struct {
 	Diagnostics  []cst.Diagnostic          // non-fatal warnings (e.g. SHR-PKG-UNREFERENCED-NESTED)
 	GitRef       string                    // non-empty when loaded via LoadGitRefWorkspace
 	GitCommitOID string                    // non-empty when loaded via LoadGitRefWorkspace
+	TargetModule string                    // canonical module path when targeted at a single .sheer file
+	TargetFile   string                    // package-relative slash path when targeted at a single .sheer file
 }
 
 // LoadOptions controls offline workspace loading (LoadWorkspace / LoadTarget / LoadGitRefWorkspace).

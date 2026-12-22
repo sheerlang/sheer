@@ -1346,8 +1346,11 @@ pub fn broken(x: NoSuchType) {}
 		"vendor/ignored.sheer": `module vendor.ignored
 pub fn ignored(x: AlsoMissing) {}
 `,
-		// External packages under packages/ get distinct per-package names.
+		// Nested packages with their own sheer.toml MUST be skipped by single-package sir.CheckDir
+		// (multi-package dependencies are loaded explicitly via internal/pkg).
+		"packages/ext/sheer.toml":     "[package]\nname = \"ext\"\nversion = \"0.0.1\"\nedition = \"2026\"\n",
 		"packages/ext/postgres.sheer": "module ext.postgres\npub struct PgPool { pub dsn: String }\n",
+		"packages/other/sheer.toml":   "[package]\nname = \"other\"\nversion = \"0.0.1\"\nedition = \"2026\"\n",
 		"packages/other/foo.sheer":    "module other.foo\npub struct Foo { pub n: Int32 }\n",
 	}
 
@@ -1382,13 +1385,11 @@ pub fn ignored(x: AlsoMissing) {}
 		t.Errorf("expected SHR-RES-TYPE-001 from src/service/packages/bad.sheer, got:\n%s", diagSummary(prog.Diagnostics))
 	}
 
-	pgMod := prog.moduleByPath["ext.postgres"]
-	otherMod := prog.moduleByPath["other.foo"]
-	if pgMod == nil || pgMod.Package != "ext.postgres" {
-		t.Errorf("expected ext.postgres package == %q, got %+v", "ext.postgres", pgMod)
+	if prog.moduleByPath["ext.postgres"] != nil {
+		t.Errorf("expected nested packages/ext/sheer.toml to be skipped by sir.CheckDir")
 	}
-	if otherMod == nil || otherMod.Package != "other.foo" {
-		t.Errorf("expected other.foo package == %q, got %+v", "other.foo", otherMod)
+	if prog.moduleByPath["other.foo"] != nil {
+		t.Errorf("expected nested packages/other/sheer.toml to be skipped by sir.CheckDir")
 	}
 }
 

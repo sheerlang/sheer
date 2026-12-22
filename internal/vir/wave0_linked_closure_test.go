@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 	"github.com/sheerlang/sheer/internal/vir"
 )
@@ -105,19 +106,27 @@ pub fn badUnused(x: Int32) -> Int32
 			t.Fatalf("expected 0 VCs for unreachable external module ext.unused, got %d", unusedVCCount)
 		}
 
-		// Wave 0 invariant: L3 ActorMachines are emitted only for root (non-external) modules.
+		// Wave 3 (P1-10): Default L3 emits an honest SkippedDependency stub for reachable
+		// external actors (while L2 verifies VC-ACTOR-INIT/INV), and VerifyDeps lowers full L3.
+		foundStub := false
 		for _, am := range vprog.Actors {
 			if am.Module == "ext.used" {
-				t.Fatalf("expected external actor ext.used.ExtVault NOT to be emitted as Wave 0 L3 ActorMachine")
+				if !am.SkippedDependency || !am.IsDependency {
+					t.Fatalf("expected external actor ext.used.ExtVault to be SkippedDependency stub in default mode, got %+v", am)
+				}
+				foundStub = true
 			}
+		}
+		if !foundStub {
+			t.Fatalf("expected SkippedDependency ActorMachine stub for reachable external actor ext.used.ExtVault")
 		}
 	})
 
 	t.Run("examples/service/15 reaches packages/ext/postgres.sheer cleanly", func(t *testing.T) {
 		root := filepath.Join("..", "..")
-		prog, err := sir.CheckDir(root, sir.CheckOptions{})
+		prog, _, err := pkg.CheckDir(root, pkg.LoadOptions{})
 		if err != nil {
-			t.Fatalf("sir.CheckDir failed: %v", err)
+			t.Fatalf("pkg.CheckDir failed: %v", err)
 		}
 		if cst.HasErrors(prog.Diagnostics) {
 			t.Fatalf("SIR errors on examples: %v", prog.Diagnostics)

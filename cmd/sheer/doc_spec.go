@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/spec"
 )
 
@@ -26,8 +27,10 @@ func runDocOrSpec(cmdName string, asJSON bool, args []string, stdout, stderr io.
 	fsFlags.SetOutput(stderr)
 	outPath := fsFlags.String("out", "", "write generated specification output to this file instead of stdout")
 	includeTests := fsFlags.Bool("include-tests", false, "include *_test.sheer modules in generated specification")
+	includeDeps := fsFlags.Bool("include-deps", false, "include external dependency modules in generated specification")
+	locked := fsFlags.Bool("locked", false, "enforce strict sheer.lock consistency")
 	fsFlags.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: sheer %s [--out <file>] [--include-tests] [dir-or-file]\n", cmdName)
+		fmt.Fprintf(stderr, "Usage: sheer %s [--out <file>] [--include-tests] [--include-deps] [--locked] [dir-or-file]\n", cmdName)
 		fsFlags.PrintDefaults()
 	}
 
@@ -50,9 +53,11 @@ func runDocOrSpec(cmdName string, asJSON bool, args []string, stdout, stderr io.
 		target = rest[0]
 	}
 
-	prog, err := loadProgram(target)
+	prog, ws, err := loadProgramWithOptions(target, pkg.LoadOptions{
+		Locked: *locked,
+	})
 	if err != nil {
-		fmt.Fprintf(stderr, "sheer %s: %v\n", cmdName, err)
+		printCmdError(stderr, cmdName, err)
 		return 1
 	}
 
@@ -66,7 +71,8 @@ func runDocOrSpec(cmdName string, asJSON bool, args []string, stdout, stderr io.
 	}
 
 	graph, diags := spec.Extract(prog, spec.ExtractOptions{
-		IncludeTests: *includeTests,
+		IncludeTests:    *includeTests,
+		IncludeExternal: *includeDeps,
 	})
 	for _, d := range diags {
 		fmt.Fprintln(stderr, d.String())
@@ -74,6 +80,22 @@ func runDocOrSpec(cmdName string, asJSON bool, args []string, stdout, stderr io.
 	if cst.HasErrors(diags) {
 		// Fail closed: do NOT write partial output to stdout or --out.
 		return 1
+	}
+
+	if ws != nil && len(graph.Package.Dependencies) > 0 {
+		for i := range graph.Package.Dependencies {
+			dep := &graph.Package.Dependencies[i]
+			lp := ws.PackageByNS[dep.CanonicalName]
+			if lp == nil {
+				continue
+			}
+			if dep.Rev == "" && lp.GitRev != "" {
+				dep.Rev = lp.GitRev
+			}
+			if dep.ContentHash == "" && lp.Raw != nil && lp.Raw.ContentHash != "" {
+				dep.ContentHash = lp.Raw.ContentHash
+			}
+		}
 	}
 
 	var outBytes []byte

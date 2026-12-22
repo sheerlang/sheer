@@ -63,17 +63,34 @@ func AssembleVerifyReport(
 		}
 	}
 
+	var l3Summary *L3Summary
+	if len(l3Copy) > 0 {
+		l3Summary = &L3Summary{Total: len(l3Copy)}
+	}
 	for _, ar := range l3Copy {
 		totalMs += ar.DurationMs
 		switch {
-		case ar.Status == L3Refuted || ar.Status == L3DegradedCancelled:
+		case ar.Status == L3Refuted:
+			l3Summary.Refuted++
 			passed = false
+		case ar.Status == L3DegradedCancelled:
+			l3Summary.Degraded++
+			passed = false
+		case ar.Status == L3SkippedDependency:
+			// P1-10: In default mode, L2 inductively proves VC-ACTOR-INIT and VC-ACTOR-INV;
+			// in --l3-strict mode, skipped dependency actors fail closed (require --verify-deps).
+			l3Summary.SkippedDependency++
+			if l3Strict {
+				passed = false
+			}
 		case ar.Status.IsDegraded():
+			l3Summary.Degraded++
 			if l3Strict {
 				passed = false
 			}
 		case ar.Status == L3Verified:
 			// Clean L3 proof.
+			l3Summary.Verified++
 		default:
 			// Fail closed on any unrecognized L3 status.
 			passed = false
@@ -85,6 +102,7 @@ func AssembleVerifyReport(
 		SolverPath:  solverPath,
 		L2Results:   l2Copy,
 		L3Results:   l3Copy,
+		L3Summary:   l3Summary,
 		Diagnostics: diagCopy,
 		Passed:      passed,
 		DurationMs:  totalMs,
@@ -129,19 +147,21 @@ func FormatVerifyReportText(r *VerifyReport) string {
 		len(r.L2Results), l2Verified, l2Refuted, l2Unknown, l2Timeout, l2Error, l2Unavail)
 
 	if len(r.L3Results) > 0 {
-		var l3Verified, l3Refuted, l3Degraded int
+		var l3Verified, l3Refuted, l3Degraded, l3SkippedDep int
 		for _, ar := range r.L3Results {
 			switch {
 			case ar.Status == L3Verified:
 				l3Verified++
 			case ar.Status == L3Refuted:
 				l3Refuted++
+			case ar.Status == L3SkippedDependency:
+				l3SkippedDep++
 			default:
 				l3Degraded++
 			}
 		}
-		fmt.Fprintf(&b, "L3 Actors: %d total (%d verified, %d refuted, %d degraded)\n",
-			len(r.L3Results), l3Verified, l3Refuted, l3Degraded)
+		fmt.Fprintf(&b, "L3 Actors: %d total (%d verified, %d refuted, %d degraded, %d skipped_dependency)\n",
+			len(r.L3Results), l3Verified, l3Refuted, l3Degraded, l3SkippedDep)
 	}
 
 	if len(r.Diagnostics) > 0 {
@@ -162,7 +182,11 @@ func FormatVerifyReportText(r *VerifyReport) string {
 			hasL2Fail = true
 		}
 		loc := formatSpanLoc(vc.File, vc.Span)
-		fmt.Fprintf(&b, "  [%s] %s (%s) at %s\n", vc.Status, vc.ID, vc.Kind, loc)
+		pkgTag := ""
+		if vc.Package != "" {
+			pkgTag = fmt.Sprintf(" [%s]", vc.Package)
+		}
+		fmt.Fprintf(&b, "  [%s]%s %s (%s) at %s\n", vc.Status, pkgTag, vc.ID, vc.Kind, loc)
 		if vc.Message != "" {
 			fmt.Fprintf(&b, "    %s\n", vc.Message)
 		}
@@ -179,8 +203,12 @@ func FormatVerifyReportText(r *VerifyReport) string {
 		b.WriteString("\nL3 Actors:\n")
 		for _, ar := range r.L3Results {
 			loc := formatSpanLoc(ar.File, ar.Span)
-			fmt.Fprintf(&b, "  [%s] %s.%s (states=%d, maxDepth=%d) at %s\n",
-				ar.Status, ar.Module, ar.Actor, ar.StatesExplored, ar.MaxDepthSeen, loc)
+			pkgTag := ""
+			if ar.Package != "" {
+				pkgTag = fmt.Sprintf(" [%s]", ar.Package)
+			}
+			fmt.Fprintf(&b, "  [%s]%s %s.%s (states=%d, maxDepth=%d) at %s\n",
+				ar.Status, pkgTag, ar.Module, ar.Actor, ar.StatesExplored, ar.MaxDepthSeen, loc)
 			if ar.Detail != "" {
 				fmt.Fprintf(&b, "    detail: %s\n", ar.Detail)
 			}

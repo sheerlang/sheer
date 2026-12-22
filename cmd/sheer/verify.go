@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 	"github.com/sheerlang/sheer/internal/verify"
 	"github.com/sheerlang/sheer/internal/vir"
@@ -35,12 +36,15 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 	solverFlag := fsFlags.String("solver", string(verify.SolverZ3), "external SMT-LIB2 solver backend (z3 or cvc5)")
 	solverPath := fsFlags.String("solver-path", "", "explicit path to the SMT-LIB2 solver executable")
 	vcTimeout := fsFlags.Duration("vc-timeout", 5*time.Second, "per-VC SMT solver timeout (e.g. 5s)")
-	l3Strict := fsFlags.Bool("l3-strict", false, "fail if any actor L3 check degrades to L2")
+	l3Strict := fsFlags.Bool("l3-strict", false, "fail if any actor L3 check degrades to L2 or is skipped")
 	l3MaxStates := fsFlags.Int("l3-max-states", defL3.MaxStates, "maximum explored states per actor in L3 model checking")
 	l3MaxDepth := fsFlags.Int("l3-max-depth", defL3.MaxDepth, "maximum BFS depth per actor in L3 model checking")
 	emitTLADir := fsFlags.String("emit-tla", "", "write optional non-authoritative TLA+ (.tla/.cfg) export into this directory")
 	jsonOut := fsFlags.Bool("json", false, "emit deterministic JSON verification report")
 	includeTests := fsFlags.Bool("include-tests", false, "include *_test.sheer modules in verification")
+	verifyDeps := fsFlags.Bool("verify-deps", false, "run L3 actor model checking on linked dependency actors")
+	verifyAll := fsFlags.Bool("verify-all", false, "verify all declared dependency modules even if unreferenced by root")
+	locked := fsFlags.Bool("locked", false, "enforce strict sheer.lock consistency")
 	fsFlags.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: sheer verify [flags] [dir-or-file]")
 		fsFlags.PrintDefaults()
@@ -91,12 +95,14 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	pkg, err := verify.LoadProgramFromPath(target)
+	loaded, err := verify.LoadProgramFromPathWithOptions(target, pkg.LoadOptions{
+		Locked: *locked,
+	})
 	if err != nil {
-		fmt.Fprintf(stderr, "sheer verify: %v\n", err)
+		printCmdError(stderr, "verify", err)
 		return 1
 	}
-	defer pkg.Close()
+	defer loaded.Close()
 
 	solverCfg := verify.SolverConfig{
 		Kind:      solverKind,
@@ -109,20 +115,22 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 	}
 
 	// Fail closed if SIR semantic checking reported any error diagnostics.
-	if cst.HasErrors(pkg.Program.Diagnostics) {
-		report := verify.AssembleVerifyReport(solverKind, resolvedPath, pkg.Program.Diagnostics, nil, nil, *l3Strict)
+	if cst.HasErrors(loaded.Program.Diagnostics) {
+		report := verify.AssembleVerifyReport(solverKind, resolvedPath, loaded.Program.Diagnostics, nil, nil, *l3Strict)
 		if writeErr := writeVerifyReport(stdout, report, *jsonOut); writeErr != nil {
 			fmt.Fprintf(stderr, "sheer verify: %v\n", writeErr)
 		}
 		return 1
 	}
 
-	virProg := vir.Lower(pkg.Program, vir.LowerOptions{
+	virProg := vir.Lower(loaded.Program, vir.LowerOptions{
 		IncludeTests: effectiveIncludeTests,
+		VerifyDeps:   *verifyDeps,
+		VerifyAll:    *verifyAll,
 	})
 
 	var allDiags []cst.Diagnostic
-	allDiags = append(allDiags, pkg.Program.Diagnostics...)
+	allDiags = append(allDiags, loaded.Program.Diagnostics...)
 	allDiags = append(allDiags, virProg.Diagnostics...)
 
 	// Fail closed if VIR lowering reported any error diagnostics.
@@ -136,7 +144,7 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 
 	ctx := context.Background()
 
-	l2Results, l2Err := verify.RunL2(ctx, pkg.Program, virProg, verify.L2Options{
+	l2Results, l2Err := verify.RunL2(ctx, loaded.Program, virProg, verify.L2Options{
 		Solver: solverCfg,
 	})
 	if l2Err != nil && len(l2Results) == 0 {
@@ -150,7 +158,7 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 	l3Opts := verify.DefaultL3Options()
 	l3Opts.MaxStates = *l3MaxStates
 	l3Opts.MaxDepth = *l3MaxDepth
-	l3Results, l3Err := verify.RunL3(ctx, pkg.Program, virProg, l3Opts)
+	l3Results, l3Err := verify.RunL3(ctx, loaded.Program, virProg, l3Opts)
 	if l3Err != nil {
 		allDiags = append(allDiags, cst.Diagnostic{
 			Code:     "SHR-VERIFY-L3",

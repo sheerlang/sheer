@@ -80,6 +80,8 @@ type VC struct {
 	Kind              VCKind
 	Polarity          VCPolarity
 	Module            string
+	Package           string
+	IsDependency      bool
 	DeclName          string              // Owner declaration (e.g. "applyDiscount", "StockLedger.reserve")
 	File              string
 	Span              cst.Span
@@ -141,10 +143,13 @@ type NonExclusiveNote struct {
 // ActorMachine is the extracted state-machine representation of a Sheer `actor`
 // consumed by both L2 verification and Wave 2B L3 / `--emit-tla`.
 type ActorMachine struct {
-	Module           string
-	Name             string
-	File             string
-	Span             cst.Span
+	Module            string
+	Name              string
+	Package           string
+	IsDependency      bool
+	SkippedDependency bool
+	File              string
+	Span              cst.Span
 	Decl             *cst.ActorDecl
 	TypeInfo         *sir.TypeDeclInfo
 	UnsupportedShape string             // Non-empty -> "degraded_to_l2_unsupported_actor_shape"
@@ -173,6 +178,13 @@ type LowerOptions struct {
 	// TargetModules, if non-empty, restricts lowering to the linked reachability closure
 	// rooted at modules whose Path is in this slice.
 	TargetModules []string
+	// VerifyDeps enables full L3 actor model checking on reachable external dependency actors
+	// (in default mode, reachable dependency actors emit SkippedDependency stubs while L2
+	// still proves all linked dependency VCs including VC-ACTOR-INIT and VC-ACTOR-INV).
+	VerifyDeps bool
+	// VerifyAll lowers all non-std production modules in prog.Modules (including unlinked
+	// external modules) for both L2 and L3 verification.
+	VerifyAll bool
 }
 
 // -----------------------------------------------------------------------------

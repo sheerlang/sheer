@@ -41,11 +41,12 @@ func TestSIRDeterminismAndFullRepo(t *testing.T) {
 		t.Fatalf("resolve repo root: %v", err)
 	}
 
-	prog1, err := CheckDir(root, CheckOptions{})
+	extOpts := loadRepoExtCheckOpts(t, root)
+	prog1, err := CheckDir(root, extOpts)
 	if err != nil {
 		t.Fatalf("CheckDir run 1 failed: %v", err)
 	}
-	prog2, err := CheckDir(root, CheckOptions{})
+	prog2, err := CheckDir(root, extOpts)
 	if err != nil {
 		t.Fatalf("CheckDir run 2 failed: %v", err)
 	}

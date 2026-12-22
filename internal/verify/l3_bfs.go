@@ -40,17 +40,42 @@ func RunL3(ctx context.Context, prog *sir.Program, virProg *vir.Program, opts L3
 	}
 	opts = normalizeL3Options(opts)
 
-	rt, err := interp.New(prog, interp.Options{
-		StepLimit: opts.StepLimitPerTransition,
-		Context:   ctx,
-	})
-	if err != nil {
-		return nil, err
+	hasExecutableActor := false
+	for _, actor := range virProg.Actors {
+		if actor != nil && !actor.SkippedDependency {
+			hasExecutableActor = true
+			break
+		}
+	}
+
+	var rt *interp.Runtime
+	if hasExecutableActor {
+		var err error
+		rt, err = interp.New(prog, interp.Options{
+			StepLimit: opts.StepLimitPerTransition,
+			Context:   ctx,
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	results := make([]L3ActorResult, 0, len(virProg.Actors))
 	for _, actor := range virProg.Actors {
 		if actor == nil {
+			continue
+		}
+		if actor.SkippedDependency {
+			results = append(results, L3ActorResult{
+				Module:       actor.Module,
+				Actor:        actor.Name,
+				Package:      actor.Package,
+				IsDependency: true,
+				File:         actor.File,
+				Span:         actor.Span,
+				Status:       L3SkippedDependency,
+				Detail:       "dependency actor skipped in default L3 mode (pass --verify-deps to model-check)",
+			})
 			continue
 		}
 		results = append(results, runL3Actor(ctx, prog, rt, actor, opts))
@@ -67,10 +92,12 @@ func runL3Actor(
 ) L3ActorResult {
 	start := time.Now()
 	res := L3ActorResult{
-		Module: actor.Module,
-		Actor:  actor.Name,
-		File:   actor.File,
-		Span:   actor.Span,
+		Module:       actor.Module,
+		Actor:        actor.Name,
+		Package:      actor.Package,
+		IsDependency: actor.IsDependency,
+		File:         actor.File,
+		Span:         actor.Span,
 	}
 	defer func() {
 		res.DurationMs = time.Since(start).Milliseconds()

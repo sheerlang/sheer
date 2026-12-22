@@ -9,6 +9,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/interp"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 	"github.com/sheerlang/sheer/internal/verify"
 	"github.com/sheerlang/sheer/internal/vir"
@@ -51,9 +52,9 @@ func compileSingleForL3(t *testing.T, src string) (*sir.Program, *vir.Program) {
 func loadExamplesForL3(t *testing.T) (*sir.Program, *vir.Program) {
 	t.Helper()
 	root := filepath.Join("..", "..")
-	prog, err := sir.CheckDir(root, sir.CheckOptions{})
+	prog, _, err := pkg.CheckDir(root, pkg.LoadOptions{})
 	if err != nil {
-		t.Fatalf("sir.CheckDir(examples) failed: %v", err)
+		t.Fatalf("pkg.CheckDir(examples) failed: %v", err)
 	}
 	if cst.HasErrors(prog.Diagnostics) {
 		for _, d := range prog.Diagnostics {

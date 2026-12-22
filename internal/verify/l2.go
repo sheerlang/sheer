@@ -46,15 +46,17 @@ func RunL2(ctx context.Context, prog *sir.Program, virProg *vir.Program, opts L2
 		results := make([]VCResult, len(virProg.VCs))
 		for i, vc := range virProg.VCs {
 			results[i] = VCResult{
-				ID:      vc.ID,
-				Kind:    string(vc.Kind),
-				Module:  vc.Module,
-				Decl:    vc.DeclName,
-				File:    vc.File,
-				Span:    vc.Span,
-				Message: vc.Message,
-				Status:  errStatus,
-				Detail:  err.Error(),
+				ID:           vc.ID,
+				Kind:         string(vc.Kind),
+				Module:       vc.Module,
+				Package:      vc.Package,
+				IsDependency: vc.IsDependency,
+				Decl:         vc.DeclName,
+				File:         vc.File,
+				Span:         vc.Span,
+				Message:      vc.Message,
+				Status:       errStatus,
+				Detail:       err.Error(),
 			}
 		}
 		return results, err
@@ -103,13 +105,15 @@ func checkSingleVC(
 ) VCResult {
 	start := time.Now()
 	res := VCResult{
-		ID:      vc.ID,
-		Kind:    string(vc.Kind),
-		Module:  vc.Module,
-		Decl:    vc.DeclName,
-		File:    vc.File,
-		Span:    vc.Span,
-		Message: vc.Message,
+		ID:           vc.ID,
+		Kind:         string(vc.Kind),
+		Module:       vc.Module,
+		Package:      vc.Package,
+		IsDependency: vc.IsDependency,
+		Decl:         vc.DeclName,
+		File:         vc.File,
+		Span:         vc.Span,
+		Message:      vc.Message,
 	}
 
 	syms := collectUniqueSMTSyms(vc.WitnessSyms)

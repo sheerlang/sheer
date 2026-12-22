@@ -1342,6 +1342,42 @@ fn testReturnedErr() -> Result<Unit, String> {
 			}
 		}
 	})
+	t.Run("scans packages/ext/*.sheer for retired tokens and formatting alongside examples/", func(t *testing.T) {
+		tmp := t.TempDir()
+		examplePath := filepath.Join(tmp, "examples", "domain", "ok.sheer")
+		if err := os.MkdirAll(filepath.Dir(examplePath), 0o755); err != nil {
+			t.Fatalf("mkdir examples: %v", err)
+		}
+		if err := os.WriteFile(examplePath, []byte("module examples.domain.ok\n\npub fn one() -> Int32 {\n    return 1\n}\n"), 0o644); err != nil {
+			t.Fatalf("write example: %v", err)
+		}
+		extDir := filepath.Join(tmp, "packages", "ext")
+		if err := os.MkdirAll(extDir, 0o755); err != nil {
+			t.Fatalf("mkdir packages/ext: %v", err)
+		}
+		badComment := "module ext.bad_comment\n\n// prose comment not allowed\npub fn f(x: Int32) -> Int32 {\n    return x\n}\n"
+		if err := os.WriteFile(filepath.Join(extDir, "bad_comment.sheer"), []byte(badComment), 0o644); err != nil {
+			t.Fatalf("write bad_comment.sheer: %v", err)
+		}
+		badFmt := "module ext.bad_fmt\n\npub fn   f(  x:Int32)->Int32{\nreturn x\n}\n"
+		if err := os.WriteFile(filepath.Join(extDir, "bad_fmt.sheer"), []byte(badFmt), 0o644); err != nil {
+			t.Fatalf("write bad_fmt.sheer: %v", err)
+		}
+
+		vs := CheckSheerSamples(tmp)
+		var sawComment, sawFmt bool
+		for _, v := range vs {
+			if v.File == "packages/ext/bad_comment.sheer" && v.Code == "SHR-GATE-SHR-001" {
+				sawComment = true
+			}
+			if v.File == "packages/ext/bad_fmt.sheer" && v.Code == "SHR-GATE-SHR-006" {
+				sawFmt = true
+			}
+		}
+		if !sawComment || !sawFmt {
+			t.Fatalf("expected CheckSheerSamples to flag SHR-GATE-SHR-001 on bad_comment.sheer and SHR-GATE-SHR-006 on bad_fmt.sheer, got: %v", vs)
+		}
+	})
 }
 
 func TestCodegenRepoGate(t *testing.T) {

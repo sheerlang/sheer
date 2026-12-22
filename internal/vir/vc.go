@@ -54,6 +54,8 @@ type vcBuildInput struct {
 	kind                     VCKind
 	polarity                 VCPolarity
 	module                   string
+	pkgName                  string
+	isDependency             bool
 	declName                 string
 	file                     string
 	span                     cst.Span
@@ -263,11 +265,13 @@ func finalizeVC(in vcBuildInput) *VC {
 	script := formatVCScript(decls, assertions, setSeqAcc)
 
 	vc := &VC{
-		ID:          in.id,
-		Kind:        in.kind,
-		Polarity:    in.polarity,
-		Module:      in.module,
-		DeclName:    in.declName,
+		ID:           in.id,
+		Kind:         in.kind,
+		Polarity:     in.polarity,
+		Module:       in.module,
+		Package:      in.pkgName,
+		IsDependency: in.isDependency,
+		DeclName:     in.declName,
 		File:        in.file,
 		Span:        in.span,
 		Message:     in.message,

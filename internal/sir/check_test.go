@@ -1,6 +1,7 @@
 package sir
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -14,13 +15,63 @@ func hasCheckDiagCode(prog *Program, code string) bool {
 	return false
 }
 
+// loadRepoExtCheckOpts builds explicit CheckOptions for the repo's first-class
+// `packages/ext` path dependency so unit tests inside internal/sir can exercise
+// sir.CheckDir without circularly importing internal/pkg.
+func loadRepoExtCheckOpts(t *testing.T, root string) CheckOptions {
+	t.Helper()
+	extDir := filepath.Join(root, "packages", "ext")
+	extManifest, diags := LoadManifest(extDir)
+	if len(diags) > 0 || extManifest == nil {
+		t.Fatalf("LoadManifest(%s) failed: %v", extDir, diags)
+	}
+	pgSrc, err := os.ReadFile(filepath.Join(extDir, "postgres.sheer"))
+	if err != nil {
+		t.Fatalf("read packages/ext/postgres.sheer: %v", err)
+	}
+	rootManifest, rootDiags := LoadManifest(root)
+	if len(rootDiags) > 0 || rootManifest == nil {
+		t.Fatalf("LoadManifest(%s) failed: %v", root, rootDiags)
+	}
+	return CheckOptions{
+		ExternalInputs: []*FileInput{{
+			RelPath:         "postgres.sheer",
+			DisplayPath:     "ext:postgres.sheer",
+			Source:          string(pgSrc),
+			Package:         "ext",
+			PackageManifest: extManifest,
+			IsExternal:      true,
+		}},
+		Packages: []*PackageRecord{
+			{
+				CanonicalName: rootManifest.CanonicalName,
+				PackageName:   rootManifest.PackageName,
+				Version:       rootManifest.Version,
+				Source:        "root",
+				IsExternal:    false,
+				Manifest:      rootManifest,
+				DepAliases:    map[string]string{"ext": "ext"},
+			},
+			{
+				CanonicalName: extManifest.CanonicalName,
+				PackageName:   extManifest.PackageName,
+				Version:       extManifest.Version,
+				Source:        "path",
+				Target:        "packages/ext",
+				IsExternal:    true,
+				Manifest:      extManifest,
+			},
+		},
+	}
+}
+
 func TestCheckDirRepoExamplesZeroDiagnostics(t *testing.T) {
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
 	}
 
-	prog, err := CheckDir(root, CheckOptions{})
+	prog, err := CheckDir(root, loadRepoExtCheckOpts(t, root))
 	if err != nil {
 		t.Fatalf("CheckDir failed: %v", err)
 	}

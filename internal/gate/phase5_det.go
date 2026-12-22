@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 	"github.com/sheerlang/sheer/internal/spec"
 	"github.com/sheerlang/sheer/internal/verify"
@@ -24,7 +25,7 @@ import (
 //   - SHR-GATE-VERIFY-001: Pure-Go L3 explicit-state model checking of actors,
 //     zero L3Refuted/L3DegradedCancelled outcomes, and double-run determinism.
 func CheckPhase5Determinism(repoRoot string) []Violation {
-	prog, err := sir.CheckDir(repoRoot, sir.CheckOptions{})
+	prog, _, err := pkg.CheckDir(repoRoot, pkg.LoadOptions{})
 	if err != nil || prog == nil || cst.HasErrors(prog.Diagnostics) {
 		// CheckSheerSamples reports SIR and manifest errors; return cleanly.
 		return nil

@@ -8,6 +8,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/codegen"
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 )
 
@@ -43,7 +44,7 @@ var canonicalCodegenTargets = []codegenTarget{
 // Go purity, and Go 1.24 in-memory type-checking for the repository's
 // canonical targets.
 func CheckCodegen(root string) []Violation {
-	prog, err := sir.CheckDir(root, sir.CheckOptions{})
+	prog, _, err := pkg.CheckDir(root, pkg.LoadOptions{})
 	if err != nil || prog == nil || cst.HasErrors(prog.Diagnostics) {
 		// CheckSheerSamples reports SIR and manifest errors; return cleanly.
 		return nil

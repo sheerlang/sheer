@@ -11,6 +11,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/interp"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 	"github.com/sheerlang/sheer/internal/vir"
 )
@@ -429,9 +430,9 @@ func TestDifferentialSanity_ExamplesDomainAndCustomCorpus(t *testing.T) {
 	// Part A: examples/domain/{01,02,04} — L2 StatusVerified AND clean execution in internal/interp!
 	t.Run("examples domain 01, 02, 04", func(t *testing.T) {
 		root := filepath.Join("..", "..")
-		sirProg, err := sir.CheckDir(root, sir.CheckOptions{})
+		sirProg, _, err := pkg.CheckDir(root, pkg.LoadOptions{})
 		if err != nil {
-			t.Fatalf("sir.CheckDir failed: %v", err)
+			t.Fatalf("pkg.CheckDir failed: %v", err)
 		}
 		if cst.HasErrors(sirProg.Diagnostics) {
 			t.Fatalf("SIR errors on examples: %v", sirProg.Diagnostics)

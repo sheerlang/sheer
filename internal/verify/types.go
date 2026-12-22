@@ -114,17 +114,19 @@ type WitnessBinding struct {
 
 // VCResult records the verification result for a single L2 verification condition.
 type VCResult struct {
-	ID         string           `json:"id"`
-	Kind       string           `json:"kind"`
-	Module     string           `json:"module"`
-	Decl       string           `json:"decl"`
-	File       string           `json:"file"`
-	Span       cst.Span         `json:"span"`
-	Message    string           `json:"message"`
-	Status     Status           `json:"status"`
-	Detail     string           `json:"detail,omitempty"`
-	Witness    []WitnessBinding `json:"witness,omitempty"`
-	DurationMs int64            `json:"durationMs"`
+	ID           string           `json:"id"`
+	Kind         string           `json:"kind"`
+	Module       string           `json:"module"`
+	Package      string           `json:"package,omitempty"`
+	IsDependency bool             `json:"isDependency,omitempty"`
+	Decl         string           `json:"decl"`
+	File         string           `json:"file"`
+	Span         cst.Span         `json:"span"`
+	Message      string           `json:"message"`
+	Status       Status           `json:"status"`
+	Detail       string           `json:"detail,omitempty"`
+	Witness      []WitnessBinding `json:"witness,omitempty"`
+	DurationMs   int64            `json:"durationMs"`
 }
 
 // L3Status classifies the outcome of Pure-Go L3 explicit-state model checking for an actor.
@@ -133,6 +135,7 @@ type L3Status string
 const (
 	L3Verified                          L3Status = "verified"
 	L3Refuted                           L3Status = "refuted"
+	L3SkippedDependency                 L3Status = "l3_skipped_dependency"
 	L3DegradedUnboundedEffectDomain     L3Status = "degraded_to_l2_unbounded_effect_domain"
 	L3DegradedNonExclusiveOrchestration L3Status = "degraded_to_l2_non_exclusive_orchestration"
 	L3DegradedUnboundedDomain           L3Status = "degraded_to_l2_unbounded_domain"
@@ -181,6 +184,8 @@ type L3SkippedMethod struct {
 type L3ActorResult struct {
 	Module         string            `json:"module"`
 	Actor          string            `json:"actor"`
+	Package        string            `json:"package,omitempty"`
+	IsDependency   bool              `json:"isDependency,omitempty"`
 	File           string            `json:"file"`
 	Span           cst.Span          `json:"span"`
 	Status         L3Status          `json:"status"`
@@ -194,12 +199,22 @@ type L3ActorResult struct {
 	DurationMs     int64             `json:"durationMs"`
 }
 
+// L3Summary aggregates counts of L3 actor verification outcomes.
+type L3Summary struct {
+	Total             int `json:"total"`
+	Verified          int `json:"verified"`
+	Refuted           int `json:"refuted"`
+	Degraded          int `json:"degraded"`
+	SkippedDependency int `json:"skippedDependency,omitempty"`
+}
+
 // VerifyReport aggregates L2 SMT and L3 Pure-Go verification results for `sheer verify`.
 type VerifyReport struct {
 	Solver      SolverKind       `json:"solver"`
 	SolverPath  string           `json:"solverPath,omitempty"`
 	L2Results   []VCResult       `json:"l2Results"`
 	L3Results   []L3ActorResult  `json:"l3Results,omitempty"`
+	L3Summary   *L3Summary       `json:"l3Summary,omitempty"`
 	Diagnostics []cst.Diagnostic `json:"diagnostics,omitempty"`
 	Passed      bool             `json:"passed"`
 	DurationMs  int64            `json:"durationMs"`

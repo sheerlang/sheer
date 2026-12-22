@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 	"github.com/sheerlang/sheer/internal/vir"
 )
@@ -264,46 +265,19 @@ pub fn positive(x: Int32) -> Int32
 }
 
 func TestWave0_GitLoaderHardeningHelpers(t *testing.T) {
-	// 1. parseGitVersion checks (M3 minimum 2.30).
-	cases := []struct {
-		raw   string
-		maj   int
-		min   int
-		ok    bool
-		allow bool
-	}{
-		{"git version 2.30.0", 2, 30, true, true},
-		{"git version 2.40.0.windows.1", 2, 40, true, true},
-		{"git version 2.39.3 (Apple Git-146)", 2, 39, true, true},
-		{"git version 3.0.1", 3, 0, true, true},
-		{"git version 2.29.2", 2, 29, true, false},
-		{"git version 1.9.5", 1, 9, true, false},
-		{"not git", 0, 0, false, false},
-	}
-	for _, tc := range cases {
-		maj, min, ok := parseGitVersion(tc.raw)
-		if ok != tc.ok || maj != tc.maj || min != tc.min {
-			t.Errorf("parseGitVersion(%q) = (%d, %d, %v), want (%d, %d, %v)", tc.raw, maj, min, ok, tc.maj, tc.min, tc.ok)
-		}
-		allowed := ok && (maj > minGitMajor || (maj == minGitMajor && min >= minGitMinor))
-		if allowed != tc.allow {
-			t.Errorf("version %q allowed=%v, want %v", tc.raw, allowed, tc.allow)
-		}
-	}
-
-	// 2. cleanGitEnv strips inherited GIT_* (case-insensitive) and sets hardened defaults.
-	t.Run("cleanGitEnv", func(t *testing.T) {
+	// 1. CleanGitEnv strips inherited GIT_* (case-insensitive) and sets hardened defaults.
+	t.Run("CleanGitEnv", func(t *testing.T) {
 		t.Setenv("GIT_DIR", "/evil/gitdir")
 		t.Setenv("Git_Config_Parameters", "'core.sshCommand=evil'")
-		env := cleanGitEnv()
+		env := pkg.CleanGitEnv("")
 		seenAllowProtoEmpty := false
 		seenNoSystem := false
 		for _, kv := range env {
 			if strings.HasPrefix(strings.ToUpper(kv), "GIT_DIR=") {
-				t.Fatalf("cleanGitEnv leaked GIT_DIR: %q", kv)
+				t.Fatalf("CleanGitEnv leaked GIT_DIR: %q", kv)
 			}
 			if strings.HasPrefix(strings.ToUpper(kv), "GIT_CONFIG_PARAMETERS=") {
-				t.Fatalf("cleanGitEnv leaked GIT_CONFIG_PARAMETERS: %q", kv)
+				t.Fatalf("CleanGitEnv leaked GIT_CONFIG_PARAMETERS: %q", kv)
 			}
 			if kv == "GIT_ALLOW_PROTOCOL=" {
 				seenAllowProtoEmpty = true
@@ -313,23 +287,24 @@ func TestWave0_GitLoaderHardeningHelpers(t *testing.T) {
 			}
 		}
 		if !seenAllowProtoEmpty || !seenNoSystem {
-			t.Fatalf("cleanGitEnv missing required hardened vars: allowProto=%v noSystem=%v", seenAllowProtoEmpty, seenNoSystem)
+			t.Fatalf("CleanGitEnv missing required hardened vars: allowProto=%v noSystem=%v", seenAllowProtoEmpty, seenNoSystem)
 		}
 	})
 
-	// 3. fetchGitBlobsBatch fails closed on `<oid> missing` (even though git exits 0).
+	// 2. FetchGitBlobsBatch fails closed on `<oid> missing` (even though git exits 0).
 	gitBin, err := exec.LookPath("git")
 	if err == nil {
 		repoDir := t.TempDir()
 		runTestGit(t, gitBin, repoDir, nil, "init")
-		err = withEmptyHooksDir(func(hooksDir string) error {
-			_, batchErr := fetchGitBlobsBatch(gitBin, hooksDir, repoDir, []selectedGitBlob{
-				{relPath: "missing.sheer", oid: "0123456789abcdef0123456789abcdef01234567"},
-			}, maxGitFileBytes, maxGitTotalBytes)
-			return batchErr
-		})
-		if err == nil || !strings.Contains(err.Error(), "missing") {
-			t.Fatalf("expected missing blob error from fetchGitBlobsBatch, got: %v", err)
+		hooksDir, hErr := pkg.EnsureEmptyHooksDir(t.TempDir())
+		if hErr != nil {
+			t.Fatalf("EnsureEmptyHooksDir failed: %v", hErr)
+		}
+		_, batchErr := pkg.FetchGitBlobsBatch(context.Background(), repoDir, []pkg.SelectedGitBlob{
+			{RelPath: "missing.sheer", OID: "0123456789abcdef0123456789abcdef01234567"},
+		}, hooksDir)
+		if batchErr == nil || !strings.Contains(batchErr.Error(), "missing") {
+			t.Fatalf("expected missing blob error from pkg.FetchGitBlobsBatch, got: %v", batchErr)
 		}
 	}
 }

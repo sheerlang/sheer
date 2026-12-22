@@ -18,6 +18,7 @@ import (
 	"github.com/sheerlang/sheer/internal/codegen"
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/interp"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 )
 
@@ -352,6 +353,10 @@ func loadRepoInputsWithExtra(t *testing.T, repoRoot string, extra []*sir.FileInp
 	}
 	inputs = append(inputs, extra...)
 
+	extManifest, extDiags := sir.LoadManifest(filepath.Join(repoRoot, "packages", "ext"))
+	if len(extDiags) > 0 || extManifest == nil {
+		t.Fatalf("LoadManifest(packages/ext) failed: %+v", extDiags)
+	}
 	extPath := filepath.Join(repoRoot, "packages", "ext", "postgres.sheer")
 	extData, err := os.ReadFile(extPath)
 	if err != nil {
@@ -359,10 +364,12 @@ func loadRepoInputsWithExtra(t *testing.T, repoRoot string, extra []*sir.FileInp
 	}
 	extInputs := []*sir.FileInput{
 		{
-			RelPath:    "packages/ext/postgres.sheer",
-			Source:     string(extData),
-			Package:    "ext",
-			IsExternal: true,
+			RelPath:         "postgres.sheer",
+			DisplayPath:     "ext:postgres.sheer",
+			Source:          string(extData),
+			Package:         "ext",
+			PackageManifest: extManifest,
+			IsExternal:      true,
 		},
 	}
 
@@ -385,15 +392,15 @@ func loadRepoInputsWithExtra(t *testing.T, repoRoot string, extra []*sir.FileInp
 func TestDifferential_Category1_All15Examples(t *testing.T) {
 	repoRoot := filepath.Join("..", "..")
 
-	// 1A: Run sir.CheckDir directly on the repository (exercises 13_unit_tests_mocking_test.sheer
+	// 1A: Run pkg.CheckDir directly on the repository (exercises 13_unit_tests_mocking_test.sheer
 	// alongside all 15 examples + sheer.toml + packages/ext/postgres.sheer).
 	t.Run("CheckDir_13_UnitTestsMocking", func(t *testing.T) {
-		prog, err := sir.CheckDir(repoRoot, sir.CheckOptions{})
+		prog, _, err := pkg.CheckDir(repoRoot, pkg.LoadOptions{})
 		if err != nil {
-			t.Fatalf("sir.CheckDir(%s): %v", repoRoot, err)
+			t.Fatalf("pkg.CheckDir(%s): %v", repoRoot, err)
 		}
 		if cst.HasErrors(prog.Diagnostics) {
-			t.Fatalf("sir.CheckDir diagnostics: %+v", prog.Diagnostics)
+			t.Fatalf("pkg.CheckDir diagnostics: %+v", prog.Diagnostics)
 		}
 		assertDiffTestProgram(t, prog, nil)
 	})

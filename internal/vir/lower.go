@@ -3,6 +3,7 @@ package vir
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/sir"
@@ -28,16 +29,31 @@ func Lower(prog *sir.Program, opts LowerOptions) *Program {
 	preRegisterProgramTypes(prog, env)
 	reg.FinalizeInhabitation()
 
-	// Lower all modules in the deterministic linked reachability closure (P0-2: Verified Set == Linked Set).
-	linked := sir.LinkedModules(prog, sir.LinkOptions{
-		IncludeTests: opts.IncludeTests,
-		TargetRoots:  opts.TargetModules,
-	})
-	for _, mod := range linked {
-		if mod == nil || mod.File == nil || mod.Package == "std" {
+	// Select modules to lower:
+	//   - VerifyAll: all non-std production modules in prog.Modules (including unlinked external modules).
+	//   - Default / VerifyDeps: deterministic linked reachability closure (P0-2: Verified Set == Linked Set).
+	var modulesToLower []*sir.Module
+	if opts.VerifyAll {
+		for _, mod := range prog.Modules {
+			if mod == nil || mod.File == nil || mod.Package == "std" || strings.HasPrefix(mod.Path, "std.") {
+				continue
+			}
+			if mod.IsTestFile && !opts.IncludeTests {
+				continue
+			}
+			modulesToLower = append(modulesToLower, mod)
+		}
+	} else {
+		modulesToLower = sir.LinkedModules(prog, sir.LinkOptions{
+			IncludeTests: opts.IncludeTests,
+			TargetRoots:  opts.TargetModules,
+		})
+	}
+	for _, mod := range modulesToLower {
+		if mod == nil || mod.File == nil || mod.Package == "std" || strings.HasPrefix(mod.Path, "std.") {
 			continue
 		}
-		lowerModule(env, mod, &vcs, &actors)
+		lowerModule(env, mod, opts, &vcs, &actors)
 	}
 
 	cst.SortDiagnostics(diags)
@@ -145,7 +161,7 @@ func preRegisterFnSig(sig *sir.FnSig, env *progEnv) {
 	}
 }
 
-func lowerModule(env *progEnv, mod *sir.Module, vcs *[]*VC, actors *[]*ActorMachine) {
+func lowerModule(env *progEnv, mod *sir.Module, opts LowerOptions, vcs *[]*VC, actors *[]*ActorMachine) {
 	// 1. Top-level module constants (P0-1, P1-7: emit AoRTE / VC-REQUIRES / VC-ASSERT on initializers).
 	for _, cname := range mod.ConstOrder {
 		cd := env.lookupConstAST(mod.Path, cname)
@@ -169,8 +185,22 @@ func lowerModule(env *progEnv, mod *sir.Module, vcs *[]*VC, actors *[]*ActorMach
 		case sir.SymActor:
 			if astDecl := env.lookupActorAST(mod.Path, tname); astDecl != nil {
 				am := lowerActorDecl(env, mod, td, astDecl, vcs)
-				if am != nil && !mod.IsExternal {
-					*actors = append(*actors, am)
+				if am != nil {
+					if !mod.IsExternal || opts.VerifyDeps || opts.VerifyAll {
+						*actors = append(*actors, am)
+					} else {
+						// P1-10: Emit an honest SkippedDependency stub in default L3 mode while
+						// L2 has already inductively verified VC-ACTOR-INIT and VC-ACTOR-INV above.
+						*actors = append(*actors, &ActorMachine{
+							Module:            mod.Path,
+							Name:              td.Name,
+							Package:           mod.Package,
+							IsDependency:      true,
+							SkippedDependency: true,
+							File:              mod.FilePath,
+							Span:              astDecl.Span,
+						})
+					}
 				}
 			}
 		case sir.SymEffect, sir.SymInterface:
@@ -391,6 +421,8 @@ func lowerActorDecl(env *progEnv, mod *sir.Module, td *sir.TypeDeclInfo, ad *cst
 	am := &ActorMachine{
 		Module:           mod.Path,
 		Name:             td.Name,
+		Package:          mod.Package,
+		IsDependency:     mod.IsExternal,
 		File:             mod.FilePath,
 		Span:             ad.Span,
 		Decl:             ad,

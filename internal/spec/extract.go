@@ -25,7 +25,7 @@ func Extract(prog *sir.Program, opts ExtractOptions) (*SpecGraph, []cst.Diagnost
 		return graph, nil
 	}
 
-	graph.Package = extractPackageInfo(prog.Manifest)
+	graph.Package = extractPackageInfo(prog)
 
 	// Collect @sensitive boundary diagnostics already produced by sir.CheckFiles
 	// to avoid double-reporting; fall back to running CheckSensitiveBoundaries
@@ -62,10 +62,11 @@ func Extract(prog *sir.Program, opts ExtractOptions) (*SpecGraph, []cst.Diagnost
 	return graph, diags
 }
 
-func extractPackageInfo(m *sir.Manifest) PackageInfo {
-	if m == nil {
+func extractPackageInfo(prog *sir.Program) PackageInfo {
+	if prog == nil || prog.Manifest == nil {
 		return PackageInfo{}
 	}
+	m := prog.Manifest
 	canonName := m.CanonicalName
 	if canonName == "" && m.PackageName != "" {
 		canonName = sir.CanonicalPackageNamespace(m.PackageName)
@@ -102,23 +103,46 @@ func extractPackageInfo(m *sir.Manifest) PackageInfo {
 		}
 	}
 	if len(m.Deps) > 0 {
+		pkgByCanon := make(map[string]*sir.PackageRecord, len(prog.Packages))
+		for _, rec := range prog.Packages {
+			if rec != nil && rec.CanonicalName != "" {
+				pkgByCanon[rec.CanonicalName] = rec
+			}
+		}
+		var rootDepAliases map[string]string
+		if rootRec := pkgByCanon[canonName]; rootRec != nil {
+			rootDepAliases = rootRec.DepAliases
+		}
 		deps := slices.Clone(m.Deps)
 		slices.SortFunc(deps, func(a, b sir.DepSpec) int {
 			return cmp.Compare(a.Alias, b.Alias)
 		})
 		info.Dependencies = make([]DependencySpec, 0, len(deps))
 		for _, d := range deps {
+			depCanon := d.ExpectedCanonicalName()
+			if resolvedCanon, ok := rootDepAliases[d.Alias]; ok && resolvedCanon != "" {
+				depCanon = resolvedCanon
+			}
 			target := d.Path
 			if d.Source == "git" {
 				target = d.Git
 			}
+			rev := d.Rev
+			var contentHash string
+			if rec := pkgByCanon[depCanon]; rec != nil {
+				if rec.Rev != "" {
+					rev = rec.Rev
+				}
+				contentHash = rec.ContentHash
+			}
 			info.Dependencies = append(info.Dependencies, DependencySpec{
 				Alias:         d.Alias,
-				CanonicalName: d.ExpectedCanonicalName(),
+				CanonicalName: depCanon,
 				Source:        d.Source,
 				Target:        target,
 				Subdir:        d.Subdir,
-				Rev:           d.Rev,
+				Rev:           rev,
+				ContentHash:   contentHash,
 			})
 		}
 	}

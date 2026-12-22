@@ -2,6 +2,7 @@ package sir
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -9,29 +10,37 @@ import (
 )
 
 // checkProgramLayers runs the use-based generic architectural layer gate
-// (01_stdlib_and_layers.md §2.3–§2.4) over all root production modules when
-// prog.Manifest is layered. All traversal is strictly deterministic over AST
-// slices and ordered module tables (zero raw Go map iteration).
+// (01_stdlib_and_layers.md §2.3–§2.4) over all production modules across ALL
+// loaded packages (root and every external dependency, per Opus M6) using each
+// module's own package manifest. All traversal is strictly deterministic over
+// AST slices and ordered module tables (zero raw Go map iteration).
 func checkProgramLayers(prog *Program) {
-	if prog == nil || prog.Manifest == nil || !prog.Manifest.Layered {
+	if prog == nil {
 		return
 	}
 
 	lc := &layerChecker{
-		prog:     prog,
-		manifest: prog.Manifest,
-		emitted:  make(map[string]bool),
+		prog:    prog,
+		emitted: make(map[string]bool),
 	}
 
 	for _, mod := range prog.Modules {
-		if mod == nil || mod.IsExternal || mod.IsTestFile || mod.Package == "std" {
+		if mod == nil || mod.IsTestFile || mod.Package == "std" {
 			continue
 		}
-		rule := prog.Manifest.LayerByName[mod.Layer]
+		m := mod.Manifest
+		if m == nil && !mod.IsExternal {
+			m = prog.Manifest
+		}
+		if m == nil || !m.Layered {
+			continue
+		}
+		rule := m.LayerByName[mod.Layer]
 		if rule == nil {
 			// SHR-MANIFEST-LAYER was already emitted during Pass 1 classification.
 			continue
 		}
+		lc.manifest = m
 		lc.checkModule(mod, rule)
 	}
 }
@@ -372,6 +381,17 @@ func (lc *layerChecker) checkFnDeclSignatureAndBody(mod *Module, rule *LayerRule
 // Module Use & Effect Policy Helpers
 // -----------------------------------------------------------------------------
 
+func (lc *layerChecker) checkLayerRawModuleUse(mod *Module, rule *LayerRule, rawModPath string, span cst.Span) {
+	if rawModPath == "" {
+		return
+	}
+	canon, visible, _, _ := lc.prog.ResolveVisibleModulePath(mod, rawModPath)
+	if !visible || canon == "" {
+		return
+	}
+	lc.checkLayerModuleUse(mod, rule, canon, span)
+}
+
 func (lc *layerChecker) checkLayerModuleUse(mod *Module, rule *LayerRule, targetModPath string, span cst.Span) {
 	if targetModPath == "" || targetModPath == mod.Path {
 		return
@@ -395,8 +415,9 @@ func (lc *layerChecker) checkLayerModuleUse(mod *Module, rule *LayerRule, target
 		return
 	}
 
-	// Same-package module: allowed iff same layer or directly listed in depends_on.
-	if !targetMod.IsExternal {
+	// Same-package module (works for both root and layered dependency packages per M6):
+	// allowed iff same layer or directly listed in depends_on.
+	if targetMod.Package == mod.Package && targetMod.IsExternal == mod.IsExternal {
 		if targetMod.Layer == "" {
 			return
 		}
@@ -408,10 +429,35 @@ func (lc *layerChecker) checkLayerModuleUse(mod *Module, rule *LayerRule, target
 		return
 	}
 
-	// External dependency module.
-	// If the root manifest declares explicit [dependencies], distinguish direct
-	// dependencies from transitive-only external dependencies (P0-7).
-	if len(lc.manifest.Deps) > 0 {
+	// Cross-package module (P0-7): distinguish direct dependencies (via mod.DepAliases)
+	// from transitive dependencies (values received through a direct dependency's API).
+	if len(mod.DepAliases) > 0 {
+		var matchingAliases []string
+		for _, alias := range slices.Sorted(maps.Keys(mod.DepAliases)) {
+			if mod.DepAliases[alias] == targetMod.Package {
+				matchingAliases = append(matchingAliases, alias)
+			}
+		}
+		if len(matchingAliases) > 0 {
+			if slices.Contains(rule.AllowDeps, "*") {
+				return
+			}
+			for _, alias := range matchingAliases {
+				if slices.Contains(rule.AllowDeps, alias) {
+					return
+				}
+			}
+			lc.errorf(mod, span,
+				"layer `%s` cannot use external dependency `%s` (module `%s` not permitted by `allow_deps`)",
+				rule.Name, matchingAliases[0], targetMod.Path)
+			return
+		}
+		// Transitive-only external dependency (P0-7): skip allow_deps;
+		// rely on allow_effects and allow_actors checks.
+		return
+	}
+
+	if lc.manifest != nil && len(lc.manifest.Deps) > 0 {
 		matchedDirect := false
 		for i := range lc.manifest.Deps {
 			dep := &lc.manifest.Deps[i]
@@ -427,13 +473,17 @@ func (lc *layerChecker) checkLayerModuleUse(mod *Module, rule *LayerRule, target
 			}
 		}
 		if !matchedDirect {
-			// Transitive-only external dependency (P0-7): skip allow_deps;
-			// rely on allow_effects and allow_actors checks.
 			return
 		}
 	}
 
-	// No explicit [dependencies] declared (e.g. legacy/auto-discovered packages/ext):
+	// In multi-package workspaces where mod's package declares 0 direct deps,
+	// any cross-package value is either transitive or already blocked by SHR-PKG-VISIBILITY.
+	if len(lc.prog.Packages) > 0 {
+		return
+	}
+
+	// Legacy unit tests without PackageRecords or [dependencies]:
 	// require "*" or matching alias/package prefix in allow_deps.
 	if slices.Contains(rule.AllowDeps, "*") {
 		return
@@ -507,7 +557,7 @@ func (lc *layerChecker) checkNamedEffectAllowed(mod *Module, rule *LayerRule, ef
 	if effName == "" {
 		return
 	}
-	if lc.matchNamedEffect(rule.AllowEffects, effMod, effName) {
+	if lc.matchNamedEffect(mod, rule.AllowEffects, effMod, effName) {
 		return
 	}
 	qual := effName
@@ -519,7 +569,7 @@ func (lc *layerChecker) checkNamedEffectAllowed(mod *Module, rule *LayerRule, ef
 		qual, rule.Name)
 }
 
-func (lc *layerChecker) matchNamedEffect(patterns []string, effMod, effName string) bool {
+func (lc *layerChecker) matchNamedEffect(mod *Module, patterns []string, effMod, effName string) bool {
 	if len(patterns) == 0 {
 		return false
 	}
@@ -529,8 +579,7 @@ func (lc *layerChecker) matchNamedEffect(patterns []string, effMod, effName stri
 
 	isStd := effMod == "std" || strings.HasPrefix(effMod, "std.")
 	effModObj := lc.prog.CanonicalModule(effMod)
-	isExternal := effModObj != nil && effModObj.IsExternal
-	isSamePkg := !isStd && !isExternal
+	isSamePkg := !isStd && (effModObj == nil || (effModObj.Package == mod.Package && effModObj.IsExternal == mod.IsExternal))
 
 	fullEff := effName
 	if effMod != "" {
@@ -582,7 +631,8 @@ func (lc *layerChecker) matchNamedEffect(patterns []string, effMod, effName stri
 			continue
 		}
 
-		// External dependency effect: match `<alias>.<rest>` resolved through DepByAlias.
+		// External dependency effect (P0-1): rewrite `<alias>.<rest>` via mod.DepAliases[alias]
+		// -> `<canonicalNS>.<rest>` before matching against canonical AtomNamed(effMod, effName).
 		dot := strings.IndexByte(pat, '.')
 		if dot <= 0 {
 			continue
@@ -592,28 +642,36 @@ func (lc *layerChecker) matchNamedEffect(patterns []string, effMod, effName stri
 		if alias == "self" || alias == "std" {
 			continue
 		}
-		dep := lc.manifest.DepByAlias[alias]
-		if dep == nil || !moduleMatchesDep(effModObj, dep) {
+		var targetNS string
+		if len(mod.DepAliases) > 0 {
+			targetNS = mod.DepAliases[alias]
+		}
+		if targetNS == "" && lc.manifest != nil {
+			if dep := lc.manifest.DepByAlias[alias]; dep != nil {
+				targetNS = dep.ExpectedCanonicalName()
+			}
+		}
+		if targetNS == "" {
+			continue
+		}
+		if effModObj == nil || effModObj.Package != targetNS {
 			continue
 		}
 		if rest == "*" {
 			return true
 		}
-		expected := dep.ExpectedCanonicalName()
 		if strings.HasSuffix(rest, ".*") {
 			subPrefix := strings.TrimSuffix(rest, ".*")
-			expMod := expected + "." + subPrefix
-			aliasMod := alias + "." + subPrefix
-			if effMod == expMod || strings.HasPrefix(effMod, expMod+".") ||
-				effMod == aliasMod || strings.HasPrefix(effMod, aliasMod+".") {
+			canonPrefix := targetNS + "." + subPrefix
+			if effMod == canonPrefix || strings.HasPrefix(effMod, canonPrefix+".") {
 				return true
 			}
 		} else if strings.Contains(rest, ".") {
-			if fullEff == expected+"."+rest || fullEff == alias+"."+rest {
+			if fullEff == targetNS+"."+rest {
 				return true
 			}
 		} else {
-			if effName == rest || fullEff == expected+"."+rest || fullEff == alias+"."+rest {
+			if effName == rest || fullEff == targetNS+"."+rest {
 				return true
 			}
 		}
@@ -704,7 +762,7 @@ func (lc *layerChecker) walkTypeExpr(mod *Module, rule *LayerRule, te cst.TypeEx
 	case *cst.NamedType:
 		if len(t.Path) >= 2 {
 			modPath := strings.Join(t.Path[:len(t.Path)-1], ".")
-			lc.checkLayerModuleUse(mod, rule, modPath, t.Span)
+			lc.checkLayerRawModuleUse(mod, rule, modPath, t.Span)
 		}
 		for _, a := range t.TypeArgs {
 			lc.walkTypeExpr(mod, rule, a)
@@ -774,7 +832,7 @@ func (lc *layerChecker) walkPattern(mod *Module, rule *LayerRule, p cst.Pattern)
 	if vp, ok := p.(*cst.VariantPattern); ok {
 		if len(vp.Path) >= 3 {
 			modPath := strings.Join(vp.Path[:len(vp.Path)-2], ".")
-			lc.checkLayerModuleUse(mod, rule, modPath, vp.Span)
+			lc.checkLayerRawModuleUse(mod, rule, modPath, vp.Span)
 		}
 		for _, a := range vp.Args {
 			lc.walkPattern(mod, rule, a)
@@ -852,7 +910,7 @@ func (lc *layerChecker) walkExpr(mod *Module, rule *LayerRule, sig *FnSig, expr 
 		}
 		if len(e.TypePath) >= 2 {
 			modPath := strings.Join(e.TypePath[:len(e.TypePath)-1], ".")
-			lc.checkLayerModuleUse(mod, rule, modPath, e.Span)
+			lc.checkLayerRawModuleUse(mod, rule, modPath, e.Span)
 		}
 		for _, f := range e.Fields {
 			if f != nil {

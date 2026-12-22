@@ -13,6 +13,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/codegen"
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 )
 
@@ -23,8 +24,9 @@ func runBuild(args []string, stdout, stderr io.Writer) int {
 	outputPath := fsFlags.String("o", "", "output binary path")
 	emitGoDir := fsFlags.String("emit-go", "", "write standalone Go 1.24+ project into this directory")
 	modPath := fsFlags.String("module", "", "module path containing pub fn main()")
+	locked := fsFlags.Bool("locked", false, "enforce strict sheer.lock consistency")
 	fsFlags.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: sheer build [-o <output>] [--emit-go <dir>] [--module <mod.path>] [dir-or-file]")
+		fmt.Fprintln(stderr, "Usage: sheer build [-o <output>] [--emit-go <dir>] [--module <mod.path>] [--locked] [dir-or-file]")
 		fsFlags.PrintDefaults()
 	}
 
@@ -53,9 +55,11 @@ func runBuild(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	prog, err := loadProgram(target)
+	prog, ws, err := loadProgramWithOptions(target, pkg.LoadOptions{
+		Locked: *locked,
+	})
 	if err != nil {
-		fmt.Fprintf(stderr, "sheer build: %v\n", err)
+		printCmdError(stderr, "build", err)
 		return 1
 	}
 
@@ -73,10 +77,15 @@ func runBuild(args []string, stdout, stderr io.Writer) int {
 		outBin = defaultBuildOutputPath(target, info.IsDir(), prog, runtime.GOOS)
 	}
 
+	effectiveMod := *modPath
+	if effectiveMod == "" && ws != nil && ws.TargetModule != "" {
+		effectiveMod = ws.TargetModule
+	}
+
 	_, err = codegen.Build(context.Background(), prog, codegen.BuildOptions{
 		Options: codegen.Options{
 			Mode:       codegen.ModeMain,
-			MainModule: *modPath,
+			MainModule: effectiveMod,
 		},
 		OutputPath: outBin,
 		EmitGoDir:  *emitGoDir,

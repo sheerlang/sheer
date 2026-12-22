@@ -11,7 +11,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/interp"
-	"github.com/sheerlang/sheer/internal/sir"
+	"github.com/sheerlang/sheer/internal/pkg"
 )
 
 var defaultRetiredForbidden = []string{
@@ -58,6 +58,30 @@ func CheckSheerSamples(root string) []Violation {
 		}}
 	}
 
+	extDir := filepath.Join(root, "packages", "ext")
+	if st, statErr := os.Stat(extDir); statErr == nil && st.IsDir() {
+		extWalkErr := filepath.WalkDir(extDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if strings.HasSuffix(d.Name(), ".sheer") {
+				files = append(files, path)
+			}
+			return nil
+		})
+		if extWalkErr != nil {
+			return []Violation{{
+				Code:    "SHR-GATE-SHR-000",
+				Check:   "sheer-samples",
+				File:    "packages/ext",
+				Message: fmt.Sprintf("unable to scan packages/ext/: %v", extWalkErr),
+			}}
+		}
+	}
+
 	sort.Strings(files)
 
 	var vs []Violation
@@ -84,7 +108,7 @@ func CheckSheerSamples(root string) []Violation {
 
 	manifestPath := filepath.Join(root, "sheer.toml")
 	if st, statErr := os.Stat(manifestPath); statErr == nil && !st.IsDir() {
-		prog, checkErr := sir.CheckDir(root, sir.CheckOptions{})
+		prog, _, checkErr := pkg.CheckDir(root, pkg.LoadOptions{})
 		if checkErr != nil {
 			vs = append(vs, Violation{
 				Code:    "SHR-GATE-SHR-007",

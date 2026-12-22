@@ -1389,11 +1389,14 @@ type ImportBinding struct {
 type Module struct {
 	Path           string
 	Package        string
-	FilePath       string
+	FilePath       string            // diagnostic path (<pkg>:<relPath> for external packages per M8)
+	SourceRelPath  string            // package-relative slash path for layer glob classification
 	Layer          string
 	PublicBoundary bool
 	IsTestFile     bool
 	IsExternal     bool
+	Manifest       *Manifest         // owning package's manifest
+	DepAliases     map[string]string // owning package's local alias -> target canonicalNS
 	File           *cst.File
 	Imports        []*ImportBinding
 	Types          map[string]*TypeDeclInfo
@@ -1413,6 +1416,7 @@ func NewModule(path, pkg, filePath, layer string) *Module {
 		Path:           path,
 		Package:        pkg,
 		FilePath:       filePath,
+		SourceRelPath:  filePath,
 		Layer:          layer,
 		PublicBoundary: false,
 		Types:          make(map[string]*TypeDeclInfo),
@@ -1588,9 +1592,28 @@ type InterpSegmentRef struct {
 	FinalType Type
 }
 
+// PackageRecord holds deterministic metadata for a loaded package in a multi-package workspace.
+type PackageRecord struct {
+	CanonicalName string
+	PackageName   string
+	Version       string
+	Source        string // "root" | "path" | "git" | "git-subdir"
+	Target        string // slash relPath (for path) or canonical URL (for git)
+	Subdir        string
+	Rev           string
+	ContentHash   string
+	IsExternal    bool
+	Manifest      *Manifest
+	DepAliases    map[string]string // local alias -> target canonicalNS
+	RequestedRefs []string
+	ViaParent     string
+	ViaPath       string
+}
+
 // Program is the complete semantic IR produced by internal/sir for a package/program.
 type Program struct {
 	Manifest         *Manifest
+	Packages         []*PackageRecord // deterministically sorted by CanonicalName
 	Modules          []*Module
 	moduleByPath     map[string]*Module
 	Impls            []*ImplRecord

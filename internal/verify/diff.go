@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/interp"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 	"github.com/sheerlang/sheer/internal/vir"
 )
@@ -24,6 +26,7 @@ import (
 // Canonical `sheer diff` diagnostic codes.
 const (
 	CodeDiffP0Layers           = "SHR-DIFF-P0-LAYERS"
+	CodeDiffP0Deps             = "SHR-DIFF-P0-DEPS"
 	CodeDiffP0SignatureBreak   = "SHR-DIFF-P0-SIGNATURE-BREAK"
 	CodeDiffP0EffectExpand     = "SHR-DIFF-P0-EFFECT-EXPAND"
 	CodeDiffP0Sealed           = "SHR-DIFF-P0-SEALED"
@@ -32,6 +35,7 @@ const (
 	CodeDiffP0EffectWeaken     = "SHR-DIFF-P0-EFFECT-WEAKEN"
 	CodeDiffP0VerifyIncomplete = "SHR-DIFF-P0-VERIFY-INCOMPLETE"
 
+	CodeDiffP1Deps           = "SHR-DIFF-P1-DEPS"
 	CodeDiffP1Wiring         = "SHR-DIFF-P1-WIRING"
 	CodeDiffP1EffectShrink   = "SHR-DIFF-P1-EFFECT-SHRINK"
 	CodeDiffP1NewEffectfulPb = "SHR-DIFF-P1-NEW-EFFECTFUL-PUB"
@@ -42,21 +46,42 @@ type DiffOptions struct {
 	Solver      SolverConfig
 	FailOnP0    bool
 	FailOnP1    bool
+	Locked      bool     // Enforce strict lockfile consistency when loading base/head workspaces
+	CacheDir    string   // Optional package cache root override (defaults to pkg.ResolveCacheRoot)
 	OnlyModules []string // Optional deterministic module filter (e.g. for single-file --git-base diffs)
+}
+
+func diffLoadErrorReport(opts DiffOptions, baseRef, headRef string, err error) *DiffReport {
+	var pe *pkg.PkgError
+	if errors.As(err, &pe) && pe != nil {
+		cfg := NormalizeSolverConfig(opts.Solver)
+		return &DiffReport{
+			BaseRef:     baseRef,
+			HeadRef:     headRef,
+			Solver:      cfg.Kind,
+			Findings:    []DiffFinding{},
+			Diagnostics: []cst.Diagnostic{pe.ToDiagnostic()},
+		}
+	}
+	return nil
 }
 
 // RunDiffPaths performs a VCS-independent semantic diff between two filesystem
 // paths (each a package directory with `sheer.toml` or a single `.sheer` file).
 func RunDiffPaths(ctx context.Context, oldPath, newPath string, opts DiffOptions) (*DiffReport, error) {
-	basePkg, err := LoadProgramFromPath(oldPath)
+	loadOpts := pkg.LoadOptions{
+		Locked:   opts.Locked,
+		CacheDir: opts.CacheDir,
+	}
+	basePkg, err := LoadProgramFromPathWithOptions(oldPath, loadOpts)
 	if err != nil {
-		return nil, fmt.Errorf("load base %q: %w", oldPath, err)
+		return diffLoadErrorReport(opts, oldPath, newPath, err), fmt.Errorf("load base %q: %w", oldPath, err)
 	}
 	defer basePkg.Close()
 
-	headPkg, err := LoadProgramFromPath(newPath)
+	headPkg, err := LoadProgramFromPathWithOptions(newPath, loadOpts)
 	if err != nil {
-		return nil, fmt.Errorf("load head %q: %w", newPath, err)
+		return diffLoadErrorReport(opts, oldPath, newPath, err), fmt.Errorf("load head %q: %w", newPath, err)
 	}
 	defer headPkg.Close()
 
@@ -81,6 +106,10 @@ func RunDiffGitBase(ctx context.Context, repoDir, gitRef, headPath string, opts 
 	if strings.TrimSpace(headPath) == "" {
 		headPath = repoDir
 	}
+	loadOpts := pkg.LoadOptions{
+		Locked:   opts.Locked,
+		CacheDir: opts.CacheDir,
+	}
 
 	absHead := canonicalFSPath(headPath)
 	info, statErr := os.Stat(absHead)
@@ -90,17 +119,17 @@ func RunDiffGitBase(ctx context.Context, repoDir, gitRef, headPath string, opts 
 		}
 		gitRoot, err := FindGitRepoRoot(filepath.Dir(absHead))
 		if err != nil {
-			return nil, fmt.Errorf("resolve git repository for %q: %w", headPath, err)
+			return diffLoadErrorReport(opts, gitRef, headPath, err), fmt.Errorf("resolve git repository for %q: %w", headPath, err)
 		}
 
 		if pkgRoot, hasPkg := FindPackageRoot(filepath.Dir(absHead), gitRoot); hasPkg {
-			headPkg, err := LoadProgramFromPath(pkgRoot)
+			headPkg, err := LoadProgramFromPathWithOptions(pkgRoot, loadOpts)
 			if err != nil {
-				return nil, fmt.Errorf("load head package %q: %w", pkgRoot, err)
+				return diffLoadErrorReport(opts, gitRef, headPath, err), fmt.Errorf("load head package %q: %w", pkgRoot, err)
 			}
 			defer headPkg.Close()
 
-			targetMods := findModulesForFile(headPkg.Program, absHead)
+			targetMods := findModulesForFile(headPkg, absHead)
 			if len(targetMods) == 0 {
 				if srcBytes, readErr := os.ReadFile(absHead); readErr == nil {
 					if parsed, _ := cst.Parse(absHead, string(srcBytes)); parsed != nil && parsed.Module != nil && len(parsed.Module.Path) > 0 {
@@ -109,9 +138,9 @@ func RunDiffGitBase(ctx context.Context, repoDir, gitRef, headPath string, opts 
 				}
 			}
 
-			basePkg, err := LoadProgramFromGitRef(pkgRoot, gitRef)
+			basePkg, err := LoadProgramFromGitRefWithOptions(pkgRoot, gitRef, loadOpts)
 			if err != nil {
-				return nil, fmt.Errorf("load git base %q: %w", gitRef, err)
+				return diffLoadErrorReport(opts, gitRef, headPath, err), fmt.Errorf("load git base %q: %w", gitRef, err)
 			}
 			defer basePkg.Close()
 
@@ -136,13 +165,13 @@ func RunDiffGitBase(ctx context.Context, repoDir, gitRef, headPath string, opts 
 		relSlash := filepath.ToSlash(relPath)
 		basePkg, err := LoadSingleFileFromGitRef(gitRoot, gitRef, relSlash)
 		if err != nil {
-			return nil, fmt.Errorf("load git base file %q at %q: %w", relSlash, gitRef, err)
+			return diffLoadErrorReport(opts, gitRef, headPath, err), fmt.Errorf("load git base file %q at %q: %w", relSlash, gitRef, err)
 		}
 		defer basePkg.Close()
 
-		headPkg, err := LoadProgramFromPath(absHead)
+		headPkg, err := LoadProgramFromPathWithOptions(absHead, loadOpts)
 		if err != nil {
-			return nil, fmt.Errorf("load head %q: %w", headPath, err)
+			return diffLoadErrorReport(opts, gitRef, headPath, err), fmt.Errorf("load head %q: %w", headPath, err)
 		}
 		defer headPkg.Close()
 
@@ -154,15 +183,15 @@ func RunDiffGitBase(ctx context.Context, repoDir, gitRef, headPath string, opts 
 		return report, diffErr
 	}
 
-	basePkg, err := LoadProgramFromGitRef(repoDir, gitRef)
+	basePkg, err := LoadProgramFromGitRefWithOptions(repoDir, gitRef, loadOpts)
 	if err != nil {
-		return nil, fmt.Errorf("load git base %q: %w", gitRef, err)
+		return diffLoadErrorReport(opts, gitRef, headPath, err), fmt.Errorf("load git base %q: %w", gitRef, err)
 	}
 	defer basePkg.Close()
 
-	headPkg, err := LoadProgramFromPath(headPath)
+	headPkg, err := LoadProgramFromPathWithOptions(headPath, loadOpts)
 	if err != nil {
-		return nil, fmt.Errorf("load head %q: %w", headPath, err)
+		return diffLoadErrorReport(opts, gitRef, headPath, err), fmt.Errorf("load head %q: %w", headPath, err)
 	}
 	defer headPkg.Close()
 
@@ -174,17 +203,57 @@ func RunDiffGitBase(ctx context.Context, repoDir, gitRef, headPath string, opts 
 	return report, diffErr
 }
 
-func findModulesForFile(prog *sir.Program, absFile string) []string {
-	if prog == nil {
+func findModulesForFile(loaded *LoadedPackage, targetPath string) []string {
+	if loaded == nil || loaded.Program == nil || targetPath == "" {
 		return nil
 	}
+	normTarget := strings.ReplaceAll(targetPath, "\\", "/")
 	var out []string
-	for _, m := range prog.Modules {
-		if m == nil || m.FilePath == "" {
+	for _, m := range loaded.Program.Modules {
+		if m == nil || (m.FilePath == "" && m.SourceRelPath == "") {
 			continue
 		}
-		if sameFSPath(m.FilePath, absFile) {
+		// Direct match against DisplayPath (including M8 external `<pkg>:<relPath>`).
+		if m.FilePath == targetPath || m.FilePath == normTarget {
 			out = append(out, m.Path)
+			continue
+		}
+		if m.IsExternal {
+			if loaded.Workspace != nil && loaded.Workspace.PackageByNS != nil {
+				if extPkg := loaded.Workspace.PackageByNS[m.Package]; extPkg != nil && extPkg.Dir != "" && filepath.IsAbs(extPkg.Dir) && m.SourceRelPath != "" {
+					extAbs := filepath.Join(extPkg.Dir, filepath.FromSlash(m.SourceRelPath))
+					if sameFSPath(extAbs, targetPath) {
+						out = append(out, m.Path)
+					}
+				}
+			}
+			continue
+		}
+		// Root module: resolve package-relative SourceRelPath against loaded.Dir,
+		// or fall back to FilePath when already absolute.
+		rel := m.SourceRelPath
+		if rel == "" {
+			rel = m.FilePath
+		}
+		if filepath.IsAbs(m.FilePath) && sameFSPath(m.FilePath, targetPath) {
+			out = append(out, m.Path)
+			continue
+		}
+		if loaded.Dir != "" && rel != "" && !filepath.IsAbs(rel) {
+			rootAbs := filepath.Join(loaded.Dir, filepath.FromSlash(rel))
+			if sameFSPath(rootAbs, targetPath) {
+				out = append(out, m.Path)
+				continue
+			}
+		}
+		if loaded.Dir == "" && m.FilePath != "" && sameFSPath(m.FilePath, targetPath) {
+			out = append(out, m.Path)
+		}
+	}
+	if loaded.TargetModule != "" && loaded.TargetFile != "" && loaded.Dir != "" {
+		targetAbs := filepath.Join(loaded.Dir, filepath.FromSlash(loaded.TargetFile))
+		if sameFSPath(targetAbs, targetPath) {
+			out = append(out, loaded.TargetModule)
 		}
 	}
 	slices.Sort(out)
@@ -261,6 +330,10 @@ func RunDiffPrograms(ctx context.Context, basePkg, headPkg *LoadedPackage, opts 
 
 	// 1. P0: `[layers]` manifest changes & module layer changes.
 	diffLayers(baseProg, headProg, onlyModSet, addFinding)
+
+	// 1b. P0/P1: External package dependencies, `[dependencies]` aliases, `[overrides]`,
+	//     and module package-ownership transfers (NEVER filtered by onlyModSet — P0-5, P1-4, C4).
+	diffDependencies(baseProg, headProg, addFinding)
 
 	// 2. P0: `@test` mock / test-file handler leaking into production `with` bindings.
 	checkTestMockLeaks(headProg, onlyModSet, addFinding)
@@ -489,6 +562,327 @@ func diffLayers(baseProg, headProg *sir.Program, onlyModSet map[string]bool, add
 				Symbol:        hMod.Path,
 				File:          hMod.FilePath,
 				Message:       fmt.Sprintf("module `%s` changed architectural layer (`%s` -> `%s`)", hMod.Path, formatLayerName(bMod.Layer), formatLayerName(hMod.Layer)),
+				WitnessStatus: WitnessNotApplicable,
+			})
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 1b. Multi-Package Dependencies, [overrides], and Ownership Transfer (P0-5, P1-4, C4)
+// -----------------------------------------------------------------------------
+
+func formatPackageRecordSummary(rec *sir.PackageRecord) string {
+	if rec == nil {
+		return ""
+	}
+	var parts []string
+	if rec.Source != "" {
+		parts = append(parts, "source="+rec.Source)
+	}
+	if rec.Target != "" {
+		parts = append(parts, "target="+rec.Target)
+	}
+	if rec.Subdir != "" {
+		parts = append(parts, "subdir="+rec.Subdir)
+	}
+	if rec.Rev != "" {
+		parts = append(parts, "rev="+rec.Rev)
+	}
+	if rec.ContentHash != "" {
+		parts = append(parts, "hash="+rec.ContentHash)
+	}
+	if rec.ViaParent != "" {
+		parts = append(parts, "via_parent="+rec.ViaParent)
+	}
+	if rec.ViaPath != "" {
+		parts = append(parts, "via_path="+rec.ViaPath)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatOverrideSpec(ov sir.OverrideSpec) string {
+	switch ov.Source {
+	case "path":
+		return fmt.Sprintf("path=%q", ov.Path)
+	case "git":
+		var parts []string
+		parts = append(parts, fmt.Sprintf("git=%q", ov.Git))
+		if ov.Tag != "" {
+			parts = append(parts, fmt.Sprintf("tag=%q", ov.Tag))
+		}
+		if ov.Rev != "" {
+			parts = append(parts, fmt.Sprintf("rev=%q", ov.Rev))
+		}
+		if ov.Subdir != "" {
+			parts = append(parts, fmt.Sprintf("subdir=%q", ov.Subdir))
+		}
+		return strings.Join(parts, ", ")
+	default:
+		return ov.Source
+	}
+}
+
+func formatModuleOwner(m *sir.Module) string {
+	if m == nil {
+		return "<none>"
+	}
+	if !m.IsExternal {
+		if m.Package != "" {
+			return fmt.Sprintf("root:%s", m.Package)
+		}
+		return "root"
+	}
+	return fmt.Sprintf("dep:%s", m.Package)
+}
+
+func diffDependencies(baseProg, headProg *sir.Program, add func(DiffFinding)) {
+	manifestFile := "sheer.toml"
+	if headProg.Manifest != nil && headProg.Manifest.Path != "" {
+		manifestFile = headProg.Manifest.Path
+	} else if baseProg.Manifest != nil && baseProg.Manifest.Path != "" {
+		manifestFile = baseProg.Manifest.Path
+	}
+
+	// 1. Compare external PackageRecords by sorted CanonicalName.
+	baseExt := make(map[string]*sir.PackageRecord)
+	headExt := make(map[string]*sir.PackageRecord)
+	var allPkgNames []string
+	for _, rec := range baseProg.Packages {
+		if rec == nil || !rec.IsExternal || rec.CanonicalName == "" {
+			continue
+		}
+		baseExt[rec.CanonicalName] = rec
+		allPkgNames = append(allPkgNames, rec.CanonicalName)
+	}
+	for _, rec := range headProg.Packages {
+		if rec == nil || !rec.IsExternal || rec.CanonicalName == "" {
+			continue
+		}
+		headExt[rec.CanonicalName] = rec
+		allPkgNames = append(allPkgNames, rec.CanonicalName)
+	}
+	slices.Sort(allPkgNames)
+	allPkgNames = slices.Compact(allPkgNames)
+
+	for _, ns := range allPkgNames {
+		bRec := baseExt[ns]
+		hRec := headExt[ns]
+		switch {
+		case bRec == nil && hRec != nil:
+			add(DiffFinding{
+				Severity:      DiffP0,
+				Code:          CodeDiffP0Deps,
+				Module:        "sheer.toml",
+				Symbol:        "+" + ns,
+				File:          manifestFile,
+				Message:       fmt.Sprintf("external dependency package `%s` added", ns),
+				Detail:        formatPackageRecordSummary(hRec),
+				WitnessStatus: WitnessNotApplicable,
+			})
+		case bRec != nil && hRec == nil:
+			// P0-5: Dependency removal is ALWAYS P0 (never P1).
+			add(DiffFinding{
+				Severity:      DiffP0,
+				Code:          CodeDiffP0Deps,
+				Module:        "sheer.toml",
+				Symbol:        "-" + ns,
+				File:          manifestFile,
+				Message:       fmt.Sprintf("external dependency package `%s` removed", ns),
+				Detail:        formatPackageRecordSummary(bRec),
+				WitnessStatus: WitnessNotApplicable,
+			})
+		case bRec != nil && hRec != nil:
+			var diffs []string
+			if bRec.Source != hRec.Source {
+				diffs = append(diffs, fmt.Sprintf("source: %s -> %s", bRec.Source, hRec.Source))
+			}
+			if bRec.Target != hRec.Target {
+				diffs = append(diffs, fmt.Sprintf("target: %s -> %s", bRec.Target, hRec.Target))
+			}
+			if bRec.Subdir != hRec.Subdir {
+				diffs = append(diffs, fmt.Sprintf("subdir: %q -> %q", bRec.Subdir, hRec.Subdir))
+			}
+			if bRec.Rev != hRec.Rev {
+				diffs = append(diffs, fmt.Sprintf("rev: %s -> %s", bRec.Rev, hRec.Rev))
+			}
+			if bRec.ContentHash != hRec.ContentHash {
+				diffs = append(diffs, fmt.Sprintf("content_hash: %s -> %s", bRec.ContentHash, hRec.ContentHash))
+			}
+			if bRec.ViaParent != hRec.ViaParent {
+				diffs = append(diffs, fmt.Sprintf("via_parent: %q -> %q", bRec.ViaParent, hRec.ViaParent))
+			}
+			if bRec.ViaPath != hRec.ViaPath {
+				diffs = append(diffs, fmt.Sprintf("via_path: %q -> %q", bRec.ViaPath, hRec.ViaPath))
+			}
+			if len(diffs) > 0 {
+				add(DiffFinding{
+					Severity:      DiffP0,
+					Code:          CodeDiffP0Deps,
+					Module:        "sheer.toml",
+					Symbol:        ns,
+					File:          manifestFile,
+					Message:       fmt.Sprintf("external dependency package `%s` changed", ns),
+					Detail:        strings.Join(diffs, "; "),
+					WitnessStatus: WitnessNotApplicable,
+				})
+			} else {
+				bRefs := sortedUniqueStrings(bRec.RequestedRefs)
+				hRefs := sortedUniqueStrings(hRec.RequestedRefs)
+				if !slices.Equal(bRefs, hRefs) {
+					add(DiffFinding{
+						Severity:      DiffP1,
+						Code:          CodeDiffP1Deps,
+						Module:        "sheer.toml",
+						Symbol:        ns,
+						File:          manifestFile,
+						Message:       fmt.Sprintf("external dependency package `%s` requested refs changed (resolved content identical)", ns),
+						Detail:        fmt.Sprintf("requested_refs: %v -> %v", bRefs, hRefs),
+						WitnessStatus: WitnessNotApplicable,
+					})
+				}
+			}
+		}
+	}
+
+	// 2. Compare root [dependencies] alias mappings sorted by Alias.
+	baseDeps := make(map[string]sir.DepSpec)
+	headDeps := make(map[string]sir.DepSpec)
+	var allAliases []string
+	if baseProg.Manifest != nil {
+		for _, d := range baseProg.Manifest.Deps {
+			baseDeps[d.Alias] = d
+			allAliases = append(allAliases, d.Alias)
+		}
+	}
+	if headProg.Manifest != nil {
+		for _, d := range headProg.Manifest.Deps {
+			headDeps[d.Alias] = d
+			allAliases = append(allAliases, d.Alias)
+		}
+	}
+	slices.Sort(allAliases)
+	allAliases = slices.Compact(allAliases)
+
+	for _, alias := range allAliases {
+		bDep, bOk := baseDeps[alias]
+		hDep, hOk := headDeps[alias]
+		sym := "[dependencies." + alias + "]"
+		switch {
+		case !bOk && hOk:
+			add(DiffFinding{
+				Severity:      DiffP0,
+				Code:          CodeDiffP0Deps,
+				Module:        "sheer.toml",
+				Symbol:        sym,
+				File:          manifestFile,
+				Message:       fmt.Sprintf("dependency alias `%s` (-> `%s`) added in sheer.toml", alias, hDep.ExpectedCanonicalName()),
+				WitnessStatus: WitnessNotApplicable,
+			})
+		case bOk && !hOk:
+			add(DiffFinding{
+				Severity:      DiffP0,
+				Code:          CodeDiffP0Deps,
+				Module:        "sheer.toml",
+				Symbol:        sym,
+				File:          manifestFile,
+				Message:       fmt.Sprintf("dependency alias `%s` (-> `%s`) removed from sheer.toml", alias, bDep.ExpectedCanonicalName()),
+				WitnessStatus: WitnessNotApplicable,
+			})
+		case bOk && hOk:
+			bTarget := bDep.ExpectedCanonicalName()
+			hTarget := hDep.ExpectedCanonicalName()
+			if bTarget != hTarget {
+				add(DiffFinding{
+					Severity:      DiffP0,
+					Code:          CodeDiffP0Deps,
+					Module:        "sheer.toml",
+					Symbol:        sym,
+					File:          manifestFile,
+					Message:       fmt.Sprintf("dependency alias `%s` remapped (`%s` -> `%s`) in sheer.toml", alias, bTarget, hTarget),
+					WitnessStatus: WitnessNotApplicable,
+				})
+			}
+		}
+	}
+
+	// 3. Compare root [overrides] sorted by CanonicalName (P1-4).
+	baseOvs := make(map[string]sir.OverrideSpec)
+	headOvs := make(map[string]sir.OverrideSpec)
+	var allOverrides []string
+	if baseProg.Manifest != nil {
+		for _, ov := range baseProg.Manifest.Overrides {
+			baseOvs[ov.CanonicalName] = ov
+			allOverrides = append(allOverrides, ov.CanonicalName)
+		}
+	}
+	if headProg.Manifest != nil {
+		for _, ov := range headProg.Manifest.Overrides {
+			headOvs[ov.CanonicalName] = ov
+			allOverrides = append(allOverrides, ov.CanonicalName)
+		}
+	}
+	slices.Sort(allOverrides)
+	allOverrides = slices.Compact(allOverrides)
+
+	for _, ns := range allOverrides {
+		bOv, bOk := baseOvs[ns]
+		hOv, hOk := headOvs[ns]
+		sym := "[overrides." + ns + "]"
+		switch {
+		case !bOk && hOk:
+			add(DiffFinding{
+				Severity:      DiffP0,
+				Code:          CodeDiffP0Deps,
+				Module:        "sheer.toml",
+				Symbol:        sym,
+				File:          manifestFile,
+				Message:       fmt.Sprintf("dependency override `%s` added in sheer.toml", sym),
+				Detail:        formatOverrideSpec(hOv),
+				WitnessStatus: WitnessNotApplicable,
+			})
+		case bOk && !hOk:
+			add(DiffFinding{
+				Severity:      DiffP0,
+				Code:          CodeDiffP0Deps,
+				Module:        "sheer.toml",
+				Symbol:        sym,
+				File:          manifestFile,
+				Message:       fmt.Sprintf("dependency override `%s` removed from sheer.toml", sym),
+				Detail:        formatOverrideSpec(bOv),
+				WitnessStatus: WitnessNotApplicable,
+			})
+		case bOk && hOk:
+			if bOv.Source != hOv.Source || bOv.Path != hOv.Path || bOv.Git != hOv.Git ||
+				bOv.Tag != hOv.Tag || bOv.Rev != hOv.Rev || bOv.Subdir != hOv.Subdir {
+				add(DiffFinding{
+					Severity:      DiffP0,
+					Code:          CodeDiffP0Deps,
+					Module:        "sheer.toml",
+					Symbol:        sym,
+					File:          manifestFile,
+					Message:       fmt.Sprintf("dependency override `%s` modified in sheer.toml", sym),
+					Detail:        fmt.Sprintf("%s -> %s", formatOverrideSpec(bOv), formatOverrideSpec(hOv)),
+					WitnessStatus: WitnessNotApplicable,
+				})
+			}
+		}
+	}
+
+	// 4. Module package-ownership transfer (P0-5, NEVER suppressed by onlyModSet).
+	for _, bMod := range allNonStdProdModules(baseProg) {
+		hMod := headProg.CanonicalModule(bMod.Path)
+		if hMod == nil || hMod.IsTestFile || hMod.Package == "std" || strings.HasPrefix(hMod.Path, "std.") {
+			continue
+		}
+		if bMod.IsExternal != hMod.IsExternal || bMod.Package != hMod.Package {
+			add(DiffFinding{
+				Severity:      DiffP0,
+				Code:          CodeDiffP0Deps,
+				Module:        hMod.Path,
+				Symbol:        hMod.Path,
+				File:          hMod.FilePath,
+				Message:       fmt.Sprintf("module `%s` transferred package ownership (%s -> %s)", hMod.Path, formatModuleOwner(bMod), formatModuleOwner(hMod)),
 				WitnessStatus: WitnessNotApplicable,
 			})
 		}
@@ -1134,34 +1528,48 @@ func diffModulesAndDecls(
 	add func(DiffFinding),
 	tasks *[]relationalTask,
 ) {
-	baseMods := userProductionModules(baseProg)
+	allBaseMods := allNonStdProdModules(baseProg)
 	headMods := userProductionModules(headProg)
 
-	baseModSet := make(map[string]*sir.Module, len(baseMods))
-	for _, m := range baseMods {
-		baseModSet[m.Path] = m
-	}
+	compared := make(map[string]bool, len(allBaseMods))
 
-	// Walk base modules in deterministic order.
-	for _, bMod := range baseMods {
+	// Walk all non-std production base modules in deterministic order.
+	// CRITICAL (P0-5): Compare (bMod, hMod) semantically NOT ONLY when both are root
+	// modules, but ALSO whenever package ownership transferred (dep -> root shadowing,
+	// root -> dep extraction, or dep A -> dep B transfer) so contract/effect weakening
+	// can NEVER be hidden behind a dependency removal + root shadowing swap!
+	for _, bMod := range allBaseMods {
 		if !moduleInFilter(bMod.Path, onlyModSet) {
 			continue
 		}
 		hMod := headProg.CanonicalModule(bMod.Path)
-		if hMod == nil || hMod.IsTestFile || hMod.IsExternal || hMod.Package == "std" {
-			// Entire module removed: flag every `pub` declaration as signature break.
-			reportRemovedModulePubs(bMod, add)
+		hasHMod := hMod != nil && !hMod.IsTestFile && hMod.Package != "std" && !strings.HasPrefix(hMod.Path, "std.")
+		if !hasHMod {
+			if !bMod.IsExternal {
+				// Entire root module removed: flag every `pub` declaration as signature break.
+				reportRemovedModulePubs(bMod, add)
+			}
 			continue
 		}
+
+		transferred := bMod.IsExternal != hMod.IsExternal || bMod.Package != hMod.Package
+		if bMod.IsExternal && !transferred {
+			// Same external dependency module (no ownership transfer); dependency changes
+			// are audited at the package/content-hash level by diffDependencies and
+			// transitive `@sealed` closure fingerprinting.
+			continue
+		}
+
+		compared[bMod.Path] = true
 		diffSingleModule(baseProg, headProg, bMod, hMod, diffCtx, add, tasks)
 	}
 
-	// Walk newly added modules in head: flag any new effectful `pub` callables (P1).
+	// Walk newly added root modules in head: flag any new effectful `pub` callables (P1).
 	for _, hMod := range headMods {
 		if !moduleInFilter(hMod.Path, onlyModSet) {
 			continue
 		}
-		if baseModSet[hMod.Path] != nil {
+		if compared[hMod.Path] {
 			continue
 		}
 		reportNewModuleEffectfulPubs(hMod, add)

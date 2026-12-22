@@ -13,6 +13,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/interp"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 	"github.com/sheerlang/sheer/internal/vir"
 )
@@ -85,9 +86,9 @@ func TestRunL2AllExamplesVerified(t *testing.T) {
 	cfg := requireZ3Config(t, 15*time.Second)
 	root := filepath.Join("..", "..")
 
-	sirProg, err := sir.CheckDir(root, sir.CheckOptions{})
+	sirProg, _, err := pkg.CheckDir(root, pkg.LoadOptions{})
 	if err != nil {
-		t.Fatalf("sir.CheckDir failed: %v", err)
+		t.Fatalf("pkg.CheckDir failed: %v", err)
 	}
 	if cst.HasErrors(sirProg.Diagnostics) {
 		t.Fatalf("examples have SIR errors: %v", sirProg.Diagnostics)
@@ -602,6 +603,9 @@ name = "sealed-ext-test"
 version = "0.0.1"
 edition = "2026"
 
+[dependencies]
+ext = { path = "packages/ext" }
+
 [layers.domain]
 paths = ["src/domain/**"]
 
@@ -631,6 +635,11 @@ public_boundary = true
 			}
 		}
 		writeF("sheer.toml", manifest)
+		writeF("packages/ext/sheer.toml", `[package]
+name = "ext"
+version = "0.0.1"
+edition = "2026"
+`)
 		writeF("packages/ext/pg_helper.sheer", `module ext.pg_helper
 
 pub fn formatQuery(sql: String) -> String {

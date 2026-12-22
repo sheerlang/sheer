@@ -770,23 +770,6 @@ pub fn main() -> Int32 {
 			}
 		}
 	})
-
-	t.Run("externalPackageName matches sir.CheckDir", func(t *testing.T) {
-		cases := []struct {
-			rel  string
-			want string
-		}{
-			{"packages/ext/postgres.sheer", "ext.postgres"},
-			{"packages/other/foo.sheer", "other.foo"},
-			{"packages/single.sheer", "single"},
-			{"packages/", "ext"},
-		}
-		for _, tc := range cases {
-			if got := externalPackageName(tc.rel); got != tc.want {
-				t.Errorf("externalPackageName(%q) = %q, want %q", tc.rel, got, tc.want)
-			}
-		}
-	})
 }
 
 func TestBuildSubcommand(t *testing.T) {

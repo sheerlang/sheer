@@ -3,6 +3,7 @@ package sir
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -11,26 +12,78 @@ import (
 
 // FileInput describes a single Sheer source file submitted to ResolveProgram.
 type FileInput struct {
-	RelPath    string    // slash-normalized path relative to package root (or filename)
-	Source     string    // optional if File != nil
-	File       *cst.File // pre-parsed CST file; parsed and linted from Source if nil
-	Package    string    // package name (defaults to manifest.PackageName; external packages e.g. "ext")
-	Layer      string    // optional layer name override if manifest == nil (otherwise classified via manifest; "" = unlayered)
-	IsTestFile bool      // auto-detected via IsTestFilePath(RelPath) if false
-	IsExternal bool      // true for external packages like packages/ext/postgres.sheer
+	RelPath         string            // slash-normalized path relative to package root (or filename)
+	DisplayPath     string            // optional diagnostic path override (e.g. "<pkg>:<relPath>" for external packages, M8)
+	Source          string            // optional if File != nil
+	File            *cst.File         // pre-parsed CST file; parsed and linted from Source if nil
+	Package         string            // canonical package namespace (defaults to manifest.CanonicalName)
+	PackageManifest *Manifest         // owning package's manifest (defaults to prog.Manifest for root)
+	DepAliases      map[string]string // owning package's local alias -> target canonicalNS
+	Layer           string            // optional layer name override if PackageManifest == nil ("" = unlayered)
+	IsTestFile      bool              // auto-detected via IsTestFilePath(RelPath) if false
+	IsExternal      bool              // true for external dependency packages
 }
 
 // ResolveProgram executes deterministic multi-pass name, layer, signature, and
 // impl-coherence resolution across built-in std.* modules, external packages,
 // and user package modules.
 func ResolveProgram(manifest *Manifest, inputs []*FileInput) *Program {
+	return ResolveProgramWithOptions(manifest, inputs, CheckOptions{})
+}
+
+// ResolveProgramWithOptions executes ResolveProgram with explicit multi-package
+// records and dependency-mode options.
+func ResolveProgramWithOptions(manifest *Manifest, inputs []*FileInput, opts CheckOptions) *Program {
 	prog := NewProgram(manifest)
+	if len(opts.Packages) > 0 {
+		pkgs := make([]*PackageRecord, 0, len(opts.Packages))
+		for _, pr := range opts.Packages {
+			if pr != nil {
+				pkgs = append(pkgs, pr)
+			}
+		}
+		slices.SortFunc(pkgs, func(a, b *PackageRecord) int {
+			if c := cmp.Compare(a.CanonicalName, b.CanonicalName); c != 0 {
+				return c
+			}
+			if a.IsExternal != b.IsExternal {
+				if !a.IsExternal {
+					return -1
+				}
+				return 1
+			}
+			if c := cmp.Compare(a.Source, b.Source); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Target, b.Target)
+		})
+		prog.Packages = pkgs
+	}
+
 	r := &resolver{
 		prog:          prog,
+		asDependency:  opts.AsDependency,
 		constDecls:    make(map[*Module]map[string]*cst.ConstDecl),
 		importByLocal: make(map[*Module]map[string]*ImportBinding),
 		memberSeen:    make(map[*Module]map[string]map[string]bool),
 		fnDeclsByMod:  make(map[*Module][]*resolvedFnBinding),
+	}
+
+	// P1-13: Reject root [overrides] when checking in --as-dependency mode.
+	if opts.AsDependency && manifest != nil && len(manifest.Overrides) > 0 {
+		ov := manifest.Overrides[0]
+		line := ov.Line
+		if line <= 0 {
+			line = 1
+		}
+		mPath := manifest.Path
+		if mPath == "" {
+			mPath = "sheer.toml"
+		}
+		r.errorf(mPath, cst.Span{
+			Start: cst.Pos{Line: line, Column: 1},
+			End:   cst.Pos{Line: line, Column: 1},
+		}, "SHR-MANIFEST-DEP", "`[overrides]` is forbidden in --as-dependency mode")
 	}
 
 	// Seed built-in std.* modules and standard impls.
@@ -95,10 +148,85 @@ func (p *Program) LookupType(mod, name string) *TypeDeclInfo {
 	return m.Types[name]
 }
 
-// CheckModuleAccess looks up targetModPath in p.moduleByPath and enforces
-// known `std.*` namespaces and production/test-file isolation rules
-// (`SHR-LAYER-TEST-IMPORT`). Generic [layers.<name>] checks run in checkProgramLayers.
-// If targetModPath is not found in p.moduleByPath, it returns (nil, nil).
+// ResolveVisibleModulePath rewrites any declared [dependencies] alias prefix on
+// rawModPath to the target package's canonical namespace and enforces
+// direct-dependency visibility (P0-1, SHR-PKG-VISIBILITY).
+func (p *Program) ResolveVisibleModulePath(from *Module, rawModPath string) (canonical string, visible bool, errCode string, errMsg string) {
+	if p == nil || rawModPath == "" {
+		return "", false, "", ""
+	}
+	if rawModPath == "std" || strings.HasPrefix(rawModPath, "std.") {
+		return rawModPath, true, "", ""
+	}
+
+	seg0 := rawModPath
+	rest := ""
+	if dot := strings.IndexByte(rawModPath, '.'); dot >= 0 {
+		seg0 = rawModPath[:dot]
+		rest = rawModPath[dot+1:]
+	}
+
+	// 1. Per-package dependency alias rewriting (evaluated BEFORE raw moduleByPath
+	// to defeat P0-1 Attack A where an alias collides with a transitive package's canonical name).
+	if from != nil && len(from.DepAliases) > 0 {
+		if targetNS, ok := from.DepAliases[seg0]; ok {
+			canon := targetNS
+			if rest != "" {
+				canon = targetNS + "." + rest
+			}
+			if targetMod := p.moduleByPath[canon]; targetMod != nil {
+				if targetMod.Package == targetNS {
+					return canon, true, "", ""
+				}
+				return "", false, "SHR-PKG-VISIBILITY", fmt.Sprintf(
+					"aliased module %q (resolved to %q) belongs to package %q, expected %q",
+					rawModPath, canon, targetMod.Package, targetNS)
+			}
+			// Missing submodule under a valid alias: let normal import-not-found handle it.
+			return canon, true, "", ""
+		}
+	}
+
+	// 2. Non-aliased lookup: permitted for same-package modules, or legacy unit tests
+	// that construct raw FileInput{IsExternal: true} without PackageRecords or DepAliases.
+	targetMod := p.moduleByPath[rawModPath]
+	if targetMod != nil {
+		if from == nil {
+			return rawModPath, true, "", ""
+		}
+		if targetMod.Package == from.Package && targetMod.IsExternal == from.IsExternal {
+			return rawModPath, true, "", ""
+		}
+		if len(from.DepAliases) > 0 || len(p.Packages) > 0 {
+			var matchedAlias string
+			if len(from.DepAliases) > 0 {
+				for _, alias := range slices.Sorted(maps.Keys(from.DepAliases)) {
+					if from.DepAliases[alias] == targetMod.Package {
+						matchedAlias = alias
+						break
+					}
+				}
+			}
+			if matchedAlias != "" {
+				return "", false, "SHR-PKG-VISIBILITY", fmt.Sprintf(
+					"module %q belongs to dependency %q which is aliased as %q in package %q; reference it via alias %q",
+					rawModPath, targetMod.Package, matchedAlias, from.Package, matchedAlias)
+			}
+			return "", false, "SHR-PKG-VISIBILITY", fmt.Sprintf(
+				"package %q cannot directly reference module %q from non-direct dependency %q (declare it in `[dependencies]`)",
+				from.Package, rawModPath, targetMod.Package)
+		}
+		return rawModPath, true, "", ""
+	}
+
+	return rawModPath, true, "", ""
+}
+
+// CheckModuleAccess resolves targetModPath (applying per-package alias rewriting
+// and direct-dependency visibility via ResolveVisibleModulePath), enforces known
+// `std.*` namespaces and production/test-file isolation (`SHR-LAYER-TEST-IMPORT`).
+// Generic [layers.<name>] checks run in checkProgramLayers.
+// If targetModPath is visible but not found in p.moduleByPath, it returns (nil, nil).
 func (p *Program) CheckModuleAccess(from *Module, targetModPath string, span cst.Span) (*Module, []cst.Diagnostic) {
 	if p == nil || from == nil {
 		return nil, nil
@@ -121,7 +249,21 @@ func (p *Program) CheckModuleAccess(from *Module, targetModPath string, span cst
 		return targetMod, nil
 	}
 
-	targetMod, ok := p.moduleByPath[targetModPath]
+	canonModPath, visible, errCode, errMsg := p.ResolveVisibleModulePath(from, targetModPath)
+	if !visible {
+		if errCode == "" {
+			errCode = "SHR-PKG-VISIBILITY"
+		}
+		return nil, []cst.Diagnostic{{
+			Code:     errCode,
+			Severity: cst.SeverityError,
+			File:     from.FilePath,
+			Span:     span,
+			Message:  errMsg,
+		}}
+	}
+
+	targetMod, ok := p.moduleByPath[canonModPath]
 	if !ok || targetMod == nil {
 		return nil, nil
 	}
@@ -449,6 +591,7 @@ type eqCheckSite struct {
 
 type resolver struct {
 	prog            *Program
+	asDependency    bool
 	constDecls      map[*Module]map[string]*cst.ConstDecl
 	importByLocal   map[*Module]map[string]*ImportBinding
 	memberSeen      map[*Module]map[string]map[string]bool
@@ -545,7 +688,80 @@ func declPackage(td *TypeDeclInfo) string {
 // Pass 1: Parse / Lint CST & Register Modules
 // -----------------------------------------------------------------------------
 
+func cloneStringMapSorted(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(src))
+	for _, k := range slices.Sorted(maps.Keys(src)) {
+		out[k] = src[k]
+	}
+	return out
+}
+
 func (r *resolver) pass1RegisterModules(inputs []*FileInput) {
+	// Determine root canonical namespace and index PackageRecords.
+	var rootCanonicalNS string
+	pkgRecByKey := make(map[string]*PackageRecord, len(r.prog.Packages))
+	externalPkgNS := make(map[string]bool)
+	seenPkgNS := make(map[string]*PackageRecord)
+	reportedConflict := make(map[string]bool)
+
+	if r.prog.Manifest != nil {
+		if r.prog.Manifest.CanonicalName != "" {
+			rootCanonicalNS = r.prog.Manifest.CanonicalName
+		} else if r.prog.Manifest.PackageName != "" {
+			rootCanonicalNS = CanonicalPackageNamespace(r.prog.Manifest.PackageName)
+		}
+	}
+
+	for _, pr := range r.prog.Packages {
+		if pr == nil || pr.CanonicalName == "" {
+			continue
+		}
+		if !pr.IsExternal {
+			if rootCanonicalNS == "" {
+				rootCanonicalNS = pr.CanonicalName
+			}
+			pkgRecByKey["root:"+pr.CanonicalName] = pr
+		} else {
+			externalPkgNS[pr.CanonicalName] = true
+			pkgRecByKey["ext:"+pr.CanonicalName] = pr
+		}
+	}
+
+	// Global <ns> uniqueness check across prog.Packages (SHR-PKG-CONFLICT).
+	for _, pr := range r.prog.Packages {
+		if pr == nil || pr.CanonicalName == "" {
+			continue
+		}
+		emitConflict := func(msg string) {
+			if reportedConflict[pr.CanonicalName] {
+				return
+			}
+			reportedConflict[pr.CanonicalName] = true
+			file := "sheer.toml"
+			if pr.Manifest != nil && pr.Manifest.Path != "" {
+				file = pr.Manifest.Path
+			} else if r.prog.Manifest != nil && r.prog.Manifest.Path != "" {
+				file = r.prog.Manifest.Path
+			}
+			r.errorf(file, cst.Span{
+				Start: cst.Pos{Line: 1, Column: 1},
+				End:   cst.Pos{Line: 1, Column: 1},
+			}, "SHR-PKG-CONFLICT", "%s", msg)
+		}
+		if pr.IsExternal && rootCanonicalNS != "" && pr.CanonicalName == rootCanonicalNS {
+			emitConflict(fmt.Sprintf("external package canonical namespace %q collides with root package namespace %q", pr.CanonicalName, rootCanonicalNS))
+			continue
+		}
+		if prev, dup := seenPkgNS[pr.CanonicalName]; dup {
+			emitConflict(fmt.Sprintf("duplicate package canonical namespace %q (conflicting packages %q and %q)", pr.CanonicalName, prev.PackageName, pr.PackageName))
+			continue
+		}
+		seenPkgNS[pr.CanonicalName] = pr
+	}
+
 	ordered := make([]*FileInput, 0, len(inputs))
 	for _, in := range inputs {
 		if in != nil {
@@ -553,22 +769,49 @@ func (r *resolver) pass1RegisterModules(inputs []*FileInput) {
 		}
 	}
 	slices.SortStableFunc(ordered, func(a, b *FileInput) int {
+		da := normalizeGlobPath(a.DisplayPath)
+		if da == "" {
+			da = normalizeGlobPath(a.RelPath)
+		}
+		db := normalizeGlobPath(b.DisplayPath)
+		if db == "" {
+			db = normalizeGlobPath(b.RelPath)
+		}
+		if c := cmp.Compare(da, db); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Package, b.Package); c != 0 {
+			return c
+		}
 		return cmp.Compare(normalizeGlobPath(a.RelPath), normalizeGlobPath(b.RelPath))
 	})
 
 	for _, in := range ordered {
 		relPath := normalizeGlobPath(in.RelPath)
+		displayPath := normalizeGlobPath(in.DisplayPath)
+		if displayPath == "" {
+			displayPath = relPath
+		}
+
 		var file *cst.File
 		if in.File == nil {
 			var diags []cst.Diagnostic
-			file, diags = cst.LintSource(relPath, in.Source)
+			file, diags = cst.LintSource(displayPath, in.Source)
 			r.prog.Diagnostics = append(r.prog.Diagnostics, diags...)
 		} else {
 			file = in.File
 			if relPath == "" && file.Path != "" {
 				relPath = normalizeGlobPath(file.Path)
 			}
+			if displayPath == "" {
+				displayPath = relPath
+			}
 			diags := cst.Lint(file)
+			if in.DisplayPath != "" {
+				for i := range diags {
+					diags[i].File = displayPath
+				}
+			}
 			r.prog.Diagnostics = append(r.prog.Diagnostics, diags...)
 		}
 
@@ -578,59 +821,147 @@ func (r *resolver) pass1RegisterModules(inputs []*FileInput) {
 
 		modPath := strings.Join(file.Module.Path, ".")
 		if modPath == "std" || strings.HasPrefix(modPath, "std.") {
-			r.errorf(relPath, file.Module.Span, "SHR-RES-STD-RESERVED",
+			r.errorf(displayPath, file.Module.Span, "SHR-RES-STD-RESERVED",
 				"module path %q is reserved for the standard library", modPath)
 			continue
 		}
 
 		isTest := in.IsTestFile || IsTestFilePath(relPath)
 
-		var layer string
-		if !in.IsExternal {
-			if r.prog.Manifest != nil && r.prog.Manifest.Layered {
-				var ldiags []cst.Diagnostic
-				if isTest {
-					layer, ldiags = r.prog.Manifest.ClassifyTestFile(relPath)
-				} else {
-					layer, ldiags = r.prog.Manifest.ClassifyFile(relPath)
-				}
-				r.prog.Diagnostics = append(r.prog.Diagnostics, ldiags...)
+		// Resolve owning package's Manifest, PackageRecord, canonical namespace, and DepAliases.
+		pkgManifest := in.PackageManifest
+		if pkgManifest == nil && !in.IsExternal {
+			pkgManifest = r.prog.Manifest
+		}
+
+		var matchedRec *PackageRecord
+		if in.Package != "" {
+			if in.IsExternal {
+				matchedRec = pkgRecByKey["ext:"+in.Package]
 			} else {
-				layer = in.Layer
+				matchedRec = pkgRecByKey["root:"+in.Package]
+			}
+		} else if !in.IsExternal && rootCanonicalNS != "" {
+			matchedRec = pkgRecByKey["root:"+rootCanonicalNS]
+		}
+		if pkgManifest == nil && matchedRec != nil {
+			pkgManifest = matchedRec.Manifest
+		}
+
+		pkg := in.Package
+		if pkg == "" {
+			if pkgManifest != nil {
+				if pkgManifest.CanonicalName != "" {
+					pkg = pkgManifest.CanonicalName
+				} else if pkgManifest.PackageName != "" {
+					pkg = CanonicalPackageNamespace(pkgManifest.PackageName)
+				}
+			}
+			if pkg == "" {
+				if in.IsExternal {
+					pkg = file.Module.Path[0]
+				} else {
+					pkg = "main"
+				}
+			}
+		}
+
+		// Also catch external package colliding with root canonical namespace when
+		// CheckFiles is invoked directly without opts.Packages.
+		if in.IsExternal && rootCanonicalNS != "" && pkg == rootCanonicalNS && !reportedConflict[pkg] {
+			reportedConflict[pkg] = true
+			r.errorf(displayPath, file.Module.Span, "SHR-PKG-CONFLICT",
+				"external package canonical namespace %q collides with root package namespace %q", pkg, rootCanonicalNS)
+		}
+
+		var depAliases map[string]string
+		if len(in.DepAliases) > 0 {
+			depAliases = cloneStringMapSorted(in.DepAliases)
+		} else if matchedRec != nil && len(matchedRec.DepAliases) > 0 {
+			depAliases = cloneStringMapSorted(matchedRec.DepAliases)
+		} else if pkgManifest != nil && len(pkgManifest.Deps) > 0 {
+			depAliases = make(map[string]string, len(pkgManifest.Deps))
+			for _, dep := range pkgManifest.Deps {
+				depAliases[dep.Alias] = dep.ExpectedCanonicalName()
+			}
+		}
+
+		// Classify file against its OWN package manifest using package-relative relPath (M6),
+		// rewriting any diagnostic file path to displayPath (M8).
+		var layer string
+		var publicBoundary bool
+		if pkgManifest != nil && pkgManifest.Layered {
+			var ldiags []cst.Diagnostic
+			if isTest {
+				layer, ldiags = pkgManifest.ClassifyTestFile(relPath)
+			} else {
+				layer, ldiags = pkgManifest.ClassifyFile(relPath)
+			}
+			if displayPath != relPath {
+				for i := range ldiags {
+					ldiags[i].File = displayPath
+				}
+			}
+			r.prog.Diagnostics = append(r.prog.Diagnostics, ldiags...)
+			if rule := pkgManifest.LayerByName[layer]; rule != nil {
+				publicBoundary = rule.PublicBoundary
 			}
 		} else {
 			layer = in.Layer
 		}
 
-		pkg := in.Package
-		if pkg == "" {
-			if in.IsExternal {
-				if len(file.Module.Path) >= 2 {
-					pkg = file.Module.Path[0] + "." + file.Module.Path[1]
-				} else {
-					pkg = file.Module.Path[0]
+		// Self-alias & own-module first-segment ban (SHR-PKG-NAMESPACE, P0-1 Attack B).
+		seg0 := file.Module.Path[0]
+		seg0ReportedAsAlias := false
+		if len(depAliases) > 0 {
+			for _, alias := range slices.Sorted(maps.Keys(depAliases)) {
+				if alias == pkg {
+					r.errorf(displayPath, file.Module.Span, "SHR-PKG-NAMESPACE",
+						"dependency alias %q cannot match package's own canonical namespace %q", alias, pkg)
+					if alias == seg0 {
+						seg0ReportedAsAlias = true
+					}
+				} else if alias == seg0 {
+					r.errorf(displayPath, file.Module.Span, "SHR-PKG-NAMESPACE",
+						"dependency alias %q collides with first segment of module %q in package %q", alias, modPath, pkg)
+					seg0ReportedAsAlias = true
 				}
-			} else if r.prog.Manifest != nil && r.prog.Manifest.PackageName != "" {
-				pkg = r.prog.Manifest.PackageName
-			} else {
-				pkg = "main"
 			}
 		}
 
+		// Dependency module prefix rule (SHR-PKG-NAMESPACE): every module in a
+		// dependency (or root under --as-dependency) must start with <ns_P>.
+		if in.IsExternal || r.asDependency {
+			if pkgManifest != nil || len(r.prog.Packages) > 0 || !strings.Contains(pkg, ".") {
+				if seg0 != pkg {
+					r.errorf(displayPath, file.Module.Span, "SHR-PKG-NAMESPACE",
+						"module %q in package %q must begin with package namespace %q", modPath, pkg, pkg)
+				}
+			} else if modPath != pkg && !strings.HasPrefix(modPath, pkg+".") {
+				r.errorf(displayPath, file.Module.Span, "SHR-PKG-NAMESPACE",
+					"module %q in package %q must begin with package namespace %q", modPath, pkg, pkg)
+			}
+		}
+
+		// Root module collision with external dependency namespaces (SHR-PKG-NAMESPACE).
+		if !in.IsExternal && !seg0ReportedAsAlias && externalPkgNS[seg0] {
+			r.errorf(displayPath, file.Module.Span, "SHR-PKG-NAMESPACE",
+				"root module %q cannot begin with external package namespace %q", modPath, seg0)
+		}
+
 		if existing, dup := r.prog.moduleByPath[modPath]; dup {
-			r.errorf(relPath, file.Module.Span, "SHR-RES-DUP-MOD",
+			r.errorf(displayPath, file.Module.Span, "SHR-RES-DUP-MOD",
 				"duplicate module path %q (already defined in %q)", modPath, existing.FilePath)
 			continue
 		}
 
-		mod := NewModule(modPath, pkg, relPath, layer)
-		if !in.IsExternal && r.prog.Manifest != nil && r.prog.Manifest.Layered {
-			if rule := r.prog.Manifest.LayerByName[layer]; rule != nil {
-				mod.PublicBoundary = rule.PublicBoundary
-			}
-		}
+		mod := NewModule(modPath, pkg, displayPath, layer)
+		mod.SourceRelPath = relPath
+		mod.PublicBoundary = publicBoundary
 		mod.IsTestFile = isTest
 		mod.IsExternal = in.IsExternal
+		mod.Manifest = pkgManifest
+		mod.DepAliases = depAliases
 		mod.File = file
 		mod.program = r.prog
 
@@ -1047,12 +1378,14 @@ func (r *resolver) resolveImportedModule(mod *Module, srcModPath string, span cs
 	}
 
 	targetMod, diags := r.prog.CheckModuleAccess(mod, srcModPath, span)
+	r.prog.Diagnostics = append(r.prog.Diagnostics, diags...)
 	if targetMod == nil {
-		r.errorf(mod.FilePath, span, "SHR-RES-IMPORT-001",
-			"module %q not found", srcModPath)
+		if len(diags) == 0 {
+			r.errorf(mod.FilePath, span, "SHR-RES-IMPORT-001",
+				"module %q not found", srcModPath)
+		}
 		return nil, false
 	}
-	r.prog.Diagnostics = append(r.prog.Diagnostics, diags...)
 	return targetMod, true
 }
 

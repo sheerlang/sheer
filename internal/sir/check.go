@@ -13,7 +13,9 @@ import (
 
 // CheckOptions configures program-level semantic checking.
 type CheckOptions struct {
-	ExternalInputs []*FileInput // e.g., packages/ext/*.sheer
+	ExternalInputs []*FileInput     // external dependency source files
+	Packages       []*PackageRecord // loaded package records (deterministically sorted by CanonicalName)
+	AsDependency   bool             // enforce dependency-mode rules on root (module <ns_root> prefix, no [overrides])
 }
 
 // CheckFiles resolves and type-checks a set of Sheer source files against manifest.
@@ -32,7 +34,7 @@ func CheckFiles(manifest *Manifest, inputs []*FileInput, opts CheckOptions) *Pro
 		}
 	}
 
-	prog := ResolveProgram(manifest, allInputs)
+	prog := ResolveProgramWithOptions(manifest, allInputs, opts)
 	checkProgram(prog)
 	checkConstCycles(prog)
 	checkPolymorphicRecursion(prog)
@@ -45,8 +47,10 @@ func CheckFiles(manifest *Manifest, inputs []*FileInput, opts CheckOptions) *Pro
 	return prog
 }
 
-// CheckDir loads sheer.toml from root, discovers all package .sheer files and any
-// external packages under <root>/packages, and runs full semantic checking.
+// CheckDir loads sheer.toml from root, discovers root package .sheer files
+// (skipping .git, top-level vendor/testdata, and nested sheer.toml sub-packages),
+// and runs full semantic checking. Multi-package workspaces with [dependencies]
+// should be checked via internal/pkg.CheckDir.
 func CheckDir(root string, opts CheckOptions) (*Program, error) {
 	info, err := os.Stat(root)
 	if err != nil {
@@ -64,7 +68,8 @@ func CheckDir(root string, opts CheckOptions) (*Program, error) {
 		return prog, nil
 	}
 
-	// Discover package .sheer files (skipping .git at any depth, and top-level vendor, testdata, packages).
+	// Discover root package .sheer files (skipping .git at any depth, top-level
+	// vendor/testdata, and nested packages that contain their own sheer.toml).
 	var pkgRelPaths []string
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -78,7 +83,7 @@ func CheckDir(root string, opts CheckOptions) (*Program, error) {
 				relDir, relErr := filepath.Rel(root, path)
 				if relErr == nil {
 					normDir := normalizeGlobPath(relDir)
-					if normDir == "vendor" || normDir == "testdata" || normDir == "packages" {
+					if normDir == "vendor" || normDir == "testdata" {
 						return filepath.SkipDir
 					}
 				}
@@ -96,7 +101,11 @@ func CheckDir(root string, opts CheckOptions) (*Program, error) {
 		if relErr != nil {
 			return relErr
 		}
-		pkgRelPaths = append(pkgRelPaths, normalizeGlobPath(rel))
+		norm := normalizeGlobPath(rel)
+		if opts.AsDependency && IsTestFilePath(norm) {
+			return nil
+		}
+		pkgRelPaths = append(pkgRelPaths, norm)
 		return nil
 	})
 	if err != nil {
@@ -118,90 +127,7 @@ func CheckDir(root string, opts CheckOptions) (*Program, error) {
 		})
 	}
 
-	// Automatically discover external packages under <root>/packages if present.
-	seenExtRel := make(map[string]bool, len(opts.ExternalInputs))
-	mergedExt := make([]*FileInput, 0, len(opts.ExternalInputs))
-	for _, ext := range opts.ExternalInputs {
-		if ext == nil {
-			continue
-		}
-		norm := normalizeGlobPath(ext.RelPath)
-		seenExtRel[norm] = true
-		mergedExt = append(mergedExt, ext)
-	}
-
-	packagesDir := filepath.Join(root, "packages")
-	if st, statErr := os.Stat(packagesDir); statErr == nil && st.IsDir() {
-		var extRelPaths []string
-		err = filepath.WalkDir(packagesDir, func(path string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			if d.IsDir() {
-				name := d.Name()
-				if name == ".git" || name == "vendor" || name == "testdata" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !strings.HasSuffix(d.Name(), ".sheer") {
-				return nil
-			}
-			rel, relErr := filepath.Rel(root, path)
-			if relErr != nil {
-				return relErr
-			}
-			extRelPaths = append(extRelPaths, normalizeGlobPath(rel))
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-		slices.Sort(extRelPaths)
-
-		for _, rel := range extRelPaths {
-			if seenExtRel[rel] {
-				continue
-			}
-			absPath := filepath.Join(root, filepath.FromSlash(rel))
-			data, readErr := os.ReadFile(absPath)
-			if readErr != nil {
-				return nil, readErr
-			}
-			mergedExt = append(mergedExt, &FileInput{
-				RelPath:    rel,
-				Source:     string(data),
-				Package:    externalPackageName(rel),
-				IsExternal: true,
-			})
-		}
-	}
-
-	mergedOpts := CheckOptions{ExternalInputs: mergedExt}
-	return CheckFiles(manifest, inputs, mergedOpts), nil
-}
-
-// externalPackageName derives a distinct package identifier for an external file
-// under packages/ (e.g. "packages/ext/postgres.sheer" -> "ext.postgres",
-// "packages/other/foo.sheer" -> "other.foo").
-func externalPackageName(rel string) string {
-	norm := normalizeGlobPath(rel)
-	trimmed := strings.TrimPrefix(norm, "packages/")
-	trimmed = strings.TrimSuffix(trimmed, ".sheer")
-	segs := strings.Split(trimmed, "/")
-	var clean []string
-	for _, s := range segs {
-		if s != "" && s != "." {
-			clean = append(clean, s)
-		}
-	}
-	if len(clean) >= 2 {
-		return clean[0] + "." + clean[1]
-	}
-	if len(clean) == 1 {
-		return clean[0]
-	}
-	return "ext"
+	return CheckFiles(manifest, inputs, opts), nil
 }
 
 // CheckSingleSource is a convenience helper for isolated unit tests without a sheer.toml.

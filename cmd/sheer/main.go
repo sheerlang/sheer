@@ -14,6 +14,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/interp"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 )
 
@@ -39,6 +40,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	case "check":
 		return runCheck(args[1:], stdout, stderr)
+	case "lock":
+		return runLock(args[1:], stdout, stderr)
+	case "fetch":
+		return runFetch(args[1:], stdout, stderr)
 	case "verify":
 		return runVerify(args[1:], stdout, stderr)
 	case "diff":
@@ -69,6 +74,8 @@ func printUsage(w io.Writer) {
 
 Commands:
   check   Run Phase 2 semantic, type, layer, and effect checks on Sheer code
+  lock    Resolve and pin git dependencies into sheer.lock and populate cache
+  fetch   Fetch and verify locked git dependencies into the local cache
   verify  Run L2 SMT proof verification and L3 Pure-Go actor model checking
   diff    Run semantic contract, effect, and handler-wiring diff audit
   doc     Generate deterministic protocol-neutral Markdown specification docs
@@ -321,8 +328,10 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 	_ = stdout
 	fsFlags := flag.NewFlagSet("check", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
+	asDep := fsFlags.Bool("as-dependency", false, "validate package as a publishable dependency (forbids [overrides], file:/// URLs, and non-<ns> root modules)")
+	locked := fsFlags.Bool("locked", false, "enforce strict sheer.lock consistency")
 	fsFlags.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: sheer check [dir-or-file]")
+		fmt.Fprintln(stderr, "Usage: sheer check [--as-dependency] [--locked] [dir-or-file]")
 		fsFlags.PrintDefaults()
 	}
 
@@ -345,9 +354,12 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 		target = rest[0]
 	}
 
-	prog, err := loadProgram(target)
+	prog, _, err := loadProgramWithOptions(target, pkg.LoadOptions{
+		AsDependency: *asDep,
+		Locked:       *locked,
+	})
 	if err != nil {
-		fmt.Fprintf(stderr, "sheer check: %v\n", err)
+		printCmdError(stderr, "check", err)
 		return 1
 	}
 
@@ -364,8 +376,9 @@ func runRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fsFlags := flag.NewFlagSet("run", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
 	modPath := fsFlags.String("module", "", "module path containing pub fn main()")
+	locked := fsFlags.Bool("locked", false, "enforce strict sheer.lock consistency")
 	fsFlags.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: sheer run [--module <mod.path>] [dir-or-file]")
+		fmt.Fprintln(stderr, "Usage: sheer run [--module <mod.path>] [--locked] [dir-or-file]")
 		fsFlags.PrintDefaults()
 	}
 
@@ -388,9 +401,11 @@ func runRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		target = rest[0]
 	}
 
-	prog, err := loadProgram(target)
+	prog, ws, err := loadProgramWithOptions(target, pkg.LoadOptions{
+		Locked: *locked,
+	})
 	if err != nil {
-		fmt.Fprintf(stderr, "sheer run: %v\n", err)
+		printCmdError(stderr, "run", err)
 		return 1
 	}
 
@@ -415,7 +430,12 @@ func runRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	val, trap := rt.RunMain(context.Background(), *modPath)
+	effectiveMod := *modPath
+	if effectiveMod == "" && ws != nil && ws.TargetModule != "" {
+		effectiveMod = ws.TargetModule
+	}
+
+	val, trap := rt.RunMain(context.Background(), effectiveMod)
 	if trap != nil {
 		fmt.Fprintln(stderr, trap.Error())
 		return 1
@@ -437,8 +457,9 @@ func runTest(args []string, stdout, stderr io.Writer) int {
 	fsFlags := flag.NewFlagSet("test", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
 	filter := fsFlags.String("filter", "", "run only @test functions whose module.name contains this substring")
+	locked := fsFlags.Bool("locked", false, "enforce strict sheer.lock consistency")
 	fsFlags.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: sheer test [--filter <substr>] [dir-or-file]")
+		fmt.Fprintln(stderr, "Usage: sheer test [--filter <substr>] [--locked] [dir-or-file]")
 		fsFlags.PrintDefaults()
 	}
 
@@ -461,9 +482,11 @@ func runTest(args []string, stdout, stderr io.Writer) int {
 		target = rest[0]
 	}
 
-	prog, err := loadProgram(target)
+	prog, ws, err := loadProgramWithOptions(target, pkg.LoadOptions{
+		Locked: *locked,
+	})
 	if err != nil {
-		fmt.Fprintf(stderr, "sheer test: %v\n", err)
+		printCmdError(stderr, "test", err)
 		return 1
 	}
 
@@ -482,7 +505,12 @@ func runTest(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	summary := rt.RunTests(context.Background(), *filter)
+	effectiveFilter := *filter
+	if effectiveFilter == "" && ws != nil && ws.TargetModule != "" {
+		effectiveFilter = ws.TargetModule + "."
+	}
+
+	summary := rt.RunTests(context.Background(), effectiveFilter)
 	if len(summary.Results) == 0 {
 		fmt.Fprintln(stdout, "sheer test: 0 tests found")
 		return 0
@@ -502,161 +530,15 @@ func runTest(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func loadProgram(target string) (*sir.Program, error) {
-	info, err := os.Stat(target)
-	if err != nil {
-		return nil, err
-	}
-	if info.IsDir() {
-		return sir.CheckDir(target, sir.CheckOptions{})
-	}
-	return checkSingleFile(target)
+func loadProgramWithOptions(target string, opts pkg.LoadOptions) (*sir.Program, *pkg.LoadedWorkspace, error) {
+	return pkg.CheckTarget(target, opts)
 }
 
-func checkSingleFile(path string) (*sir.Program, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
+func printCmdError(stderr io.Writer, cmd string, err error) {
+	var pe *pkg.PkgError
+	if errors.As(err, &pe) && pe != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return
 	}
-
-	absTarget, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-
-	manifestRoot := findManifestRoot(filepath.Dir(absTarget))
-	if manifestRoot == "" {
-		return sir.CheckSingleSource(path, string(data), "", sir.IsTestFilePath(path), sir.CheckOptions{}), nil
-	}
-
-	manifest, manifestDiags := sir.LoadManifest(manifestRoot)
-	if len(manifestDiags) > 0 || manifest == nil {
-		prog := sir.NewProgram(manifest)
-		prog.Diagnostics = append(prog.Diagnostics, manifestDiags...)
-		cst.SortDiagnostics(prog.Diagnostics)
-		return prog, nil
-	}
-
-	extInputs, err := loadExternalPackages(manifestRoot)
-	if err != nil {
-		return nil, err
-	}
-
-	rel, err := filepath.Rel(manifestRoot, absTarget)
-	if err != nil {
-		rel = path
-	}
-	rel = filepath.ToSlash(rel)
-
-	isTest := sir.IsTestFilePath(rel)
-	layer := ""
-	if manifest.Layered {
-		if isTest {
-			layer, _ = manifest.ClassifyTestFile(rel)
-		} else {
-			layer, _ = manifest.ClassifyFile(rel)
-		}
-	}
-	in := &sir.FileInput{
-		RelPath:    rel,
-		Source:     string(data),
-		Layer:      layer,
-		IsTestFile: isTest,
-	}
-	return sir.CheckFiles(manifest, []*sir.FileInput{in}, sir.CheckOptions{
-		ExternalInputs: extInputs,
-	}), nil
-}
-
-func findManifestRoot(startDir string) string {
-	dir := filepath.Clean(startDir)
-	for {
-		candidate := filepath.Join(dir, "sheer.toml")
-		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return ""
-		}
-		dir = parent
-	}
-}
-
-func loadExternalPackages(root string) ([]*sir.FileInput, error) {
-	packagesDir := filepath.Join(root, "packages")
-	st, err := os.Stat(packagesDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if !st.IsDir() {
-		return nil, nil
-	}
-
-	var relPaths []string
-	err = filepath.WalkDir(packagesDir, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			name := d.Name()
-			if name == ".git" || name == "vendor" || name == "testdata" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(d.Name(), ".sheer") {
-			return nil
-		}
-		rel, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			return relErr
-		}
-		relPaths = append(relPaths, filepath.ToSlash(rel))
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(relPaths)
-
-	inputs := make([]*sir.FileInput, 0, len(relPaths))
-	for _, rel := range relPaths {
-		absPath := filepath.Join(root, filepath.FromSlash(rel))
-		data, readErr := os.ReadFile(absPath)
-		if readErr != nil {
-			return nil, readErr
-		}
-		inputs = append(inputs, &sir.FileInput{
-			RelPath:    rel,
-			Source:     string(data),
-			Package:    externalPackageName(rel),
-			IsExternal: true,
-		})
-	}
-	return inputs, nil
-}
-
-func externalPackageName(rel string) string {
-	norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
-	norm = strings.TrimPrefix(norm, "/")
-	trimmed := strings.TrimPrefix(norm, "packages/")
-	trimmed = strings.TrimSuffix(trimmed, ".sheer")
-	segs := strings.Split(trimmed, "/")
-	var clean []string
-	for _, s := range segs {
-		if s != "" && s != "." {
-			clean = append(clean, s)
-		}
-	}
-	if len(clean) >= 2 {
-		return clean[0] + "." + clean[1]
-	}
-	if len(clean) == 1 {
-		return clean[0]
-	}
-	return "ext"
+	fmt.Fprintf(stderr, "sheer %s: %v\n", cmd, err)
 }

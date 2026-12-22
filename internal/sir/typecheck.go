@@ -3665,9 +3665,13 @@ func (tc *typeChecker) checkInterpPath(pathText string, span cst.Span) InterpSeg
 	} else if len(segs) >= 2 && !tc.isRootShadowedByValue(root) && !tc.isRootShadowedByType(root) {
 		for k := len(segs) - 1; k >= 1; k-- {
 			modStr := strings.Join(segs[:k], ".")
-			if _, exists := tc.prog.moduleByPath[modStr]; exists {
+			canonMod, visible, _, _ := tc.prog.ResolveVisibleModulePath(tc.mod, modStr)
+			if !visible || tc.prog.moduleByPath[canonMod] != nil {
 				targetMod, diags := tc.prog.CheckModuleAccess(tc.mod, modStr, span)
 				tc.prog.Diagnostics = append(tc.prog.Diagnostics, diags...)
+				if !visible {
+					return segRef
+				}
 				if targetMod != nil {
 					if ct, isConst := targetMod.Consts[segs[k]]; isConst {
 						if targetMod != tc.mod && !tc.isConstPub(targetMod, segs[k]) {
@@ -4496,9 +4500,13 @@ func (tc *typeChecker) checkFieldExpr(e *cst.FieldExpr, expected Type) (Type, *E
 		skipModLookup := tc.isRootShadowedByValue(modPath[0]) || tc.isRootShadowedByType(modPath[0])
 		if !skipModLookup {
 			modStr := strings.Join(modPath, ".")
-			if _, exists := tc.prog.moduleByPath[modStr]; exists {
+			canonMod, visible, _, _ := tc.prog.ResolveVisibleModulePath(tc.mod, modStr)
+			if !visible || tc.prog.moduleByPath[canonMod] != nil {
 				targetMod, diags := tc.prog.CheckModuleAccess(tc.mod, modStr, e.Span)
 				tc.prog.Diagnostics = append(tc.prog.Diagnostics, diags...)
+				if !visible {
+					return tc.recordExpr(e, TypeError, EmptyEffectRow())
+				}
 				if targetMod != nil {
 					if ct, ok := targetMod.Consts[e.Field]; ok {
 						if targetMod != tc.mod && !tc.isConstPub(targetMod, e.Field) {
@@ -4916,9 +4924,13 @@ func (tc *typeChecker) checkFieldCall(call *cst.CallExpr, fe *cst.FieldExpr, exp
 		skipModLookup := tc.isRootShadowedByValue(modPath[0]) || tc.isRootShadowedByType(modPath[0])
 		if !skipModLookup {
 			modStr := strings.Join(modPath, ".")
-			if _, exists := tc.prog.moduleByPath[modStr]; exists {
+			canonMod, visible, _, _ := tc.prog.ResolveVisibleModulePath(tc.mod, modStr)
+			if !visible || tc.prog.moduleByPath[canonMod] != nil {
 				targetMod, diags := tc.prog.CheckModuleAccess(tc.mod, modStr, fe.Span)
 				tc.prog.Diagnostics = append(tc.prog.Diagnostics, diags...)
+				if !visible {
+					return TypeError, EmptyEffectRow()
+				}
 				if targetMod != nil {
 					if sig, ok := targetMod.Fns[fe.Field]; ok {
 						if targetMod != tc.mod && !sig.Pub {

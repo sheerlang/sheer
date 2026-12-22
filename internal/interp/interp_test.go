@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 )
 
@@ -29,13 +30,13 @@ var (
 func loadRepoProgram(t *testing.T) *sir.Program {
 	t.Helper()
 	repoProgOnce.Do(func() {
-		repoProgVal, repoProgErr = sir.CheckDir(filepath.Join("..", ".."), sir.CheckOptions{})
+		repoProgVal, _, repoProgErr = pkg.CheckDir(filepath.Join("..", ".."), pkg.LoadOptions{})
 	})
 	if repoProgErr != nil {
-		t.Fatalf("sir.CheckDir(../..): %v", repoProgErr)
+		t.Fatalf("pkg.CheckDir(../..): %v", repoProgErr)
 	}
 	if repoProgVal == nil {
-		t.Fatalf("sir.CheckDir(../..) returned nil program")
+		t.Fatalf("pkg.CheckDir(../..) returned nil program")
 	}
 	if len(repoProgVal.Diagnostics) > 0 {
 		var msgs []string

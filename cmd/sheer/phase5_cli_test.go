@@ -45,7 +45,7 @@ func initHermeticRepoCopy(t *testing.T, repoRoot string) string {
 			if d.IsDir() {
 				return nil
 			}
-			if !strings.HasSuffix(d.Name(), ".sheer") {
+			if !strings.HasSuffix(d.Name(), ".sheer") && d.Name() != "sheer.toml" {
 				return nil
 			}
 			rel, relErr := filepath.Rel(repoRoot, path)

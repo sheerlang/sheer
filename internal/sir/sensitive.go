@@ -257,9 +257,10 @@ func leaksAtPolarityRec(prog *Program, t Type, pol Polarity, visited map[string]
 	}
 }
 
-// CheckSensitiveBoundaries inspects all production package modules in prog and
-// returns deterministically sorted SHR-DOC-SENS-001 diagnostics for every
-// @sensitive public-boundary violation.
+// CheckSensitiveBoundaries inspects all production modules across all loaded
+// packages (root and dependencies, per Opus M6) in prog and returns
+// deterministically sorted SHR-DOC-SENS-001 diagnostics for every @sensitive
+// public-boundary violation.
 func CheckSensitiveBoundaries(prog *Program) []cst.Diagnostic {
 	if prog == nil {
 		return nil
@@ -267,7 +268,7 @@ func CheckSensitiveBoundaries(prog *Program) []cst.Diagnostic {
 	var diags []cst.Diagnostic
 
 	for _, mod := range prog.Modules {
-		if mod == nil || mod.IsTestFile || mod.IsExternal {
+		if mod == nil || mod.IsTestFile || mod.Package == "std" {
 			continue
 		}
 		diags = append(diags, checkModuleSensitiveBoundaries(prog, mod)...)

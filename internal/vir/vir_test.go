@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 	"github.com/sheerlang/sheer/internal/vir"
 )
@@ -129,9 +130,9 @@ func hasDiagCode(diags []cst.Diagnostic, code string) bool {
 
 func TestExamplesDeterminismAndZ3(t *testing.T) {
 	root := filepath.Join("..", "..")
-	sirProg, err := sir.CheckDir(root, sir.CheckOptions{})
+	sirProg, _, err := pkg.CheckDir(root, pkg.LoadOptions{})
 	if err != nil {
-		t.Fatalf("sir.CheckDir failed: %v", err)
+		t.Fatalf("pkg.CheckDir failed: %v", err)
 	}
 	if cst.HasErrors(sirProg.Diagnostics) {
 		t.Fatalf("examples have SIR errors: %v", sirProg.Diagnostics)
@@ -405,9 +406,9 @@ pub type SmallSet(Set<Bool>) where value.len() >= 1
 func TestM4DiffSharedTypeTableAndBridge(t *testing.T) {
 	// Part A: `diff X X` on ALL 15 examples must share sorts and prove UNSAT!
 	root := filepath.Join("..", "..")
-	sirProg, err := sir.CheckDir(root, sir.CheckOptions{})
+	sirProg, _, err := pkg.CheckDir(root, pkg.LoadOptions{})
 	if err != nil {
-		t.Fatalf("sir.CheckDir failed: %v", err)
+		t.Fatalf("pkg.CheckDir failed: %v", err)
 	}
 	dctx := vir.BuildDiffContext(sirProg, sirProg)
 

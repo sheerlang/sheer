@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/sir"
 )
 
@@ -83,9 +84,12 @@ func formatDiags(diags []cst.Diagnostic) string {
 }
 
 func TestExtractExamplesDeterminismAndRedaction(t *testing.T) {
-	prog, err := sir.CheckDir("../..", sir.CheckOptions{})
+	prog, ws, err := pkg.CheckDir("../..", pkg.LoadOptions{})
 	if err != nil {
-		t.Fatalf("sir.CheckDir failed: %v", err)
+		t.Fatalf("pkg.CheckDir failed: %v", err)
+	}
+	if ws == nil {
+		t.Fatalf("pkg.CheckDir returned nil workspace")
 	}
 	if cst.HasErrors(prog.Diagnostics) {
 		t.Fatalf("unexpected SIR errors in examples:\n%s", formatDiags(prog.Diagnostics))
@@ -146,6 +150,20 @@ func TestExtractExamplesDeterminismAndRedaction(t *testing.T) {
 	}
 	if decoded.Package.Layers[0].PublicBoundary || decoded.Package.Layers[1].PublicBoundary || !decoded.Package.Layers[2].PublicBoundary {
 		t.Fatalf("unexpected PublicBoundary flags on layers: %+v", decoded.Package.Layers)
+	}
+	if len(decoded.Package.Dependencies) != 1 {
+		t.Fatalf("expected 1 dependency (ext) in sheer-examples, got %+v", decoded.Package.Dependencies)
+	}
+	extDep := decoded.Package.Dependencies[0]
+	extPkg := ws.PackageByNS["ext"]
+	if extPkg == nil || extPkg.Raw == nil || extPkg.Raw.ContentHash == "" {
+		t.Fatalf("expected loaded workspace package 'ext' with non-empty ContentHash, got %+v", extPkg)
+	}
+	if extDep.Alias != "ext" || extDep.CanonicalName != "ext" || extDep.Source != "path" || extDep.Target != "packages/ext" {
+		t.Fatalf("unexpected ext DependencySpec metadata: %+v", extDep)
+	}
+	if !strings.HasPrefix(extDep.ContentHash, "sha256:") || extDep.ContentHash != extPkg.Raw.ContentHash {
+		t.Fatalf("expected resolved ext ContentHash %q, got %q", extPkg.Raw.ContentHash, extDep.ContentHash)
 	}
 
 	md1 := RenderMarkdown(g1)
@@ -1379,7 +1397,7 @@ edition = "2026"
 			t.Fatalf("expected modules sorted by path, got %q then %q", g.Modules[0].Path, g.Modules[1].Path)
 		}
 		for _, mod := range g.Modules {
-			if mod.Layer != "" || mod.PublicBoundary || mod.Package != "my-cli" {
+			if mod.Layer != "" || mod.PublicBoundary || mod.Package != "my_cli" {
 				t.Fatalf("unexpected unlayered ModuleSpec metadata: %+v", mod)
 			}
 		}
@@ -1503,7 +1521,7 @@ allow_effects = ["self.*"]
 		var sawEdgePublic bool
 		for _, mod := range g.Modules {
 			if mod.Path == "custom_arch.edge.http" {
-				if mod.Layer != "edge" || !mod.PublicBoundary || mod.Package != "custom-arch" {
+				if mod.Layer != "edge" || !mod.PublicBoundary || mod.Package != "custom_arch" {
 					t.Fatalf("unexpected edge ModuleSpec: %+v", mod)
 				}
 				sawEdgePublic = true
@@ -1530,6 +1548,97 @@ allow_effects = ["self.*"]
 			if strings.Contains(md, legacy) {
 				t.Fatalf("unexpected legacy heading %q in custom-layered Markdown:\n%s", legacy, md)
 			}
+		}
+	})
+}
+
+func TestExtractResolvedDependencyMetadata(t *testing.T) {
+	t.Run("repo_ext_path_dependency_resolves_content_hash", func(t *testing.T) {
+		prog, ws, err := pkg.CheckDir("../..", pkg.LoadOptions{})
+		if err != nil {
+			t.Fatalf("pkg.CheckDir(../..) failed: %v", err)
+		}
+		if cst.HasErrors(prog.Diagnostics) {
+			t.Fatalf("unexpected SIR diagnostics:\n%s", formatDiags(prog.Diagnostics))
+		}
+		g, diags := Extract(prog, ExtractOptions{})
+		if len(diags) != 0 {
+			t.Fatalf("unexpected spec diagnostics:\n%s", formatDiags(diags))
+		}
+		if len(g.Package.Dependencies) != 1 {
+			t.Fatalf("expected 1 dependency, got %+v", g.Package.Dependencies)
+		}
+		dep := g.Package.Dependencies[0]
+		wantHash := ws.PackageByNS["ext"].Raw.ContentHash
+		if dep.Alias != "ext" || dep.CanonicalName != "ext" || dep.Source != "path" || dep.Target != "packages/ext" {
+			t.Fatalf("unexpected ext dependency spec: %+v", dep)
+		}
+		if dep.ContentHash == "" || dep.ContentHash != wantHash {
+			t.Fatalf("DependencySpec.ContentHash = %q, want %q", dep.ContentHash, wantHash)
+		}
+		rawJSON, err := RenderJSON(g)
+		if err != nil {
+			t.Fatalf("RenderJSON failed: %v", err)
+		}
+		if !strings.Contains(string(rawJSON), `"contentHash": "`+wantHash+`"`) {
+			t.Fatalf("expected resolved contentHash %q in SpecGraph JSON:\n%s", wantHash, string(rawJSON))
+		}
+	})
+
+	t.Run("git_tag_dependency_resolves_rev_and_content_hash_from_packages", func(t *testing.T) {
+		manifestSrc := `[package]
+name = "demo-app"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+money = { git = "https://example.com/acme/money", tag = "v1.2.3", package = "acme-money" }
+`
+		m, mDiags := sir.ParseManifest("sheer.toml", manifestSrc)
+		if len(mDiags) > 0 || m == nil {
+			t.Fatalf("unexpected manifest errors:\n%s", formatDiags(mDiags))
+		}
+		const wantRev = "0123456789abcdef0123456789abcdef01234567"
+		const wantHash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		prog := sir.CheckFiles(m, []*sir.FileInput{
+			{
+				RelPath: "src/main.sheer",
+				Source:  "module demo_app.main\n\npub fn ok() -> Int32 {\n    return 1\n}\n",
+			},
+		}, sir.CheckOptions{
+			Packages: []*sir.PackageRecord{
+				{
+					CanonicalName: "acme_money",
+					PackageName:   "acme-money",
+					Version:       "1.2.3",
+					Source:        "git",
+					Target:        "https://example.com/acme/money",
+					Rev:           wantRev,
+					ContentHash:   wantHash,
+					IsExternal:    true,
+				},
+				{
+					CanonicalName: "demo_app",
+					PackageName:   "demo-app",
+					Version:       "0.1.0",
+					Source:        "root",
+					DepAliases:    map[string]string{"money": "acme_money"},
+				},
+			},
+		})
+		if cst.HasErrors(prog.Diagnostics) {
+			t.Fatalf("unexpected SIR errors:\n%s", formatDiags(prog.Diagnostics))
+		}
+		g, diags := Extract(prog, ExtractOptions{})
+		if len(diags) != 0 {
+			t.Fatalf("unexpected spec diags:\n%s", formatDiags(diags))
+		}
+		if len(g.Package.Dependencies) != 1 {
+			t.Fatalf("expected 1 dependency, got %+v", g.Package.Dependencies)
+		}
+		dep := g.Package.Dependencies[0]
+		if dep.Alias != "money" || dep.CanonicalName != "acme_money" || dep.Rev != wantRev || dep.ContentHash != wantHash {
+			t.Fatalf("expected resolved git Rev/ContentHash, got %+v", dep)
 		}
 	})
 }

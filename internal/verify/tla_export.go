@@ -31,7 +31,7 @@ func RenderTLA(virProg *vir.Program) []TLAExportFile {
 	}
 	files := make([]TLAExportFile, 0, len(virProg.Actors)*2)
 	for _, actor := range virProg.Actors {
-		if actor == nil {
+		if actor == nil || actor.SkippedDependency {
 			continue
 		}
 		modName := tlaModuleName(actor.Module, actor.Name)

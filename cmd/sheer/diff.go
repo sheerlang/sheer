@@ -25,6 +25,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	solverPath := fsFlags.String("solver-path", "", "explicit path to the SMT-LIB2 solver executable")
 	vcTimeout := fsFlags.Duration("vc-timeout", 5*time.Second, "per-VC SMT solver timeout (e.g. 5s)")
 	gitBase := fsFlags.String("git-base", "", "compare a Git ref snapshot against [<head-path>] (mutually exclusive with <old> <new>)")
+	locked := fsFlags.Bool("locked", false, "enforce strict sheer.lock consistency")
 	fsFlags.Usage = func() {
 		fmt.Fprintln(stderr, "Usage:")
 		fmt.Fprintln(stderr, "  sheer diff [flags] <old> <new>")
@@ -85,6 +86,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		},
 		FailOnP0: failP0,
 		FailOnP1: *failOnP1,
+		Locked:   *locked,
 	}
 
 	ctx := context.Background()
@@ -115,7 +117,7 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if diffErr != nil {
-		fmt.Fprintf(stderr, "sheer diff: %v\n", diffErr)
+		printCmdError(stderr, "diff", diffErr)
 		return 1
 	}
 

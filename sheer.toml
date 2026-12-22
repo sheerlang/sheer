@@ -3,6 +3,9 @@ name = "sheer-examples"
 version = "0.0.1"
 edition = "2026"
 
+[dependencies]
+ext = { path = "packages/ext" }
+
 [layers.domain]
 paths = ["examples/domain/**"]
 allow_std = ["std.text.*", "std.collections.*", "std.encoding.*"]
@@ -19,7 +22,7 @@ allow_actors = true
 paths = ["examples/service/**"]
 depends_on = ["domain", "workflow"]
 allow_std = ["*"]
-allow_deps = ["*"]
+allow_deps = ["ext"]
 allow_effects = ["*"]
 allow_actors = true
 allow_main = true

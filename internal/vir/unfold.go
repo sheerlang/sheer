@@ -532,8 +532,12 @@ func (s *lowerState) emitVC(kind VCKind, polarity VCPolarity, span cst.Span, msg
 		return
 	}
 	modPath := ""
+	pkgName := ""
+	isDep := false
 	if s.ctx.mod != nil {
 		modPath = s.ctx.mod.Path
+		pkgName = s.ctx.mod.Package
+		isDep = s.ctx.mod.IsExternal
 	}
 	// P0-6: When emitting an AoRTE / requires / assert VC from inside pure helper unfolding,
 	// close the goal over all active unfold let-bindings and path conditions!
@@ -549,6 +553,8 @@ func (s *lowerState) emitVC(kind VCKind, polarity VCPolarity, span cst.Span, msg
 		kind:                     kind,
 		polarity:                 polarity,
 		module:                   modPath,
+		pkgName:                  pkgName,
+		isDependency:             isDep,
 		declName:                 s.ctx.declName,
 		file:                     s.ctx.file,
 		span:                     span,

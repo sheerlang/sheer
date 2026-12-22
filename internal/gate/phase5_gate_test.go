@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/sheerlang/sheer/internal/cst"
-	"github.com/sheerlang/sheer/internal/sir"
+	"github.com/sheerlang/sheer/internal/pkg"
 	"github.com/sheerlang/sheer/internal/verify"
 	"github.com/sheerlang/sheer/internal/vir"
 )
@@ -53,7 +53,7 @@ func writePhase5TestWorkspace(t *testing.T, relPath, src string) string {
 	if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
 		t.Fatalf("write %s: %v", relPath, err)
 	}
-	prog, err := sir.CheckDir(tmp, sir.CheckOptions{})
+	prog, _, err := pkg.CheckDir(tmp, pkg.LoadOptions{})
 	if err != nil {
 		t.Fatalf("expected test workspace to pass SIR check, got err: %v", err)
 	}
@@ -213,13 +213,13 @@ pub fn leakToken(tok: ApiToken) -> ApiToken {
 		t.Fatalf("write %s: %v", relPath, err)
 	}
 
-	// 1. sir.CheckDir must catch [SHR-DOC-SENS-001] directly (P1-3 / Opus M5).
-	prog, err := sir.CheckDir(tmp, sir.CheckOptions{})
+	// 1. pkg.CheckDir must catch [SHR-DOC-SENS-001] directly (P1-3 / Opus M5).
+	prog, _, err := pkg.CheckDir(tmp, pkg.LoadOptions{})
 	if err != nil {
-		t.Fatalf("sir.CheckDir returned unexpected fatal error: %v", err)
+		t.Fatalf("pkg.CheckDir returned unexpected fatal error: %v", err)
 	}
 	if prog == nil || !cst.HasErrors(prog.Diagnostics) {
-		t.Fatalf("expected sir.CheckDir to report [SHR-DOC-SENS-001], got: %v", prog)
+		t.Fatalf("expected pkg.CheckDir to report [SHR-DOC-SENS-001], got: %v", prog)
 	}
 	foundSIRSens := false
 	for _, d := range prog.Diagnostics {
@@ -229,7 +229,7 @@ pub fn leakToken(tok: ApiToken) -> ApiToken {
 		}
 	}
 	if !foundSIRSens {
-		t.Fatalf("expected sir.CheckDir error diagnostic with code SHR-DOC-SENS-001, got: %v", prog.Diagnostics)
+		t.Fatalf("expected pkg.CheckDir error diagnostic with code SHR-DOC-SENS-001, got: %v", prog.Diagnostics)
 	}
 
 	// 2. CheckSheerSamples must catch the leak as SHR-GATE-SHR-007 referencing [SHR-DOC-SENS-001].
