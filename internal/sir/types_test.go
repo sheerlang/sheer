@@ -239,6 +239,7 @@ func TestBuiltinStdLayersRootEffectsAndPrelude(t *testing.T) {
 		{"std.collections.sort", true},
 		{"std.encoding", true},
 		{"std.encoding.json", true},
+		{"std.math", true},
 		{"std.time.clock", true},
 		{"std.random", true},
 		{"std.os.env", true},
@@ -295,23 +296,23 @@ func TestBuiltinStdLayersRootEffectsAndPrelude(t *testing.T) {
 		}
 	}
 
-	mods := BuiltinStdModules()
-	byPath := make(map[string]*Module, len(mods))
-	for _, m := range mods {
+	prog := ResolveProgramWithOptions(nil, nil, CheckOptions{})
+	byPath := make(map[string]*Module, len(prog.StdModules))
+	for _, m := range prog.StdModules {
 		byPath[m.Path] = m
 	}
 	httpMod, ok := byPath["std.net.http"]
 	if !ok {
-		t.Fatalf("missing std.net.http builtin module")
+		t.Fatalf("missing std.net.http embedded std module")
 	}
 	for _, name := range []string{"Http", "HttpRequest", "HttpResponse", "HttpServer"} {
 		if _, exists := httpMod.Types[name]; !exists {
 			t.Errorf("std.net.http missing type %q", name)
 		}
 	}
-	impls := BuiltinImpls()
+	impls := prog.Impls
 	if len(impls) != 1 || impls[0].Target.Name != "Http" || impls[0].ForType.Name != "HttpServer" {
-		t.Fatalf("unexpected BuiltinImpls: %+v", impls)
+		t.Fatalf("unexpected embedded std impls: %+v", impls)
 	}
 	if !impls[0].BackgroundEffects.ContainsNamed("std.os.net", "Net") {
 		t.Errorf("expected impl Http for HttpServer to require std.os.net.Net background effect")

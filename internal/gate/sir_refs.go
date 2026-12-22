@@ -17,6 +17,7 @@ var sirRefTargetDirs = []string{
 	"internal/interp",
 	"internal/sir",
 	"internal/spec",
+	"internal/stdembed",
 	"internal/verify",
 	"internal/vir",
 }

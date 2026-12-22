@@ -37,8 +37,14 @@ func run(args []string) int {
 	case "check-sheer-samples":
 		rep.Violations = gate.CheckSheerSamples(*root)
 		rep.Sort()
+	case "check-std-provenance":
+		rep.Violations = gate.CheckStdProvenance(*root)
+		rep.Sort()
+	case "check-host-abi":
+		rep.Violations = gate.CheckHostABIParity()
+		rep.Sort()
 	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand %q (expected: check-all, check-keywords, check-go-purity, check-sheer-samples)\n", sub)
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q (expected: check-all, check-keywords, check-go-purity, check-sheer-samples, check-std-provenance, check-host-abi)\n", sub)
 		return 2
 	}
 

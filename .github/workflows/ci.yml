@@ -40,6 +40,14 @@ jobs:
       - name: Sheer anti-drift gate
         run: go run ./cmd/sheer-gate check-all
 
+      - name: Verify embedded std.* library (--verify-std)
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go run ./cmd/sheer verify --verify-std
+          go run ./cmd/sheer verify --verify-std --json > /tmp/std_verify.json
+          test -s /tmp/std_verify.json
+
   race:
     runs-on: ubuntu-latest
     env:

@@ -25,6 +25,7 @@ var deterministicCorePrefixes = []string{
 	"internal/vir/",
 	"internal/codegen/",
 	"internal/spec/",
+	"internal/stdembed/",
 	"internal/verify/",
 	"internal/pkg/",
 }
@@ -591,7 +592,9 @@ func checkPackageNoRawMapRange(pkgPath string, files []parsedGoFile, imp types.I
 
 	pkg, checkErr := cfg.Check(pkgPath, fset, astFiles, info)
 	if repoImp != nil && checkErr == nil && firstErr == nil && pkg != nil {
-		repoImp.cache[pkgPath] = pkg
+		if _, exists := repoImp.cache[pkgPath]; !exists {
+			repoImp.cache[pkgPath] = pkg
+		}
 	}
 
 	var vs []Violation

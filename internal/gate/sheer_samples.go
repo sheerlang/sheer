@@ -82,6 +82,40 @@ func CheckSheerSamples(root string) []Violation {
 		}
 	}
 
+	stdDir := filepath.Join(root, "internal", "stdembed", "std")
+	if st, statErr := os.Stat(stdDir); statErr == nil && st.IsDir() {
+		stdCount := 0
+		stdWalkErr := filepath.WalkDir(stdDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if strings.HasSuffix(d.Name(), ".sheer.src") {
+				files = append(files, path)
+				stdCount++
+			}
+			return nil
+		})
+		if stdWalkErr != nil {
+			return []Violation{{
+				Code:    "SHR-GATE-SHR-000",
+				Check:   "sheer-samples",
+				File:    "internal/stdembed/std",
+				Message: fmt.Sprintf("unable to scan internal/stdembed/std/: %v", stdWalkErr),
+			}}
+		}
+		if stdCount == 0 {
+			return []Violation{{
+				Code:    "SHR-GATE-SHR-000",
+				Check:   "sheer-samples",
+				File:    "internal/stdembed/std",
+				Message: "no .sheer.src files found under internal/stdembed/std/",
+			}}
+		}
+	}
+
 	sort.Strings(files)
 
 	var vs []Violation

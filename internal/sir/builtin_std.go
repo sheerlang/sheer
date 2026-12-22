@@ -168,7 +168,7 @@ func IsMainRootEffect(modPath, name string) bool {
 }
 
 // -----------------------------------------------------------------------------
-// Embedded std.* Compatibility Shims (Wave-1 boundary, B7)
+// Prelude Type Construction Helpers
 // -----------------------------------------------------------------------------
 
 func namedResult(ok, err Type) *NamedType {
@@ -225,21 +225,6 @@ func namedRange(elem Type) *NamedType {
 		Kind: SymBuiltin,
 		Args: []Type{elem},
 	}
-}
-
-// BuiltinStdModules returns fresh deterministic embedded std.* *Module definitions
-// in canonical order. Retained as a Wave-1 compatibility shim (B7).
-func BuiltinStdModules() []*Module {
-	prog := ResolveProgramWithOptions(nil, nil, CheckOptions{})
-	return prog.StdModules
-}
-
-// BuiltinImpls returns fresh deterministic embedded std.* *ImplRecord definitions
-// (such as `impl Http for HttpServer effects { std.os.net.Net }`).
-// Retained as a Wave-1 compatibility shim (B7).
-func BuiltinImpls() []*ImplRecord {
-	prog := ResolveProgramWithOptions(nil, nil, CheckOptions{})
-	return prog.Impls
 }
 
 // -----------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 [package]
 name = "sheer-examples"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2026"
 
 [dependencies]
@@ -8,13 +8,13 @@ ext = { path = "packages/ext" }
 
 [layers.domain]
 paths = ["examples/domain/**"]
-allow_std = ["std.text.*", "std.collections.*", "std.encoding.*"]
+allow_std = ["std.math", "std.text.*", "std.collections.*", "std.encoding.*"]
 allow_effects = []
 
 [layers.workflow]
 paths = ["examples/workflow/**"]
 depends_on = ["domain"]
-allow_std = ["std.text.*", "std.collections.*", "std.encoding.*", "std.time.clock.*", "std.random.*"]
+allow_std = ["std.math", "std.text.*", "std.collections.*", "std.encoding.*", "std.time.clock.*", "std.random.*"]
 allow_effects = ["suspends", "stateful", "self.*", "std.time.clock.*", "std.random.*"]
 allow_actors = true
 

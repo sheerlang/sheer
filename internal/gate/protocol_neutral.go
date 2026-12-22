@@ -20,6 +20,7 @@ var protocolNeutralCoreDirs = []string{
 	"internal/pkg",
 	"internal/sir",
 	"internal/spec",
+	"internal/stdembed",
 	"internal/verify",
 	"internal/vir",
 }
