@@ -50,8 +50,13 @@ verify_level = "l2_proved"
 
 [modules."std.text"]
 file = "std/text.sheer"
-verify_level = "no_obligations"
-rationale = "Reserved pure standard text utilities namespace placeholder with no declarations."
+verify_level = "l2_algo_checked"
+rationale = "Loop-heavy pure text scanning and Bytes-to-String builders verified via Z3 ContractsOnly plus Go strings oracle differential tests."
+
+[modules."std.text.conv"]
+file = "std/text/conv.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Pure Sheer BigUInt Burger-Dybvig float formatting and exact decimal parsing verified via Z3 ContractsOnly plus Go strconv oracle differential tests."
 
 [modules."std.time.clock"]
 file = "std/time/clock.sheer"

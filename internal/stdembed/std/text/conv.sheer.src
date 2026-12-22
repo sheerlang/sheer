@@ -1,0 +1,1058 @@
+@doc("Pure Sheer formatting and parsing for Bool, Int32, Int64, and IEEE-754 Float64 values.")
+module std.text.conv
+
+const BIG_MASK: Int64 = 268435455
+
+const BIG_BASE_I32: Int32 = 268435456
+
+const POW5_13: Int32 = 1220703125
+
+struct BigUInt {
+    limbs: List<Int32>,
+}
+
+struct BigDivMod {
+    q: Int32,
+    rem: BigUInt,
+}
+
+fn safeBytesWithCapacity(size: Int32) -> Bytes {
+    if size <= 0 {
+        return Bytes.new()
+    }
+    if size > 67108864 {
+        return Bytes.withCapacity(67108864)
+    }
+    return Bytes.withCapacity(size)
+}
+
+fn bytesToValidString(buf: Bytes) -> String {
+    match String.fromUtf8(buf) {
+        Ok(s) => {
+            return s
+        },
+        Err(_) => {
+            assert false
+            return ""
+        },
+    }
+}
+
+fn digitToByte(d: Int32) -> Int32 {
+    if d < 10 {
+        return 48 + d
+    }
+    return 87 + d
+}
+
+fn byteToDigit(b: Int32, radix: Int32) -> Int32 {
+    let mut d: Int32 = -1
+    if b >= 48 && b <= 57 {
+        d = b - 48
+    } else if b >= 65 && b <= 90 {
+        d = b - 55
+    } else if b >= 97 && b <= 122 {
+        d = b - 87
+    }
+    if d >= 0 && d < radix {
+        return d
+    }
+    return -1
+}
+
+@doc("Formats a Bool as \"true\" or \"false\".")
+pub fn formatBool(v: Bool) -> String
+    ensures (v implies result == "true") && (!v implies result == "false")
+{
+    if v {
+        return "true"
+    }
+    return "false"
+}
+
+@doc("Parses a strict \"true\" or \"false\" boolean literal.")
+pub fn parseBool(s: String) -> Result<Bool, String>
+    ensures (s == "true" implies result == Ok(true)) && (s == "false" implies result == Ok(false))
+{
+    if s == "true" {
+        return Ok(true)
+    }
+    if s == "false" {
+        return Ok(false)
+    }
+    return Err("invalid boolean literal")
+}
+
+@doc("Formats a 32-bit signed integer in base 10.")
+pub fn formatInt32(v: Int32) -> String
+    ensures result.len() >= 1
+{
+    return formatInt32Radix(v: v, radix: 10)
+}
+
+@doc("Formats a 64-bit signed integer in base 10.")
+pub fn formatInt64(v: Int64) -> String
+    ensures result.len() >= 1
+{
+    return formatInt64Radix(v: v, radix: 10)
+}
+
+@doc("Formats a 32-bit signed integer in the given radix [2, 36] using lowercase digits.")
+pub fn formatInt32Radix(v: Int32, radix: Int32) -> String
+    requires radix >= 2 && radix <= 36
+    ensures result.len() >= 1
+{
+    if v == 0 {
+        return "0"
+    }
+    let neg = v < 0
+    let mut n = v
+    if !neg {
+        n = -v
+    }
+    let mut rev = safeBytesWithCapacity(33)
+    while n < 0 {
+        let rem = -(n % radix)
+        rev.push(digitToByte(rem))
+        n = n / radix
+    }
+    let mut out = safeBytesWithCapacity(rev.len() + 1)
+    if neg {
+        out.push(45)
+    }
+    let mut i = rev.len() - 1
+    while i >= 0 {
+        out.push(rev.byteAt(i))
+        i -= 1
+    }
+    return bytesToValidString(out)
+}
+
+@doc("Formats a 64-bit signed integer in the given radix [2, 36] using lowercase digits.")
+pub fn formatInt64Radix(v: Int64, radix: Int32) -> String
+    requires radix >= 2 && radix <= 36
+    ensures result.len() >= 1
+{
+    if v == 0 {
+        return "0"
+    }
+    let neg = v < 0
+    let mut n = v
+    if !neg {
+        n = -v
+    }
+    let r64 = Int64.fromInt32(radix)
+    let mut rev = safeBytesWithCapacity(65)
+    while n < 0 {
+        let rem = Int32.truncFrom(-(n % r64))
+        rev.push(digitToByte(rem))
+        n = n / r64
+    }
+    let mut out = safeBytesWithCapacity(rev.len() + 1)
+    if neg {
+        out.push(45)
+    }
+    let mut i = rev.len() - 1
+    while i >= 0 {
+        out.push(rev.byteAt(i))
+        i -= 1
+    }
+    return bytesToValidString(out)
+}
+
+@doc("Parses a base-10 32-bit signed integer with optional leading '+' or '-'.")
+pub fn parseInt32(s: String) -> Result<Int32, String> {
+    return parseInt32Radix(s: s, radix: 10)
+}
+
+@doc("Parses a base-10 64-bit signed integer with optional leading '+' or '-'.")
+pub fn parseInt64(s: String) -> Result<Int64, String> {
+    return parseInt64Radix(s: s, radix: 10)
+}
+
+@doc("Parses a 32-bit signed integer in the given radix [2, 36] with case-insensitive digits.")
+pub fn parseInt32Radix(s: String, radix: Int32) -> Result<Int32, String>
+    requires radix >= 2 && radix <= 36
+{
+    let n = s.len()
+    if n == 0 {
+        return Err("empty integer literal")
+    }
+    let mut idx: Int32 = 0
+    let mut neg = false
+    let first = s.byteAt(0)
+    if first == 45 {
+        neg = true
+        idx = 1
+    } else if first == 43 {
+        idx = 1
+    }
+    if idx >= n {
+        return Err("invalid integer literal")
+    }
+    let mut limit: Int32 = -2147483647
+    if neg {
+        limit = -2147483648
+    }
+    let multMin = limit / radix
+    let mut acc: Int32 = 0
+    let mut overflowed = false
+    while idx < n {
+        let d = byteToDigit(b: s.byteAt(idx), radix: radix)
+        if d < 0 {
+            return Err("invalid integer literal")
+        }
+        if !overflowed {
+            if acc < multMin {
+                overflowed = true
+            } else {
+                acc = acc * radix
+                if acc < limit + d {
+                    overflowed = true
+                } else {
+                    acc -= d
+                }
+            }
+        }
+        idx += 1
+    }
+    if overflowed {
+        return Err("int32 overflow")
+    }
+    if neg {
+        return Ok(acc)
+    }
+    return Ok(-acc)
+}
+
+@doc("Parses a 64-bit signed integer in the given radix [2, 36] with case-insensitive digits.")
+pub fn parseInt64Radix(s: String, radix: Int32) -> Result<Int64, String>
+    requires radix >= 2 && radix <= 36
+{
+    let n = s.len()
+    if n == 0 {
+        return Err("empty integer literal")
+    }
+    let mut idx: Int32 = 0
+    let mut neg = false
+    let first = s.byteAt(0)
+    if first == 45 {
+        neg = true
+        idx = 1
+    } else if first == 43 {
+        idx = 1
+    }
+    if idx >= n {
+        return Err("invalid integer literal")
+    }
+    let mut limit: Int64 = -9223372036854775807
+    if neg {
+        limit = -9223372036854775808
+    }
+    let r64 = Int64.fromInt32(radix)
+    let multMin = limit / r64
+    let mut acc: Int64 = 0
+    let mut overflowed = false
+    while idx < n {
+        let d = byteToDigit(b: s.byteAt(idx), radix: radix)
+        if d < 0 {
+            return Err("invalid integer literal")
+        }
+        if !overflowed {
+            if acc < multMin {
+                overflowed = true
+            } else {
+                let d64 = Int64.fromInt32(d)
+                acc = acc * r64
+                if acc < limit + d64 {
+                    overflowed = true
+                } else {
+                    acc -= d64
+                }
+            }
+        }
+        idx += 1
+    }
+    if overflowed {
+        return Err("int64 overflow")
+    }
+    if neg {
+        return Ok(acc)
+    }
+    return Ok(-acc)
+}
+
+fn bitLen32(v: Int32) -> Int32 {
+    let mut x = v
+    let mut bits: Int32 = 0
+    while x > 0 {
+        x = x.shrU(1)
+        bits += 1
+    }
+    return bits
+}
+
+fn bitLen64(v: Int64) -> Int32 {
+    let mut x = v
+    let mut bits: Int32 = 0
+    while x > 0 {
+        x = x.shrU(1)
+        bits += 1
+    }
+    return bits
+}
+
+fn bigZero() -> BigUInt {
+    return BigUInt { limbs: [] }
+}
+
+fn bigNormalize(limbs: List<Int32>) -> BigUInt {
+    let mut out = limbs
+    while out.len() > 0 && out[out.len() - 1] == 0 {
+        let _ = out.pop()
+    }
+    return BigUInt { limbs: out }
+}
+
+fn bigFromInt64(v: Int64) -> BigUInt {
+    let mut limbs: List<Int32> = []
+    let mut cur = v
+    while cur > 0 {
+        limbs.push(Int32.truncFrom(cur.bitAnd(BIG_MASK)))
+        cur = cur.shrU(28)
+    }
+    return BigUInt { limbs: limbs }
+}
+
+fn bigBitLen(a: BigUInt) -> Int32 {
+    let n = a.limbs.len()
+    if n == 0 {
+        return 0
+    }
+    return (n - 1) * 28 + bitLen32(a.limbs[n - 1])
+}
+
+fn bigCmp(a: BigUInt, b: BigUInt) -> Int32 {
+    let na = a.limbs.len()
+    let nb = b.limbs.len()
+    if na < nb {
+        return -1
+    }
+    if na > nb {
+        return 1
+    }
+    let mut i = na - 1
+    while i >= 0 {
+        let ai = a.limbs[i]
+        let bi = b.limbs[i]
+        if ai < bi {
+            return -1
+        }
+        if ai > bi {
+            return 1
+        }
+        i -= 1
+    }
+    return 0
+}
+
+fn bigAdd(a: BigUInt, b: BigUInt) -> BigUInt {
+    let na = a.limbs.len()
+    let nb = b.limbs.len()
+    let mut maxLen = na
+    if nb > maxLen {
+        maxLen = nb
+    }
+    let mut out: List<Int32> = []
+    let mut carry: Int32 = 0
+    let mut i: Int32 = 0
+    while i < maxLen {
+        let mut sum = carry
+        if i < na {
+            sum += a.limbs[i]
+        }
+        if i < nb {
+            sum += b.limbs[i]
+        }
+        if sum >= BIG_BASE_I32 {
+            out.push(sum - BIG_BASE_I32)
+            carry = 1
+        } else {
+            out.push(sum)
+            carry = 0
+        }
+        i += 1
+    }
+    if carry > 0 {
+        out.push(carry)
+    }
+    return BigUInt { limbs: out }
+}
+
+fn bigAddSmall(a: BigUInt, addend: Int32) -> BigUInt {
+    if addend == 0 {
+        return a
+    }
+    return bigAdd(a: a, b: bigFromInt64(Int64.fromInt32(addend)))
+}
+
+fn bigSub(a: BigUInt, b: BigUInt) -> BigUInt {
+    let na = a.limbs.len()
+    let nb = b.limbs.len()
+    let mut out: List<Int32> = []
+    let mut borrow: Int32 = 0
+    let mut i: Int32 = 0
+    while i < na {
+        let mut diff = a.limbs[i] - borrow
+        if i < nb {
+            diff -= b.limbs[i]
+        }
+        if diff < 0 {
+            diff += BIG_BASE_I32
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        out.push(diff)
+        i += 1
+    }
+    return bigNormalize(out)
+}
+
+fn bigMulSmall(a: BigUInt, m: Int32) -> BigUInt {
+    if a.limbs.isEmpty() || m == 0 {
+        return bigZero()
+    }
+    if m == 1 {
+        return a
+    }
+    let m64 = Int64.fromInt32(m)
+    let na = a.limbs.len()
+    let mut out: List<Int32> = []
+    let mut carry: Int64 = 0
+    let mut i: Int32 = 0
+    while i < na {
+        let prod = Int64.fromInt32(a.limbs[i]) * m64 + carry
+        out.push(Int32.truncFrom(prod.bitAnd(BIG_MASK)))
+        carry = prod.shrU(28)
+        i += 1
+    }
+    while carry > 0 {
+        out.push(Int32.truncFrom(carry.bitAnd(BIG_MASK)))
+        carry = carry.shrU(28)
+    }
+    return BigUInt { limbs: out }
+}
+
+fn bigShiftLeft(a: BigUInt, bits: Int32) -> BigUInt {
+    if a.limbs.isEmpty() || bits <= 0 {
+        return a
+    }
+    let wordShift = bits / 28
+    let bitShift = bits % 28
+    let mut out: List<Int32> = []
+    let mut z: Int32 = 0
+    while z < wordShift {
+        out.push(0)
+        z += 1
+    }
+    let na = a.limbs.len()
+    if bitShift == 0 {
+        let mut i: Int32 = 0
+        while i < na {
+            out.push(a.limbs[i])
+            i += 1
+        }
+        return BigUInt { limbs: out }
+    }
+    let rshift = 28 - bitShift
+    let mut carry: Int64 = 0
+    let mut i: Int32 = 0
+    while i < na {
+        let v = Int64.fromInt32(a.limbs[i])
+        let lo = (v.shl(bitShift).bitOr(carry)).bitAnd(BIG_MASK)
+        out.push(Int32.truncFrom(lo))
+        carry = v.shrU(rshift)
+        i += 1
+    }
+    if carry > 0 {
+        out.push(Int32.truncFrom(carry))
+    }
+    return BigUInt { limbs: out }
+}
+
+fn bigMulPow5(a: BigUInt, exp: Int32) -> BigUInt {
+    if a.limbs.isEmpty() || exp <= 0 {
+        return a
+    }
+    let mut cur = a
+    let mut rem = exp
+    while rem >= 13 {
+        cur = bigMulSmall(a: cur, m: POW5_13)
+        rem -= 13
+    }
+    if rem > 0 {
+        let mut mult: Int32 = 1
+        while rem > 0 {
+            mult = mult * 5
+            rem -= 1
+        }
+        cur = bigMulSmall(a: cur, m: mult)
+    }
+    return cur
+}
+
+fn bigMulPow10(a: BigUInt, exp: Int32) -> BigUInt {
+    if a.limbs.isEmpty() || exp <= 0 {
+        return a
+    }
+    let p5 = bigMulPow5(a: a, exp: exp)
+    return bigShiftLeft(a: p5, bits: exp)
+}
+
+fn bigDivModDigit(num: BigUInt, den: BigUInt) -> BigDivMod {
+    let mut q: Int32 = 0
+    let mut rem = num
+    while bigCmp(a: rem, b: den) >= 0 {
+        rem = bigSub(a: rem, b: den)
+        q += 1
+    }
+    return BigDivMod { q: q, rem: rem }
+}
+
+@doc("Formats an IEEE-754 Float64 using exact shortest round-trip Burger-Dybvig decimal conversion.")
+pub fn formatFloat64(v: Float64) -> String
+    ensures result.len() >= 1
+{
+    let bits = v.toBits()
+    let isNeg = bits.shrU(63) != 0
+    let ieeeExp = Int32.truncFrom(bits.shrU(52).bitAnd(2047))
+    let ieeeMant = bits.bitAnd(4503599627370495)
+
+    if ieeeExp == 2047 {
+        if ieeeMant != 0 {
+            return "NaN"
+        }
+        if isNeg {
+            return "-Inf"
+        }
+        return "Inf"
+    }
+    if ieeeExp == 0 && ieeeMant == 0 {
+        if isNeg {
+            return "-0.0"
+        }
+        return "0.0"
+    }
+
+    let mut f: Int64 = 0
+    let mut e2: Int32 = 0
+    let mut isLowerBoundary = false
+    if ieeeExp > 0 {
+        f = 4503599627370496 + ieeeMant
+        e2 = ieeeExp - 1075
+        isLowerBoundary = ieeeMant == 0 && ieeeExp > 1
+    } else {
+        f = ieeeMant
+        e2 = -1074
+    }
+    let isEven = f.bitAnd(1) == 0
+
+    let mut r = bigZero()
+    let mut s = bigZero()
+    let mut mPlus = bigZero()
+    let mut mMinus = bigZero()
+    if e2 >= 0 {
+        if !isLowerBoundary {
+            r = bigShiftLeft(a: bigFromInt64(f), bits: e2 + 1)
+            s = bigFromInt64(2)
+            mPlus = bigShiftLeft(a: bigFromInt64(1), bits: e2)
+            mMinus = mPlus
+        } else {
+            r = bigShiftLeft(a: bigFromInt64(f), bits: e2 + 2)
+            s = bigFromInt64(4)
+            mPlus = bigShiftLeft(a: bigFromInt64(1), bits: e2 + 1)
+            mMinus = bigShiftLeft(a: bigFromInt64(1), bits: e2)
+        }
+    } else {
+        if !isLowerBoundary {
+            r = bigShiftLeft(a: bigFromInt64(f), bits: 1)
+            s = bigShiftLeft(a: bigFromInt64(1), bits: 1 - e2)
+            mPlus = bigFromInt64(1)
+            mMinus = bigFromInt64(1)
+        } else {
+            r = bigShiftLeft(a: bigFromInt64(f), bits: 2)
+            s = bigShiftLeft(a: bigFromInt64(1), bits: 2 - e2)
+            mPlus = bigFromInt64(2)
+            mMinus = bigFromInt64(1)
+        }
+    }
+
+    let e2Approx = (bitLen64(f) - 1) + e2
+    let mut k = -((-e2Approx * 315653).shrS(20))
+
+    if k >= 0 {
+        s = bigMulPow10(a: s, exp: k)
+    } else {
+        let negK = -k
+        r = bigMulPow10(a: r, exp: negK)
+        mPlus = bigMulPow10(a: mPlus, exp: negK)
+        mMinus = bigMulPow10(a: mMinus, exp: negK)
+    }
+
+    let mut needFixup = true
+    while needFixup {
+        let rp = bigAdd(a: r, b: mPlus)
+        let cmp = bigCmp(a: rp, b: s)
+        if (isEven && cmp >= 0) || (!isEven && cmp > 0) {
+            k += 1
+            s = bigMulSmall(a: s, m: 10)
+        } else {
+            needFixup = false
+        }
+    }
+
+    let mut digits = safeBytesWithCapacity(24)
+    let mut done = false
+    while !done {
+        let r10 = bigMulSmall(a: r, m: 10)
+        let dm = bigDivModDigit(num: r10, den: s)
+        let d = dm.q
+        assert d >= 0 && d <= 9
+        r = dm.rem
+        mPlus = bigMulSmall(a: mPlus, m: 10)
+        mMinus = bigMulSmall(a: mMinus, m: 10)
+
+        let cmpLow = bigCmp(a: r, b: mMinus)
+        let low = (isEven && cmpLow <= 0) || (!isEven && cmpLow < 0)
+
+        let rp = bigAdd(a: r, b: mPlus)
+        let cmpHigh = bigCmp(a: rp, b: s)
+        let high = (isEven && cmpHigh >= 0) || (!isEven && cmpHigh > 0)
+
+        if !low && !high {
+            digits.push(48 + d)
+        } else {
+            if low && !high {
+                digits.push(48 + d)
+            } else if high && !low {
+                digits.push(48 + d + 1)
+            } else {
+                let r2 = bigShiftLeft(a: r, bits: 1)
+                let cmpMid = bigCmp(a: r2, b: s)
+                if cmpMid < 0 {
+                    digits.push(48 + d)
+                } else if cmpMid > 0 {
+                    digits.push(48 + d + 1)
+                } else {
+                    if d % 2 == 0 {
+                        digits.push(48 + d)
+                    } else {
+                        digits.push(48 + d + 1)
+                    }
+                }
+            }
+            done = true
+        }
+    }
+
+    let decExp = k
+    let sciExp = decExp - 1
+    let numDigits = digits.len()
+    let mut out = safeBytesWithCapacity(32)
+    if isNeg {
+        out.push(45)
+    }
+
+    if sciExp >= -4 && sciExp < 16 {
+        if decExp <= 0 {
+            out.push(48)
+            out.push(46)
+            let mut z: Int32 = 0
+            let zeros = -decExp
+            while z < zeros {
+                out.push(48)
+                z += 1
+            }
+            out.append(digits)
+        } else if decExp >= numDigits {
+            out.append(digits)
+            let mut z: Int32 = 0
+            let zeros = decExp - numDigits
+            while z < zeros {
+                out.push(48)
+                z += 1
+            }
+            out.push(46)
+            out.push(48)
+        } else {
+            out.append(digits.slice(0..<decExp))
+            out.push(46)
+            out.append(digits.slice(decExp..<numDigits))
+        }
+    } else {
+        out.push(digits.byteAt(0))
+        if numDigits > 1 {
+            out.push(46)
+            out.append(digits.slice(1..<numDigits))
+        }
+        out.push(101)
+        out.append(formatInt32(sciExp).toBytes())
+    }
+
+    return bytesToValidString(out)
+}
+
+fn pow10Float(exp: Int32) -> Float64 {
+    if exp == 0 {
+        return 1.0
+    }
+    if exp == 1 {
+        return 10.0
+    }
+    if exp == 2 {
+        return 100.0
+    }
+    if exp == 3 {
+        return 1000.0
+    }
+    if exp == 4 {
+        return 10000.0
+    }
+    if exp == 5 {
+        return 100000.0
+    }
+    if exp == 6 {
+        return 1000000.0
+    }
+    if exp == 7 {
+        return 10000000.0
+    }
+    if exp == 8 {
+        return 100000000.0
+    }
+    if exp == 9 {
+        return 1000000000.0
+    }
+    if exp == 10 {
+        return 10000000000.0
+    }
+    if exp == 11 {
+        return 100000000000.0
+    }
+    if exp == 12 {
+        return 1000000000000.0
+    }
+    if exp == 13 {
+        return 10000000000000.0
+    }
+    if exp == 14 {
+        return 100000000000000.0
+    }
+    if exp == 15 {
+        return 1000000000000000.0
+    }
+    if exp == 16 {
+        return 10000000000000000.0
+    }
+    if exp == 17 {
+        return 100000000000000000.0
+    }
+    if exp == 18 {
+        return 1000000000000000000.0
+    }
+    if exp == 19 {
+        return 10000000000000000000.0
+    }
+    if exp == 20 {
+        return 100000000000000000000.0
+    }
+    if exp == 21 {
+        return 1000000000000000000000.0
+    }
+    return 10000000000000000000000.0
+}
+
+fn signedZero(isNeg: Bool) -> Float64 {
+    if isNeg {
+        return Float64.fromBits(-9223372036854775808)
+    }
+    return 0.0
+}
+
+fn digitsToBigUInt(sigDigits: Bytes, count: Int32) -> BigUInt {
+    let mut acc = bigZero()
+    let mut i: Int32 = 0
+    while i < count {
+        let mut chunk: Int32 = 0
+        let mut mult: Int32 = 1
+        let mut step: Int32 = 0
+        while step < 8 && i < count {
+            chunk = chunk * 10 + sigDigits.byteAt(i)
+            mult = mult * 10
+            i += 1
+            step += 1
+        }
+        acc = bigMulSmall(a: acc, m: mult)
+        acc = bigAddSmall(a: acc, addend: chunk)
+    }
+    return acc
+}
+
+@doc("Parses a strict decimal or special IEEE-754 Float64 string with exact round-to-nearest-even rounding.")
+pub fn parseFloat64(s: String) -> Result<Float64, String> {
+    let n = s.len()
+    if n == 0 {
+        return Err("empty float64 literal")
+    }
+    if s == "NaN" {
+        return Ok(Float64.fromBits(9221120237041090560))
+    }
+    if s == "Inf" || s == "+Inf" || s == "Infinity" || s == "+Infinity" {
+        return Ok(Float64.fromBits(9218868437227405312))
+    }
+    if s == "-Inf" || s == "-Infinity" {
+        return Ok(Float64.fromBits(-4503599627370496))
+    }
+
+    let mut idx: Int32 = 0
+    let mut isNeg = false
+    let first = s.byteAt(0)
+    if first == 45 {
+        isNeg = true
+        idx = 1
+    } else if first == 43 {
+        idx = 1
+    }
+    if idx >= n {
+        return Err("invalid float64 literal")
+    }
+
+    let mut sigDigits = safeBytesWithCapacity(64)
+    let mut seenNonZero = false
+    let mut stickyDropped = false
+    let mut intDigits: Int32 = 0
+    let mut intAfterFirst: Int64 = 0
+    let mut fracZeros: Int64 = 0
+    let mut firstInFrac = false
+
+    while idx < n && s.byteAt(idx) >= 48 && s.byteAt(idx) <= 57 {
+        let d = s.byteAt(idx) - 48
+        intDigits += 1
+        if !seenNonZero {
+            if d != 0 {
+                seenNonZero = true
+                sigDigits.push(d)
+            }
+        } else {
+            intAfterFirst += 1
+            if sigDigits.len() < 768 {
+                sigDigits.push(d)
+            } else if d != 0 {
+                stickyDropped = true
+            }
+        }
+        idx += 1
+    }
+    if intDigits == 0 {
+        return Err("invalid float64 literal")
+    }
+
+    if idx < n && s.byteAt(idx) == 46 {
+        idx += 1
+        let mut fracDigits: Int32 = 0
+        while idx < n && s.byteAt(idx) >= 48 && s.byteAt(idx) <= 57 {
+            let d = s.byteAt(idx) - 48
+            fracDigits += 1
+            if !seenNonZero {
+                if d == 0 {
+                    fracZeros += 1
+                } else {
+                    seenNonZero = true
+                    firstInFrac = true
+                    sigDigits.push(d)
+                }
+            } else {
+                if sigDigits.len() < 768 {
+                    sigDigits.push(d)
+                } else if d != 0 {
+                    stickyDropped = true
+                }
+            }
+            idx += 1
+        }
+        if fracDigits == 0 {
+            return Err("invalid float64 literal")
+        }
+    }
+
+    let mut expVal: Int64 = 0
+    if idx < n && (s.byteAt(idx) == 101 || s.byteAt(idx) == 69) {
+        idx += 1
+        let mut expNeg = false
+        if idx < n {
+            let eb = s.byteAt(idx)
+            if eb == 45 {
+                expNeg = true
+                idx += 1
+            } else if eb == 43 {
+                idx += 1
+            }
+        }
+        let mut expDigits: Int32 = 0
+        while idx < n && s.byteAt(idx) >= 48 && s.byteAt(idx) <= 57 {
+            let d = s.byteAt(idx) - 48
+            expDigits += 1
+            if expVal < 1000000000 {
+                expVal = expVal * 10 + Int64.fromInt32(d)
+            }
+            idx += 1
+        }
+        if expDigits == 0 {
+            return Err("invalid float64 literal")
+        }
+        if expNeg {
+            expVal = -expVal
+        }
+    }
+
+    if idx != n {
+        return Err("invalid float64 literal")
+    }
+
+    if !seenNonZero {
+        return Ok(signedZero(isNeg))
+    }
+
+    let mut baseSciExp = intAfterFirst
+    if firstInFrac {
+        baseSciExp = -(fracZeros + 1)
+    }
+    let sciExp = baseSciExp + expVal
+    if sciExp > 309 {
+        return Err("float64 overflow")
+    }
+    if sciExp < -325 {
+        return Ok(signedZero(isNeg))
+    }
+
+    let mut numSig = sigDigits.len()
+    if !stickyDropped {
+        while numSig > 1 && sigDigits.byteAt(numSig - 1) == 0 {
+            numSig -= 1
+        }
+    } else {
+        sigDigits.push(1)
+        numSig = sigDigits.len()
+    }
+
+    let exp10 = Int32.truncFrom(sciExp) - (numSig - 1)
+    if numSig <= 15 && !stickyDropped && exp10 >= -22 && exp10 <= 22 {
+        let mut mant: Int64 = 0
+        let mut i: Int32 = 0
+        while i < numSig {
+            mant = mant * 10 + Int64.fromInt32(sigDigits.byteAt(i))
+            i += 1
+        }
+        let mut val = mant.toFloat64()
+        if exp10 > 0 {
+            val = val * pow10Float(exp10)
+        } else if exp10 < 0 {
+            val = val / pow10Float(-exp10)
+        }
+        if isNeg {
+            val = -val
+        }
+        return Ok(val)
+    }
+
+    let mantBig = digitsToBigUInt(sigDigits: sigDigits, count: numSig)
+    let mut num = mantBig
+    let mut den = bigFromInt64(1)
+    if exp10 > 0 {
+        num = bigMulPow10(a: mantBig, exp: exp10)
+    } else if exp10 < 0 {
+        den = bigMulPow10(a: den, exp: -exp10)
+    }
+
+    let diffBits = bigBitLen(num) - bigBitLen(den)
+    let mut cmpShift: Int32 = 0
+    if diffBits >= 0 {
+        cmpShift = bigCmp(a: num, b: bigShiftLeft(a: den, bits: diffBits))
+    } else {
+        cmpShift = bigCmp(a: bigShiftLeft(a: num, bits: -diffBits), b: den)
+    }
+    let mut e2 = diffBits
+    if cmpShift < 0 {
+        e2 = diffBits - 1
+    }
+
+    if e2 >= 1024 {
+        return Err("float64 overflow")
+    }
+    if e2 < -1075 {
+        return Ok(signedZero(isNeg))
+    }
+
+    let mut shiftExp: Int32 = -1074
+    let mut topBit: Int32 = e2 + 1074
+    if e2 >= -1022 {
+        shiftExp = e2 - 52
+        topBit = 52
+    }
+
+    let mut numScaled = num
+    let mut denScaled = den
+    if shiftExp > 0 {
+        denScaled = bigShiftLeft(a: den, bits: shiftExp)
+    } else if shiftExp < 0 {
+        numScaled = bigShiftLeft(a: num, bits: -shiftExp)
+    }
+
+    let mut q: Int64 = 0
+    let mut rem = numScaled
+    let mut bit = topBit
+    while bit >= 0 {
+        let shifted = bigShiftLeft(a: denScaled, bits: bit)
+        if bigCmp(a: rem, b: shifted) >= 0 {
+            rem = bigSub(a: rem, b: shifted)
+            q = q.bitOr((Int64.fromInt32(1)).shl(bit))
+        }
+        bit -= 1
+    }
+
+    let rem2 = bigShiftLeft(a: rem, bits: 1)
+    let cmpHalf = bigCmp(a: rem2, b: denScaled)
+    if cmpHalf > 0 || (cmpHalf == 0 && q.bitAnd(1) != 0) {
+        q += 1
+    }
+
+    let mut ieeeExp: Int32 = 0
+    let mut ieeeMant: Int64 = 0
+    if e2 < -1022 {
+        if q == 4503599627370496 {
+            ieeeExp = 1
+            ieeeMant = 0
+        } else {
+            ieeeExp = 0
+            ieeeMant = q
+        }
+    } else {
+        let mut finalExp = e2 + 1023
+        if q == 9007199254740992 {
+            q = 4503599627370496
+            finalExp += 1
+        }
+        if finalExp >= 2047 {
+            return Err("float64 overflow")
+        }
+        ieeeExp = finalExp
+        ieeeMant = q.bitAnd(4503599627370495)
+    }
+
+    let mut outBits: Int64 = (Int64.fromInt32(ieeeExp)).shl(52).bitOr(ieeeMant)
+    if isNeg {
+        outBits = outBits.bitOr(-9223372036854775808)
+    }
+    return Ok(Float64.fromBits(outBits))
+}

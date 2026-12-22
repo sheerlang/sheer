@@ -26,7 +26,16 @@ type StdAlgoTestSpec struct {
 
 // StdAlgoTestRegistry maps every l2_algo_checked std.* module to its
 // mandatory external-oracle cross-backend differential test file.
-var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{}
+var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
+	"std.text": {
+		TestFile:   "internal/codegen/m3a_text_conv_diff_test.go",
+		OracleNote: "Go strings stdlib oracle cross-backend differential suite covering all exported std.text functions.",
+	},
+	"std.text.conv": {
+		TestFile:   "internal/codegen/m3a_text_conv_diff_test.go",
+		OracleNote: "Go strconv stdlib oracle cross-backend differential suite covering Bool/Int32/Int64/Float64 formatting and parsing.",
+	},
+}
 
 var approvedStdAlgoOracleImports = map[string]bool{
 	"strconv":         true,

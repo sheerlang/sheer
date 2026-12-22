@@ -1,2 +1,374 @@
-@doc("Reserved pure standard text utilities namespace.")
+@doc("Standard pure text utilities for ASCII classification, joining, padding, trimming, casing, and substring search.")
 module std.text
+
+@doc("A pair of strings produced by splitting a string at the first match of a separator.")
+pub struct StringPair {
+    pub before: String,
+    pub after: String,
+}
+
+fn safeBytesWithCapacity(size: Int32) -> Bytes {
+    if size <= 0 {
+        return Bytes.new()
+    }
+    if size > 67108864 {
+        return Bytes.withCapacity(67108864)
+    }
+    return Bytes.withCapacity(size)
+}
+
+fn bytesToValidString(buf: Bytes) -> String {
+    match String.fromUtf8(buf) {
+        Ok(s) => {
+            return s
+        },
+        Err(_) => {
+            assert false
+            return ""
+        },
+    }
+}
+
+@doc("Reports whether byte value b lies in the 7-bit ASCII range [0, 127].")
+pub fn isAsciiByte(b: Int32) -> Bool
+    ensures result == (b >= 0 && b <= 127)
+{
+    return b >= 0 && b <= 127
+}
+
+@doc("Reports whether byte value b is an ASCII decimal digit ('0'..'9').")
+pub fn isAsciiDigit(b: Int32) -> Bool
+    ensures result == (b >= 48 && b <= 57)
+{
+    return b >= 48 && b <= 57
+}
+
+@doc("Reports whether byte value b is an ASCII hexadecimal digit ('0'..'9', 'A'..'F', or 'a'..'f').")
+pub fn isAsciiHexDigit(b: Int32) -> Bool
+    ensures result == ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102))
+{
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+@doc("Reports whether byte value b is an ASCII alphabetic letter ('A'..'Z' or 'a'..'z').")
+pub fn isAsciiAlpha(b: Int32) -> Bool
+    ensures result == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+{
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+@doc("Reports whether byte value b is an ASCII letter or decimal digit.")
+pub fn isAsciiAlphanumeric(b: Int32) -> Bool
+    ensures result == ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+{
+    return isAsciiDigit(b) || isAsciiAlpha(b)
+}
+
+@doc("Reports whether byte value b is ASCII whitespace (space, tab, LF, CR, FF, or VT).")
+pub fn isAsciiWhitespace(b: Int32) -> Bool
+    ensures result == (b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 11)
+{
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 11
+}
+
+@doc("Reports whether every byte in s is a 7-bit ASCII byte.")
+pub fn isAscii(s: String) -> Bool {
+    let n = s.len()
+    let mut i: Int32 = 0
+    while i < n {
+        if s.byteAt(i) > 127 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@doc("Joins a list of strings with sep placed between adjacent elements.")
+pub fn join(parts: List<String>, sep: String) -> String
+    ensures parts.isEmpty() implies result == ""
+{
+    let n = parts.len()
+    if n == 0 {
+        return ""
+    }
+    if n == 1 {
+        return parts[0]
+    }
+    let sepBytes = sep.toBytes()
+    let mut total: Int64 = Int64.fromInt32(sepBytes.len()) * Int64.fromInt32(n - 1)
+    let mut i: Int32 = 0
+    while i < n {
+        total += Int64.fromInt32(parts[i].len())
+        i += 1
+    }
+    let mut hint: Int32 = 67108864
+    if total < 67108864 {
+        hint = Int32.truncFrom(total)
+    }
+    let mut out = safeBytesWithCapacity(hint)
+    out.append(parts[0].toBytes())
+    let mut j: Int32 = 1
+    while j < n {
+        out.append(sepBytes)
+        out.append(parts[j].toBytes())
+        j += 1
+    }
+    return bytesToValidString(out)
+}
+
+@doc("Repeats string s count times up to the 64 MiB byte budget.")
+pub fn repeat(s: String, count: Int32) -> String
+    requires count >= 0 && Int64.fromInt32(s.len()) * Int64.fromInt32(count) <= 67108864
+    ensures count == 0 implies result == ""
+{
+    if count == 0 || s.isEmpty() {
+        return ""
+    }
+    let raw = s.toBytes()
+    let total = Int32.truncFrom(Int64.fromInt32(raw.len()) * Int64.fromInt32(count))
+    let mut out = safeBytesWithCapacity(total)
+    let mut i: Int32 = 0
+    while i < count {
+        out.append(raw)
+        i += 1
+    }
+    return bytesToValidString(out)
+}
+
+@doc("Left-pads s with ASCII byte padByte until its byte length is at least width.")
+pub fn padLeft(s: String, width: Int32, padByte: Int32) -> String
+    requires width >= 0 && width <= 67108864 && padByte >= 0 && padByte <= 127
+{
+    let curLen = s.len()
+    if curLen >= width {
+        return s
+    }
+    let padCount = width - curLen
+    let mut out = safeBytesWithCapacity(width)
+    let mut i: Int32 = 0
+    while i < padCount {
+        out.push(padByte)
+        i += 1
+    }
+    out.append(s.toBytes())
+    return bytesToValidString(out)
+}
+
+@doc("Right-pads s with ASCII byte padByte until its byte length is at least width.")
+pub fn padRight(s: String, width: Int32, padByte: Int32) -> String
+    requires width >= 0 && width <= 67108864 && padByte >= 0 && padByte <= 127
+{
+    let curLen = s.len()
+    if curLen >= width {
+        return s
+    }
+    let padCount = width - curLen
+    let mut out = safeBytesWithCapacity(width)
+    out.append(s.toBytes())
+    let mut i: Int32 = 0
+    while i < padCount {
+        out.push(padByte)
+        i += 1
+    }
+    return bytesToValidString(out)
+}
+
+@doc("Removes leading ASCII whitespace bytes from s.")
+pub fn trimStart(s: String) -> String {
+    let n = s.len()
+    let mut start: Int32 = 0
+    while start < n && isAsciiWhitespace(s.byteAt(start)) {
+        start += 1
+    }
+    return s.slice(start..<n)
+}
+
+@doc("Removes trailing ASCII whitespace bytes from s.")
+pub fn trimEnd(s: String) -> String {
+    let mut end = s.len()
+    while end > 0 && isAsciiWhitespace(s.byteAt(end - 1)) {
+        end -= 1
+    }
+    return s.slice(0..<end)
+}
+
+@doc("Removes a single leading occurrence of prefix from s if present.")
+pub fn trimPrefix(s: String, prefix: String) -> String {
+    if !prefix.isEmpty() && s.startsWith(prefix) {
+        return s.slice(prefix.len()..<s.len())
+    }
+    return s
+}
+
+@doc("Removes a single trailing occurrence of suffix from s if present.")
+pub fn trimSuffix(s: String, suffix: String) -> String {
+    if !suffix.isEmpty() && s.endsWith(suffix) {
+        return s.slice(0..<(s.len() - suffix.len()))
+    }
+    return s
+}
+
+@doc("Returns a copy of s with ASCII lowercase letters converted to uppercase.")
+pub fn toUpperAscii(s: String) -> String {
+    let raw = s.toBytes()
+    let n = raw.len()
+    let mut out = safeBytesWithCapacity(n)
+    let mut i: Int32 = 0
+    while i < n {
+        let b = raw.byteAt(i)
+        if b >= 97 && b <= 122 {
+            out.push(b - 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    return bytesToValidString(out)
+}
+
+@doc("Returns a copy of s with ASCII uppercase letters converted to lowercase.")
+pub fn toLowerAscii(s: String) -> String {
+    let raw = s.toBytes()
+    let n = raw.len()
+    let mut out = safeBytesWithCapacity(n)
+    let mut i: Int32 = 0
+    while i < n {
+        let b = raw.byteAt(i)
+        if b >= 65 && b <= 90 {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    return bytesToValidString(out)
+}
+
+@doc("Reports whether strings a and b are equal under ASCII case folding.")
+pub fn eqIgnoreAsciiCase(a: String, b: String) -> Bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let mut i: Int32 = 0
+    while i < n {
+        let mut ba = a.byteAt(i)
+        if ba >= 65 && ba <= 90 {
+            ba += 32
+        }
+        let mut bb = b.byteAt(i)
+        if bb >= 65 && bb <= 90 {
+            bb += 32
+        }
+        if ba != bb {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@doc("Splits s into lines separated by LF or CRLF, dropping a single trailing line terminator.")
+pub fn lines(s: String) -> List<String>
+    ensures s.isEmpty() implies result.isEmpty()
+{
+    let mut out: List<String> = []
+    let n = s.len()
+    if n == 0 {
+        return out
+    }
+    let mut start: Int32 = 0
+    let mut i: Int32 = 0
+    while i < n {
+        if s.byteAt(i) == 10 {
+            let mut lineEnd = i
+            if lineEnd > start && s.byteAt(lineEnd - 1) == 13 {
+                lineEnd -= 1
+            }
+            out.push(s.slice(start..<lineEnd))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        out.push(s.slice(start..<n))
+    }
+    return out
+}
+
+@doc("Splits s around the first occurrence of sep, returning None if sep is not found.")
+pub fn splitOnce(s: String, sep: String) -> Option<StringPair> {
+    if sep.isEmpty() {
+        return Some(StringPair { before: "", after: s })
+    }
+    match s.indexOf(sep) {
+        Some(idx) => {
+            return Some(
+                StringPair { before: s.slice(0..<idx), after: s.slice((idx + sep.len())..<s.len()) },
+            )
+        },
+        None => {
+            return None
+        },
+    }
+}
+
+@doc("Returns the starting byte offset of the last occurrence of substr in s, or None if absent.")
+pub fn lastIndexOf(s: String, substr: String) -> Option<Int32> {
+    let sLen = s.len()
+    let subLen = substr.len()
+    if subLen == 0 {
+        return Some(sLen)
+    }
+    if subLen > sLen {
+        return None
+    }
+    let mut pos = sLen - subLen
+    while pos >= 0 {
+        let mut j: Int32 = 0
+        let mut matched = true
+        while j < subLen && matched {
+            if s.byteAt(pos + j) != substr.byteAt(j) {
+                matched = false
+            }
+            j += 1
+        }
+        if matched {
+            return Some(pos)
+        }
+        pos -= 1
+    }
+    return None
+}
+
+@doc("Counts non-overlapping occurrences of substr in s, returning 0 when substr is empty.")
+pub fn countOccurrences(s: String, substr: String) -> Int32
+    ensures result >= 0
+{
+    let sLen = s.len()
+    let subLen = substr.len()
+    if subLen == 0 || subLen > sLen {
+        return 0
+    }
+    let limit = sLen - subLen
+    let mut pos: Int32 = 0
+    let mut count: Int32 = 0
+    while pos <= limit {
+        let mut j: Int32 = 0
+        let mut matched = true
+        while j < subLen && matched {
+            if s.byteAt(pos + j) != substr.byteAt(j) {
+                matched = false
+            }
+            j += 1
+        }
+        if matched {
+            count += 1
+            pos += subLen
+        } else {
+            pos += 1
+        }
+    }
+    return count
+}
