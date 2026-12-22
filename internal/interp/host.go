@@ -26,32 +26,74 @@ import (
 	"github.com/sheerlang/sheer/internal/stdembed"
 )
 
+type hostOpCallbackInvoker func(ctx context.Context, cb Value, args []Value) (Value, *TrapError)
+
+type hostOpHandlerFunc func(h *HostRuntime, ctx context.Context, args []Value, invokeCallback hostOpCallbackInvoker) (Value, *TrapError)
+
+// hostOpHandlers is the single source of truth for closed Host ABI v1 dispatch
+// in the reference interpreter. Both SupportsHostOp and InvokeHostOp read from
+// this fixed-size array indexed directly by stdembed.HostOpID.
+var hostOpHandlers = [stdembed.HostOpHttpServerDefault + 1]hostOpHandlerFunc{
+	stdembed.HostOpEnvGet: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execEnvGet(ctx, args)
+	},
+	stdembed.HostOpStdioPrintln: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execStdioPrintln(ctx, args)
+	},
+	stdembed.HostOpStdioPrint: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execStdioPrint(ctx, args)
+	},
+	stdembed.HostOpStdioEprintln: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execStdioEprintln(ctx, args)
+	},
+	stdembed.HostOpStdioReadLine: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execStdioReadLine(ctx, args)
+	},
+	stdembed.HostOpFsReadText: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execFsRead(ctx, "readText", true, args)
+	},
+	stdembed.HostOpFsWriteText: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execFsWriteText(ctx, args)
+	},
+	stdembed.HostOpFsReadBytes: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execFsRead(ctx, "readBytes", false, args)
+	},
+	stdembed.HostOpFsWriteBytes: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execFsWriteBytes(ctx, args)
+	},
+	stdembed.HostOpFsExists: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execFsExists(ctx, args)
+	},
+	stdembed.HostOpNetConnect: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execNetConnect(ctx, args)
+	},
+	stdembed.HostOpNetSend: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execNetSend(ctx, args)
+	},
+	stdembed.HostOpClockNowMillis: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execClockNowMillis(ctx, args)
+	},
+	stdembed.HostOpRandomNextInt32: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execRandomNextInt32(ctx, args)
+	},
+	stdembed.HostOpRandomNextInt64: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execRandomNextInt64(ctx, args)
+	},
+	stdembed.HostOpRandomNextBytes: func(h *HostRuntime, ctx context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execRandomNextBytes(ctx, args)
+	},
+	stdembed.HostOpHttpServerListen: func(h *HostRuntime, ctx context.Context, args []Value, invokeCallback hostOpCallbackInvoker) (Value, *TrapError) {
+		return h.execHTTPListen(ctx, args, invokeCallback)
+	},
+	stdembed.HostOpHttpServerDefault: func(_ *HostRuntime, _ context.Context, args []Value, _ hostOpCallbackInvoker) (Value, *TrapError) {
+		return evalHTTPServerDefault(args)
+	},
+}
+
 // SupportsHostOp reports whether the reference interpreter implements the
 // closed Host ABI v1 operation identified by id.
 func SupportsHostOp(id stdembed.HostOpID) bool {
-	switch id {
-	case stdembed.HostOpEnvGet,
-		stdembed.HostOpStdioPrintln,
-		stdembed.HostOpStdioPrint,
-		stdembed.HostOpStdioEprintln,
-		stdembed.HostOpStdioReadLine,
-		stdembed.HostOpFsReadText,
-		stdembed.HostOpFsWriteText,
-		stdembed.HostOpFsReadBytes,
-		stdembed.HostOpFsWriteBytes,
-		stdembed.HostOpFsExists,
-		stdembed.HostOpNetConnect,
-		stdembed.HostOpNetSend,
-		stdembed.HostOpClockNowMillis,
-		stdembed.HostOpRandomNextInt32,
-		stdembed.HostOpRandomNextInt64,
-		stdembed.HostOpRandomNextBytes,
-		stdembed.HostOpHttpServerListen,
-		stdembed.HostOpHttpServerDefault:
-		return true
-	default:
-		return false
-	}
+	return id > stdembed.HostOpNone && int(id) < len(hostOpHandlers) && hostOpHandlers[id] != nil
 }
 
 func sanitizeUTF8(s string) string {
@@ -379,50 +421,13 @@ func (h *HostRuntime) InvokeHostOp(
 			return fn(ctx, args)
 		}
 	}
-	if id == stdembed.HostOpHttpServerDefault {
-		return evalHTTPServerDefault(args)
-	}
-	if h == nil {
-		return nil, NewTrap(TrapUnhandledEffect, cst.Span{}, fmt.Sprintf("host runtime unavailable for Host ABI op %s", id.String()))
-	}
-	switch id {
-	case stdembed.HostOpEnvGet:
-		return h.execEnvGet(ctx, args)
-	case stdembed.HostOpStdioPrintln:
-		return h.execStdioPrintln(ctx, args)
-	case stdembed.HostOpStdioPrint:
-		return h.execStdioPrint(ctx, args)
-	case stdembed.HostOpStdioEprintln:
-		return h.execStdioEprintln(ctx, args)
-	case stdembed.HostOpStdioReadLine:
-		return h.execStdioReadLine(ctx, args)
-	case stdembed.HostOpFsReadText:
-		return h.execFsRead(ctx, "readText", true, args)
-	case stdembed.HostOpFsWriteText:
-		return h.execFsWriteText(ctx, args)
-	case stdembed.HostOpFsReadBytes:
-		return h.execFsRead(ctx, "readBytes", false, args)
-	case stdembed.HostOpFsWriteBytes:
-		return h.execFsWriteBytes(ctx, args)
-	case stdembed.HostOpFsExists:
-		return h.execFsExists(ctx, args)
-	case stdembed.HostOpNetConnect:
-		return h.execNetConnect(ctx, args)
-	case stdembed.HostOpNetSend:
-		return h.execNetSend(ctx, args)
-	case stdembed.HostOpClockNowMillis:
-		return h.execClockNowMillis(ctx, args)
-	case stdembed.HostOpRandomNextInt32:
-		return h.execRandomNextInt32(ctx, args)
-	case stdembed.HostOpRandomNextInt64:
-		return h.execRandomNextInt64(ctx, args)
-	case stdembed.HostOpRandomNextBytes:
-		return h.execRandomNextBytes(ctx, args)
-	case stdembed.HostOpHttpServerListen:
-		return h.execHTTPListen(ctx, args, invokeCallback)
-	default:
+	if !SupportsHostOp(id) {
 		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("unsupported Host ABI op %s", id.String()))
 	}
+	if h == nil && id != stdembed.HostOpHttpServerDefault {
+		return nil, NewTrap(TrapUnhandledEffect, cst.Span{}, fmt.Sprintf("host runtime unavailable for Host ABI op %s", id.String()))
+	}
+	return hostOpHandlers[id](h, ctx, args, invokeCallback)
 }
 
 func evalHTTPServerDefault(args []Value) (Value, *TrapError) {

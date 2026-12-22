@@ -1428,8 +1428,8 @@ type ImportBinding struct {
 type Module struct {
 	Path           string
 	Package        string
-	FilePath       string            // diagnostic path (<pkg>:<relPath> for external packages per M8)
-	SourceRelPath  string            // package-relative slash path for layer glob classification
+	FilePath       string // diagnostic path (<pkg>:<relPath> for external packages per M8)
+	SourceRelPath  string // package-relative slash path for layer glob classification
 	Layer          string
 	PublicBoundary bool
 	IsTestFile     bool

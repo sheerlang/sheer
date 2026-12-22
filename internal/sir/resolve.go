@@ -2549,7 +2549,11 @@ func (r *resolver) pass5ResolveImpls() {
 	}
 	for _, entry := range stdembed.AllHostABIOps() {
 		if !boundOps[entry.ID] {
-			r.errorf("<std:"+entry.Module+">", cst.Span{Start: cst.Pos{Line: 1, Column: 1}, End: cst.Pos{Line: 1, Column: 1}},
+			fileURI := "<std:" + entry.Module + ">"
+			if ef, ok := stdembed.FileByModule(entry.Module); ok && ef.VirtualURI != "" {
+				fileURI = ef.VirtualURI
+			}
+			r.errorf(fileURI, cst.Span{Start: cst.Pos{Line: 1, Column: 1}, End: cst.Pos{Line: 1, Column: 1}},
 				"SHR-HOST-ABI-UNKNOWN",
 				"closed Host ABI v1 operation %s (%s.%s.%s) is not bound by any embedded std declaration",
 				entry.ID.String(), entry.Module, entry.Owner, entry.OpName)

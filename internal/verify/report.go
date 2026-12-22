@@ -18,8 +18,8 @@ import (
 //     2. ALL L2 VCs have Status == StatusVerified,
 //     3. NO L3 actor has L3Refuted or L3DegradedCancelled, and
 //     4. if l3Strict is true: NO L3 actor is degraded (all must be L3Verified);
-//        if l3Strict is false: non-cancelled degraded L3 actors are allowed ONLY
-//        when all L2 VCs are StatusVerified (already enforced by #2).
+//     if l3Strict is false: non-cancelled degraded L3 actors are allowed ONLY
+//     when all L2 VCs are StatusVerified (already enforced by #2).
 func AssembleVerifyReport(
 	solverKind SolverKind,
 	solverPath string,

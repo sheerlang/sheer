@@ -162,72 +162,72 @@ func preRegisterModuleTypes(mod *sir.Module, env *progEnv) {
 	}
 	reg := env.reg
 	for _, tname := range mod.TypeOrder {
-			td := mod.Types[tname]
-			if td == nil {
-				continue
-			}
-			// Register non-generic concrete types immediately so recursive SCCs are discovered up front.
-			hasTypeParams := false
-			for _, tp := range td.TypeParams {
-				if tp != nil && !tp.IsEffectRow {
-					hasTypeParams = true
-					break
-				}
-			}
-			if !hasTypeParams {
-				reg.Register(&sir.NamedType{Module: mod.Path, Name: td.Name, Kind: td.Kind}, env.lookupType)
-			}
-			for _, f := range td.Fields {
-				if f != nil && f.Type != nil {
-					reg.Register(f.Type, env.lookupType)
-				}
-			}
-			for _, vr := range td.Variants {
-				if vr != nil {
-					for _, pt := range vr.Payload {
-						reg.Register(pt, env.lookupType)
-					}
-				}
-			}
-			if td.InnerType != nil {
-				reg.Register(td.InnerType, env.lookupType)
-			}
-			for _, cp := range td.CtorParams {
-				if cp != nil && cp.Type != nil {
-					reg.Register(cp.Type, env.lookupType)
-				}
-			}
-			for _, sf := range td.States {
-				if sf != nil && sf.Type != nil {
-					reg.Register(sf.Type, env.lookupType)
-				}
-			}
-			for _, op := range td.Ops {
-				preRegisterFnSig(op, env)
-			}
-			for _, m := range td.Methods {
-				preRegisterFnSig(m, env)
+		td := mod.Types[tname]
+		if td == nil {
+			continue
+		}
+		// Register non-generic concrete types immediately so recursive SCCs are discovered up front.
+		hasTypeParams := false
+		for _, tp := range td.TypeParams {
+			if tp != nil && !tp.IsEffectRow {
+				hasTypeParams = true
+				break
 			}
 		}
-		for _, cname := range mod.ConstOrder {
-			if ct := mod.Consts[cname]; ct != nil {
-				reg.Register(ct, env.lookupType)
+		if !hasTypeParams {
+			reg.Register(&sir.NamedType{Module: mod.Path, Name: td.Name, Kind: td.Kind}, env.lookupType)
+		}
+		for _, f := range td.Fields {
+			if f != nil && f.Type != nil {
+				reg.Register(f.Type, env.lookupType)
 			}
 		}
-		for _, fname := range mod.FnOrder {
-			preRegisterFnSig(mod.Fns[fname], env)
-		}
-		for _, implRec := range mod.Impls {
-			if implRec == nil {
-				continue
-			}
-			if implRec.ForType != nil {
-				reg.Register(implRec.ForType, env.lookupType)
-			}
-			for _, m := range implRec.Methods {
-				preRegisterFnSig(m, env)
+		for _, vr := range td.Variants {
+			if vr != nil {
+				for _, pt := range vr.Payload {
+					reg.Register(pt, env.lookupType)
+				}
 			}
 		}
+		if td.InnerType != nil {
+			reg.Register(td.InnerType, env.lookupType)
+		}
+		for _, cp := range td.CtorParams {
+			if cp != nil && cp.Type != nil {
+				reg.Register(cp.Type, env.lookupType)
+			}
+		}
+		for _, sf := range td.States {
+			if sf != nil && sf.Type != nil {
+				reg.Register(sf.Type, env.lookupType)
+			}
+		}
+		for _, op := range td.Ops {
+			preRegisterFnSig(op, env)
+		}
+		for _, m := range td.Methods {
+			preRegisterFnSig(m, env)
+		}
+	}
+	for _, cname := range mod.ConstOrder {
+		if ct := mod.Consts[cname]; ct != nil {
+			reg.Register(ct, env.lookupType)
+		}
+	}
+	for _, fname := range mod.FnOrder {
+		preRegisterFnSig(mod.Fns[fname], env)
+	}
+	for _, implRec := range mod.Impls {
+		if implRec == nil {
+			continue
+		}
+		if implRec.ForType != nil {
+			reg.Register(implRec.ForType, env.lookupType)
+		}
+		for _, m := range implRec.Methods {
+			preRegisterFnSig(m, env)
+		}
+	}
 }
 
 func preRegisterFnSig(sig *sir.FnSig, env *progEnv) {
@@ -515,6 +515,52 @@ func lowerContractOnlySig(env *progEnv, mod *sir.Module, ownerName string, op *s
 		}
 		ensS.emitVC(VCVacuity, VCPolaritySat, op.Decl.Span,
 			fmt.Sprintf("postcondition of `%s` is satisfiable", ownerName), ensClauses[0], Expr{})
+
+		// P1-1: Anti-vacuity for `P implies Q` conjuncts inside `ensures`.
+		// Checking SAT(requires /\ all_ensures /\ P /\ Q) prevents vacuously
+		// satisfied implications such as `(0 <= length <= 67108864) implies false`
+		// from passing vacuity merely by picking an input outside the antecedent.
+		for _, ec := range ensClauses {
+			emitEnsuresImplicationVacuity(ensS, ec, ownerName, ec.Expr)
+		}
+	}
+}
+
+// emitEnsuresImplicationVacuity recursively unwraps parentheses and splits
+// top-level `&&` conjunctions; for every `P implies Q` conjunct it emits a
+// dedicated `VC-VACUITY` checking SAT(base /\ P /\ Q) (with `requires` and
+// `all_ensures` already assumed in `base`), and recurses into `Q` under
+// `base /\ P` so nested implications are also checked against vacuity.
+func emitEnsuresImplicationVacuity(base *lowerState, ec *cst.ContractClause, ownerName string, expr cst.Expr) {
+	if expr == nil {
+		return
+	}
+	switch n := expr.(type) {
+	case *cst.ParenExpr:
+		emitEnsuresImplicationVacuity(base, ec, ownerName, n.Inner)
+	case *cst.BinaryExpr:
+		if n.Op == cst.TokAnd {
+			emitEnsuresImplicationVacuity(base, ec, ownerName, n.Left)
+			emitEnsuresImplicationVacuity(base, ec, ownerName, n.Right)
+		} else if n.Op == cst.TokIdent && n.OpText == "implies" {
+			impS := base.fork()
+			savedEmit := impS.ctx.emitVCs
+			impS.ctx.emitVCs = false
+			pExpr := impS.lowerExpr(n.Left)
+			impS.addHyp(pExpr)
+			qS := impS.fork()
+			qExpr := qS.lowerExpr(n.Right)
+			qS.addHyp(qExpr)
+			qS.ctx.emitVCs = savedEmit
+			span := n.Span
+			if span.Start.Line == 0 && ec != nil {
+				span = ec.Span
+			}
+			qS.emitVC(VCVacuity, VCPolaritySat, span,
+				fmt.Sprintf("ensures implication antecedent and consequent of `%s` must be jointly satisfiable", ownerName),
+				ec, Expr{})
+			emitEnsuresImplicationVacuity(impS, ec, ownerName, n.Right)
+		}
 	}
 }
 

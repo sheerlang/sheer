@@ -243,36 +243,46 @@ func VerifyEmbeddedStd(ctx context.Context, opts Options) (*VerifyReport, error)
 			}
 		}
 
+		l2ByID := make(map[string]VCResult, len(modL2))
+		for _, r := range modL2 {
+			l2ByID[r.ID] = r
+		}
+
 		// B4 anti-vacuity guard: every Host ABI op declaring requires or ensures
-		// MUST have emitted VC-VACUITY VC(s) that Verified.
+		// MUST have emitted VC-VACUITY VC(s), and EVERY emitted VC-VACUITY VC
+		// for that Host ABI op (including P implies Q antecedent+consequent
+		// vacuity obligations) MUST have Status == StatusVerified.
 		contractedChecked := 0
 		for _, chop := range inv.contractedHostOps {
-			reqVacOK := !chop.hasRequires
-			ensVacOK := !chop.hasEnsures
-			anyVacOK := false
-			for i, vc := range virProg.VCs {
+			reqVacSeen := !chop.hasRequires
+			ensVacSeen := !chop.hasEnsures
+			vacCount := 0
+			allVacVerified := true
+			for _, vc := range virProg.VCs {
 				if vc == nil || vc.Kind != vir.VCVacuity || vc.HostOp != chop.hostOp {
 					continue
 				}
-				if i >= len(modL2) || modL2[i].Status != StatusVerified {
+				vacCount++
+				res, found := l2ByID[vc.ID]
+				if !found || res.Status != StatusVerified {
+					allVacVerified = false
 					continue
 				}
-				anyVacOK = true
 				if vc.Clause != nil {
 					if vc.Clause.Kind == cst.ClauseRequires {
-						reqVacOK = true
+						reqVacSeen = true
 					} else if vc.Clause.Kind == cst.ClauseEnsures {
-						ensVacOK = true
+						ensVacSeen = true
 					}
 				}
 			}
-			if !anyVacOK || !reqVacOK || !ensVacOK {
+			if vacCount == 0 || !allVacVerified || !reqVacSeen || !ensVacSeen {
 				diags = append(diags, cst.Diagnostic{
 					Code:     "SHR-STD-MANIFEST-003",
 					Severity: cst.SeverityError,
 					File:     mod.FilePath,
 					Span:     cst.Span{Start: cst.Pos{Line: 1, Column: 1}, End: cst.Pos{Line: 1, Column: 1}},
-					Message:  fmt.Sprintf("contracted Host ABI op %s (%s) in %q did not emit verified VC-VACUITY obligation(s)", chop.owner, chop.hostOp.String(), modPath),
+					Message:  fmt.Sprintf("contracted Host ABI op %s (%s) in %q did not emit all-verified VC-VACUITY obligation(s)", chop.owner, chop.hostOp.String(), modPath),
 				})
 				modFailed = true
 			} else {

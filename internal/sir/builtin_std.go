@@ -16,9 +16,9 @@ type stdEffectIdentity struct {
 }
 
 var (
-	stdMetaOnce            sync.Once
-	stdPlaceholderRoots    []string
-	stdDeclaredEffects     []stdEffectIdentity
+	stdMetaOnce         sync.Once
+	stdPlaceholderRoots []string
+	stdDeclaredEffects  []stdEffectIdentity
 )
 
 func loadStdMetadataOnce() {

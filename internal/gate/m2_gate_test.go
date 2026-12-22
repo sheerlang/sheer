@@ -136,12 +136,85 @@ func ok(in *FileInput, mod *Module) {
 	in.embeddedStd = false
 	if in.embeddedStd {
 		mod.origin = OriginEmbeddedStd
+	} else {
+		mod.origin = OriginUserRoot
 	}
 }
 `
 		vs := CheckStdProvenanceFile("internal/sir/resolve.go", []byte(src))
 		if len(vs) != 0 {
 			t.Fatalf("expected 0 violations for valid resolve.go usage, got: %v", vs)
+		}
+	})
+
+	t.Run("catches numeric, cast, and arithmetic .origin writes outside resolve.go", func(t *testing.T) {
+		src := `package sir
+
+func evil(mod *Module) {
+	mod.origin = 2
+	mod.origin = FileOrigin(2)
+	mod.origin = OriginExternalDep + 1
+	mod.origin++
+	_ = &mod.origin
+	_ = Module{origin: OriginUserRoot}
+}
+`
+		vs := CheckStdProvenanceFile("internal/sir/other.go", []byte(src))
+		if len(vs) != 6 {
+			t.Fatalf("expected 6 SHR-GATE-STD-001 violations in internal/sir/other.go, got %d: %v", len(vs), vs)
+		}
+		for _, v := range vs {
+			if v.Code != "SHR-GATE-STD-001" || v.File != "internal/sir/other.go" {
+				t.Errorf("unexpected violation: %+v", v)
+			}
+		}
+	})
+
+	t.Run("catches numeric, cast, arithmetic, and compound .origin writes in internal/sir/resolve.go", func(t *testing.T) {
+		src := `package sir
+
+func bad(mod *Module) {
+	mod.origin = 2
+	mod.origin = FileOrigin(2)
+	mod.origin = OriginExternalDep + 1
+	mod.origin += 1
+	mod.origin++
+	_ = &mod.origin
+	_ = Module{origin: FileOrigin(2)}
+}
+`
+		vs := CheckStdProvenanceFile("internal/sir/resolve.go", []byte(src))
+		if len(vs) != 7 {
+			t.Fatalf("expected 7 SHR-GATE-STD-001 violations in internal/sir/resolve.go, got %d: %v", len(vs), vs)
+		}
+		for _, v := range vs {
+			if v.Code != "SHR-GATE-STD-001" || v.File != "internal/sir/resolve.go" {
+				t.Errorf("unexpected violation: %+v", v)
+			}
+		}
+	})
+
+	t.Run("catches unkeyed FileInput and Module composite literals in internal/sir/", func(t *testing.T) {
+		src := `package sir
+
+func evil() {
+	_ = FileInput{"a", "", "", nil, "p", nil, nil, "", false, false, true}
+	_ = &Module{"std.fake", "std", "fake.sheer"}
+	_ = []FileInput{{"b", "", "", nil, "p", nil, nil, "", false, false, true}}
+	_ = map[string]*Module{"k": {"std.fake", "std"}}
+	_ = FileInput{}
+	_ = Module{}
+	_ = FileInput{RelPath: "ok.sheer"}
+}
+`
+		vs := CheckStdProvenanceFile("internal/sir/other.go", []byte(src))
+		if len(vs) != 4 {
+			t.Fatalf("expected 4 SHR-GATE-STD-001 violations for unkeyed FileInput/Module literals, got %d: %v", len(vs), vs)
+		}
+		for _, v := range vs {
+			if v.Code != "SHR-GATE-STD-001" || v.File != "internal/sir/other.go" {
+				t.Errorf("unexpected violation: %+v", v)
+			}
 		}
 	})
 

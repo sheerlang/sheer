@@ -79,7 +79,8 @@ func TestVerifyEmbeddedStd_AllModulesPass(t *testing.T) {
 		t.Fatalf("std.math HostOpCount = %d, want 0", mathRep.HostOpCount)
 	}
 
-	// std.random: l2_runtime_checked -> NEVER "verified", ContractedHostOpsChecked >= 1, VCVerified >= 1.
+	// std.random: l2_runtime_checked -> NEVER "verified", ContractedHostOpsChecked >= 1,
+	// VCVerified >= 2 (overall ensures vacuity + P implies Q antecedent+consequent vacuity).
 	randRep, ok := byMod["std.random"]
 	if !ok {
 		t.Fatalf("missing std.random in StdVerification.Modules")
@@ -87,7 +88,7 @@ func TestVerifyEmbeddedStd_AllModulesPass(t *testing.T) {
 	if randRep.Status != StdStatusL2RuntimeChecked {
 		t.Fatalf("std.random status = %q, want %q (must NEVER be verified)", randRep.Status, StdStatusL2RuntimeChecked)
 	}
-	if randRep.ContractedHostOpsChecked < 1 || randRep.VCVerified < 1 || randRep.VCRefuted != 0 || randRep.VCUnknown != 0 {
+	if randRep.ContractedHostOpsChecked < 1 || randRep.VCVerified < 2 || randRep.VCRefuted != 0 || randRep.VCUnknown != 0 {
 		t.Fatalf("unexpected std.random counts: %+v", randRep)
 	}
 
@@ -445,4 +446,49 @@ func TestM2Verify_LowerStdModuleRejectsNonEmbedded(t *testing.T) {
 	if !cst.HasErrors(vp.Diagnostics) {
 		t.Fatalf("expected LowerStdModule to reject non-embedded module with error diagnostic")
 	}
+}
+
+func TestM2Verify_EnsuresImpliesFalseCaughtByVacuity(t *testing.T) {
+	t.Run("effect op with P implies false is refuted by VC-VACUITY", func(t *testing.T) {
+		src := `module app.vacuous_implies
+
+pub effect VacuousEffect {
+    fn bad(length: Int32) -> Bytes
+        ensures (length >= 0 && length <= 67108864) implies false
+}
+`
+		res := runSingleL2(t, src)
+		foundRefutedVacuity := false
+		for _, r := range res {
+			if r.Kind == string(vir.VCVacuity) && r.Status == StatusRefuted {
+				foundRefutedVacuity = true
+			}
+		}
+		if !foundRefutedVacuity {
+			t.Fatalf("expected refuted VC-VACUITY for `ensures (length >= 0 && length <= 67108864) implies false`, got %+v", res)
+		}
+	})
+
+	t.Run("effect op with satisfiable P implies Q passes all VC-VACUITY checks", func(t *testing.T) {
+		src := `module app.valid_implies
+
+pub effect ValidEffect {
+    fn good(length: Int32) -> Bytes
+        ensures (length >= 0 && length <= 67108864) implies result.len() == length
+}
+`
+		res := runSingleL2(t, src)
+		vacVerified := 0
+		for _, r := range res {
+			if r.Status != StatusVerified {
+				t.Errorf("VC %s (%s): got %s, want verified (detail=%q)", r.ID, r.Kind, r.Status, r.Detail)
+			}
+			if r.Kind == string(vir.VCVacuity) {
+				vacVerified++
+			}
+		}
+		if vacVerified < 2 {
+			t.Fatalf("expected >= 2 verified VC-VACUITY obligations (overall + implication), got %d (%+v)", vacVerified, res)
+		}
+	})
 }

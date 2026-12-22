@@ -31,10 +31,10 @@ type EmbeddedFile struct {
 }
 
 var (
-	filesOnce       sync.Once
-	cachedFiles     []EmbeddedFile
-	cachedModPaths  []string
-	cachedFilesErr  error
+	filesOnce      sync.Once
+	cachedFiles    []EmbeddedFile
+	cachedModPaths []string
+	cachedFilesErr error
 )
 
 func loadFilesOnce() {

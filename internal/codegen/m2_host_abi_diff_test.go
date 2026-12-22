@@ -94,7 +94,7 @@ fn testAbsInt64MinRequiresTrap() {
 `
 	prog := checkSingleTestProg(t, src, "domain", true)
 	assertDiffTestProgram(t, prog, map[string]string{
-		"testClampInt32RequiresTrap": interp.TrapContract,
+		"testClampInt32RequiresTrap":  interp.TrapContract,
 		"testAbsInt32MinRequiresTrap": interp.TrapContract,
 		"testAbsInt64MinRequiresTrap": interp.TrapContract,
 	})

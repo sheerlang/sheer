@@ -30,10 +30,16 @@ var stdProvenanceTargetDirs = []string{
 // SHR-GATE-STD-001:
 //  1. OriginEmbeddedStd may only be referenced in internal/sir/types.go and,
 //     guarded by an `if <x>.embeddedStd` branch, in internal/sir/resolve.go.
-//  2. Non-false writes to the `embeddedStd` field (`embeddedStd: ...` or
+//  2. Writes to `.origin` or keyed `origin:` fields are only permitted in
+//     internal/sir/resolve.go, and even there must assign `OriginUserRoot`,
+//     `OriginExternalDep`, or `OriginEmbeddedStd` directly (never integer
+//     literals, casts, arithmetic, compound assignments, inc/dec, or `&x.origin`).
+//  3. Unkeyed `FileInput{...}` or `Module{...}` composite literals are forbidden
+//     in non-test .go files under internal/sir/.
+//  4. Non-false writes to the `embeddedStd` field (`embeddedStd: ...` or
 //     `.embeddedStd = ...`) or taking its address (`&x.embeddedStd`) may only
 //     appear in internal/sir/std_loader.go.
-//  3. Non-test .go files in internal/stdembed/ must contain at least one
+//  5. Non-test .go files in internal/stdembed/ must contain at least one
 //     `"embed"` import and must never import `"os"` or `"os/exec"` (or `"os/*"`).
 func CheckStdProvenance(repoRoot string) []Violation {
 	var vs []Violation
@@ -182,7 +188,9 @@ func checkStdProvenanceFileInternal(relPath string, src []byte) ([]Violation, bo
 
 	allowOriginUnrestricted := relPath == "internal/sir/types.go"
 	allowOriginGuarded := relPath == "internal/sir/resolve.go"
+	allowOriginWrite := relPath == "internal/sir/resolve.go"
 	allowEmbeddedStdWrite := relPath == "internal/sir/std_loader.go"
+	inSirPkg := strings.HasPrefix(relPath, "internal/sir/")
 
 	var stack []ast.Node
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -207,8 +215,8 @@ func checkStdProvenanceFileInternal(relPath string, src []byte) ([]Violation, bo
 			}
 
 		case *ast.KeyValueExpr:
-			if !allowEmbeddedStdWrite {
-				if keyIdent, ok := unwrapParens(node.Key).(*ast.Ident); ok && keyIdent.Name == "embeddedStd" {
+			if keyIdent, ok := unwrapParens(node.Key).(*ast.Ident); ok {
+				if keyIdent.Name == "embeddedStd" && !allowEmbeddedStdWrite {
 					if !isFalseIdent(node.Value) {
 						pos := fset.Position(node.Pos())
 						vs = append(vs, Violation{
@@ -220,14 +228,32 @@ func checkStdProvenanceFileInternal(relPath string, src []byte) ([]Violation, bo
 						})
 					}
 				}
+				if keyIdent.Name == "origin" {
+					if !allowOriginWrite {
+						pos := fset.Position(node.Pos())
+						vs = append(vs, Violation{
+							Code:    "SHR-GATE-STD-001",
+							Check:   "std-provenance",
+							File:    relPath,
+							Line:    pos.Line,
+							Message: "setting `origin` in a composite literal is only permitted in internal/sir/resolve.go",
+						})
+					} else if !isAllowedOriginIdent(node.Value) {
+						pos := fset.Position(node.Pos())
+						vs = append(vs, Violation{
+							Code:    "SHR-GATE-STD-001",
+							Check:   "std-provenance",
+							File:    relPath,
+							Line:    pos.Line,
+							Message: "setting `origin` in internal/sir/resolve.go must use OriginUserRoot, OriginExternalDep, or OriginEmbeddedStd directly",
+						})
+					}
+				}
 			}
 
 		case *ast.AssignStmt:
-			if !allowEmbeddedStdWrite {
-				for i, lhs := range node.Lhs {
-					if !isEmbeddedStdSelector(lhs) {
-						continue
-					}
+			for i, lhs := range node.Lhs {
+				if !allowEmbeddedStdWrite && isEmbeddedStdSelector(lhs) {
 					safeClear := node.Tok == token.ASSIGN &&
 						len(node.Lhs) == len(node.Rhs) &&
 						isFalseIdent(node.Rhs[i])
@@ -242,18 +268,82 @@ func checkStdProvenanceFileInternal(relPath string, src []byte) ([]Violation, bo
 						})
 					}
 				}
+				if isOriginSelector(lhs) {
+					if !allowOriginWrite {
+						pos := fset.Position(lhs.Pos())
+						vs = append(vs, Violation{
+							Code:    "SHR-GATE-STD-001",
+							Check:   "std-provenance",
+							File:    relPath,
+							Line:    pos.Line,
+							Message: "assigning to `.origin` is only permitted in internal/sir/resolve.go",
+						})
+					} else {
+						validOriginAssign := node.Tok == token.ASSIGN &&
+							len(node.Lhs) == len(node.Rhs) &&
+							isAllowedOriginIdent(node.Rhs[i])
+						if !validOriginAssign {
+							pos := fset.Position(lhs.Pos())
+							vs = append(vs, Violation{
+								Code:    "SHR-GATE-STD-001",
+								Check:   "std-provenance",
+								File:    relPath,
+								Line:    pos.Line,
+								Message: "assigning to `.origin` in internal/sir/resolve.go must use `= OriginUserRoot`, `= OriginExternalDep`, or `= OriginEmbeddedStd` directly",
+							})
+						}
+					}
+				}
 			}
 
-		case *ast.UnaryExpr:
-			if !allowEmbeddedStdWrite && node.Op == token.AND && isEmbeddedStdSelector(node.X) {
+		case *ast.IncDecStmt:
+			if isOriginSelector(node.X) {
 				pos := fset.Position(node.Pos())
 				vs = append(vs, Violation{
 					Code:    "SHR-GATE-STD-001",
 					Check:   "std-provenance",
 					File:    relPath,
 					Line:    pos.Line,
-					Message: "taking the address of `.embeddedStd` is only permitted in internal/sir/std_loader.go",
+					Message: "incrementing or decrementing `.origin` is forbidden",
 				})
+			}
+
+		case *ast.UnaryExpr:
+			if node.Op == token.AND {
+				if !allowEmbeddedStdWrite && isEmbeddedStdSelector(node.X) {
+					pos := fset.Position(node.Pos())
+					vs = append(vs, Violation{
+						Code:    "SHR-GATE-STD-001",
+						Check:   "std-provenance",
+						File:    relPath,
+						Line:    pos.Line,
+						Message: "taking the address of `.embeddedStd` is only permitted in internal/sir/std_loader.go",
+					})
+				}
+				if isOriginSelector(node.X) {
+					pos := fset.Position(node.Pos())
+					vs = append(vs, Violation{
+						Code:    "SHR-GATE-STD-001",
+						Check:   "std-provenance",
+						File:    relPath,
+						Line:    pos.Line,
+						Message: "taking the address of `.origin` is forbidden",
+					})
+				}
+			}
+
+		case *ast.CompositeLit:
+			if inSirPkg && len(node.Elts) > 0 && hasUnkeyedCompositeElt(node.Elts) {
+				if typeName, ok := isFileInputOrModuleLit(node, stack); ok {
+					pos := fset.Position(node.Pos())
+					vs = append(vs, Violation{
+						Code:    "SHR-GATE-STD-001",
+						Check:   "std-provenance",
+						File:    relPath,
+						Line:    pos.Line,
+						Message: fmt.Sprintf("unkeyed `%s{...}` composite literal is forbidden in internal/sir/ (use keyed fields so `embeddedStd`/`origin` cannot be set positionally)", typeName),
+					})
+				}
 			}
 		}
 
@@ -272,6 +362,92 @@ func isFalseIdent(expr ast.Expr) bool {
 func isEmbeddedStdSelector(expr ast.Expr) bool {
 	sel, ok := unwrapParens(expr).(*ast.SelectorExpr)
 	return ok && sel.Sel != nil && sel.Sel.Name == "embeddedStd"
+}
+
+func isOriginSelector(expr ast.Expr) bool {
+	sel, ok := unwrapParens(expr).(*ast.SelectorExpr)
+	return ok && sel.Sel != nil && sel.Sel.Name == "origin"
+}
+
+func isAllowedOriginIdent(expr ast.Expr) bool {
+	id, ok := unwrapParens(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return id.Name == "OriginUserRoot" || id.Name == "OriginExternalDep" || id.Name == "OriginEmbeddedStd"
+}
+
+func hasUnkeyedCompositeElt(elts []ast.Expr) bool {
+	for _, elt := range elts {
+		if _, ok := elt.(*ast.KeyValueExpr); !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func isFileInputOrModuleType(expr ast.Expr) (string, bool) {
+	for {
+		switch t := expr.(type) {
+		case *ast.ParenExpr:
+			expr = t.X
+		case *ast.StarExpr:
+			expr = t.X
+		case *ast.Ident:
+			if t.Name == "FileInput" || t.Name == "Module" {
+				return t.Name, true
+			}
+			return "", false
+		default:
+			return "", false
+		}
+	}
+}
+
+func isFileInputOrModuleLit(lit *ast.CompositeLit, stack []ast.Node) (string, bool) {
+	t := enclosingCompositeLitType(lit, stack)
+	if t == nil {
+		return "", false
+	}
+	return isFileInputOrModuleType(t)
+}
+
+func enclosingCompositeLitType(lit *ast.CompositeLit, stack []ast.Node) ast.Expr {
+	if lit.Type != nil {
+		return lit.Type
+	}
+	depth := 0
+	child := ast.Node(lit)
+	for i := len(stack) - 1; i >= 0; i-- {
+		switch p := stack[i].(type) {
+		case *ast.KeyValueExpr:
+			if p.Value != child {
+				return nil
+			}
+			child = p
+		case *ast.CompositeLit:
+			depth++
+			if p.Type != nil {
+				t := p.Type
+				for d := 0; d < depth; d++ {
+					t = unwrapParens(t)
+					switch ct := t.(type) {
+					case *ast.ArrayType:
+						t = ct.Elt
+					case *ast.MapType:
+						t = ct.Value
+					default:
+						return nil
+					}
+				}
+				return t
+			}
+			child = p
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 // isInsideEmbeddedStdGuard reports whether the current AST node (whose ancestor
