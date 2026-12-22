@@ -6,9 +6,24 @@ file = "std/collections.sheer"
 verify_level = "no_obligations"
 rationale = "Reserved pure standard collections namespace placeholder with no declarations."
 
+[modules."std.encoding.base64"]
+file = "std/encoding/base64.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Strict RFC 4648 standard and URL-safe Base64 codecs verified via Z3 ContractsOnly plus Go encoding/base64 Strict oracle differential tests."
+
 [modules."std.encoding.binary"]
 file = "std/encoding/binary.sheer"
 verify_level = "l2_proved"
+
+[modules."std.encoding.hex"]
+file = "std/encoding/hex.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Strict RFC 4648 base16 hex codec verified via Z3 ContractsOnly plus Go encoding/hex oracle differential tests."
+
+[modules."std.encoding.utf8"]
+file = "std/encoding/utf8.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Strict RFC 3629 UTF-8 codec and maximal-subpart lossy decoder verified via Z3 ContractsOnly plus Go unicode/utf8 oracle differential tests."
 
 [modules."std.math"]
 file = "std/math.sheer"

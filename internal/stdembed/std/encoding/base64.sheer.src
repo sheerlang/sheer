@@ -1,0 +1,275 @@
+@doc("Strict RFC 4648 Base64 standard and URL-safe codecs (padded and raw) with canonical trailing-bit checks.")
+module std.encoding.base64
+
+fn safeBytesWithCapacity(size: Int32) -> Bytes {
+    if size <= 0 {
+        return Bytes.new()
+    }
+    if size > 67108864 {
+        return Bytes.withCapacity(67108864)
+    }
+    return Bytes.withCapacity(size)
+}
+
+fn bytesToValidString(buf: Bytes) -> String {
+    match String.fromUtf8(buf) {
+        Ok(s) => {
+            return s
+        },
+        Err(_) => {
+            assert false
+            return ""
+        },
+    }
+}
+
+fn encodeSextet(v: Int32, urlSafe: Bool) -> Int32 {
+    if v <= 25 {
+        return 65 + v
+    }
+    if v <= 51 {
+        return 71 + v
+    }
+    if v <= 61 {
+        return v - 4
+    }
+    if v == 62 {
+        if urlSafe {
+            return 45
+        }
+        return 43
+    }
+    if urlSafe {
+        return 95
+    }
+    return 47
+}
+
+fn decodeSextet(b: Int32, urlSafe: Bool) -> Int32 {
+    if b >= 65 && b <= 90 {
+        return b - 65
+    }
+    if b >= 97 && b <= 122 {
+        return b - 71
+    }
+    if b >= 48 && b <= 57 {
+        return b + 4
+    }
+    if urlSafe {
+        if b == 45 {
+            return 62
+        }
+        if b == 95 {
+            return 63
+        }
+        return -1
+    }
+    if b == 43 {
+        return 62
+    }
+    if b == 47 {
+        return 63
+    }
+    return -1
+}
+
+fn encodeBase64(data: Bytes, urlSafe: Bool, padded: Bool) -> String {
+    let n = data.len()
+    if n == 0 {
+        return ""
+    }
+    let outLen64 = ((Int64.fromInt32(n) + 2) / 3) * 4
+    let mut hint: Int32 = 67108864
+    if outLen64 < 67108864 {
+        hint = Int32.truncFrom(outLen64)
+    }
+    let mut out = safeBytesWithCapacity(hint)
+    let rem = n % 3
+    let fullEnd = n - rem
+    let mut i: Int32 = 0
+    while i < fullEnd {
+        let b0 = data.byteAt(i)
+        let b1 = data.byteAt(i + 1)
+        let b2 = data.byteAt(i + 2)
+        let c0 = b0 / 4
+        let c1 = (b0 % 4) * 16 + (b1 / 16)
+        let c2 = (b1 % 16) * 4 + (b2 / 64)
+        let c3 = b2 % 64
+        out.push(encodeSextet(v: c0, urlSafe: urlSafe))
+        out.push(encodeSextet(v: c1, urlSafe: urlSafe))
+        out.push(encodeSextet(v: c2, urlSafe: urlSafe))
+        out.push(encodeSextet(v: c3, urlSafe: urlSafe))
+        i += 3
+    }
+    if rem == 1 {
+        let b0 = data.byteAt(fullEnd)
+        let c0 = b0 / 4
+        let c1 = (b0 % 4) * 16
+        out.push(encodeSextet(v: c0, urlSafe: urlSafe))
+        out.push(encodeSextet(v: c1, urlSafe: urlSafe))
+        if padded {
+            out.push(61)
+            out.push(61)
+        }
+    } else if rem == 2 {
+        let b0 = data.byteAt(fullEnd)
+        let b1 = data.byteAt(fullEnd + 1)
+        let c0 = b0 / 4
+        let c1 = (b0 % 4) * 16 + (b1 / 16)
+        let c2 = (b1 % 16) * 4
+        out.push(encodeSextet(v: c0, urlSafe: urlSafe))
+        out.push(encodeSextet(v: c1, urlSafe: urlSafe))
+        out.push(encodeSextet(v: c2, urlSafe: urlSafe))
+        if padded {
+            out.push(61)
+        }
+    }
+    return bytesToValidString(out)
+}
+
+fn invalidBase64At(pos: Int32) -> Result<Bytes, String> {
+    return Err("invalid base64 byte at offset ${pos}")
+}
+
+fn decodeBase64(s: String, urlSafe: Bool, padded: Bool) -> Result<Bytes, String> {
+    let n = s.len()
+    if n == 0 {
+        return Ok(Bytes.new())
+    }
+    let mut dataLen = n
+    if padded {
+        if n % 4 != 0 {
+            return Err("padded base64 length must be a multiple of 4")
+        }
+        let last = s.byteAt(n - 1)
+        if last == 61 {
+            if s.byteAt(n - 2) == 61 {
+                dataLen = n - 2
+            } else {
+                dataLen = n - 1
+            }
+        }
+    } else {
+        if n % 4 == 1 {
+            return Err("invalid raw base64 length")
+        }
+    }
+    let rem = dataLen % 4
+    let fullEnd = dataLen - rem
+    let mut extraBytes: Int32 = 0
+    if rem == 2 {
+        extraBytes = 1
+    } else if rem == 3 {
+        extraBytes = 2
+    }
+    let outLen = (fullEnd / 4) * 3 + extraBytes
+    let mut out = safeBytesWithCapacity(outLen)
+    let mut i: Int32 = 0
+    while i < fullEnd {
+        let v0 = decodeSextet(b: s.byteAt(i), urlSafe: urlSafe)
+        if v0 < 0 {
+            return invalidBase64At(i)
+        }
+        let v1 = decodeSextet(b: s.byteAt(i + 1), urlSafe: urlSafe)
+        if v1 < 0 {
+            return invalidBase64At(i + 1)
+        }
+        let v2 = decodeSextet(b: s.byteAt(i + 2), urlSafe: urlSafe)
+        if v2 < 0 {
+            return invalidBase64At(i + 2)
+        }
+        let v3 = decodeSextet(b: s.byteAt(i + 3), urlSafe: urlSafe)
+        if v3 < 0 {
+            return invalidBase64At(i + 3)
+        }
+        out.push(v0 * 4 + (v1 / 16))
+        out.push((v1 % 16) * 16 + (v2 / 4))
+        out.push((v2 % 4) * 64 + v3)
+        i += 4
+    }
+    if rem == 2 {
+        let v0 = decodeSextet(b: s.byteAt(fullEnd), urlSafe: urlSafe)
+        if v0 < 0 {
+            return invalidBase64At(fullEnd)
+        }
+        let v1 = decodeSextet(b: s.byteAt(fullEnd + 1), urlSafe: urlSafe)
+        if v1 < 0 {
+            return invalidBase64At(fullEnd + 1)
+        }
+        if v1.bitAnd(15) != 0 {
+            return Err("non-zero base64 trailing padding bits")
+        }
+        out.push(v0 * 4 + (v1 / 16))
+    } else if rem == 3 {
+        let v0 = decodeSextet(b: s.byteAt(fullEnd), urlSafe: urlSafe)
+        if v0 < 0 {
+            return invalidBase64At(fullEnd)
+        }
+        let v1 = decodeSextet(b: s.byteAt(fullEnd + 1), urlSafe: urlSafe)
+        if v1 < 0 {
+            return invalidBase64At(fullEnd + 1)
+        }
+        let v2 = decodeSextet(b: s.byteAt(fullEnd + 2), urlSafe: urlSafe)
+        if v2 < 0 {
+            return invalidBase64At(fullEnd + 2)
+        }
+        if v2.bitAnd(3) != 0 {
+            return Err("non-zero base64 trailing padding bits")
+        }
+        out.push(v0 * 4 + (v1 / 16))
+        out.push((v1 % 16) * 16 + (v2 / 4))
+    }
+    return Ok(out)
+}
+
+@doc("Encodes bytes using RFC 4648 standard Base64 (+/) with '=' padding.")
+pub fn encodeStd(data: Bytes) -> String
+    requires data.len() <= 1610612733
+    ensures result.len() % 4 == 0
+{
+    return encodeBase64(data: data, urlSafe: false, padded: true)
+}
+
+@doc("Decodes strict RFC 4648 padded standard Base64 (+/), rejecting whitespace and non-zero trailing bits.")
+pub fn decodeStd(s: String) -> Result<Bytes, String> {
+    return decodeBase64(s: s, urlSafe: false, padded: true)
+}
+
+@doc("Encodes bytes using RFC 4648 standard Base64 (+/) without padding.")
+pub fn encodeRawStd(data: Bytes) -> String
+    requires data.len() <= 1610612733
+    ensures result.len() % 4 != 1
+{
+    return encodeBase64(data: data, urlSafe: false, padded: false)
+}
+
+@doc("Decodes strict RFC 4648 unpadded standard Base64 (+/), rejecting '=' padding, whitespace, and non-zero trailing bits.")
+pub fn decodeRawStd(s: String) -> Result<Bytes, String> {
+    return decodeBase64(s: s, urlSafe: false, padded: false)
+}
+
+@doc("Encodes bytes using RFC 4648 URL-safe Base64 (-_) with '=' padding.")
+pub fn encodeUrl(data: Bytes) -> String
+    requires data.len() <= 1610612733
+    ensures result.len() % 4 == 0
+{
+    return encodeBase64(data: data, urlSafe: true, padded: true)
+}
+
+@doc("Decodes strict RFC 4648 padded URL-safe Base64 (-_), rejecting whitespace and non-zero trailing bits.")
+pub fn decodeUrl(s: String) -> Result<Bytes, String> {
+    return decodeBase64(s: s, urlSafe: true, padded: true)
+}
+
+@doc("Encodes bytes using RFC 4648 URL-safe Base64 (-_) without padding.")
+pub fn encodeRawUrl(data: Bytes) -> String
+    requires data.len() <= 1610612733
+    ensures result.len() % 4 != 1
+{
+    return encodeBase64(data: data, urlSafe: true, padded: false)
+}
+
+@doc("Decodes strict RFC 4648 unpadded URL-safe Base64 (-_), rejecting '=' padding, whitespace, and non-zero trailing bits.")
+pub fn decodeRawUrl(s: String) -> Result<Bytes, String> {
+    return decodeBase64(s: s, urlSafe: true, padded: false)
+}

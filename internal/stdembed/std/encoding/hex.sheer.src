@@ -1,0 +1,120 @@
+@doc("Strict RFC 4648 base16 (hexadecimal) encoding and decoding.")
+module std.encoding.hex
+
+fn safeBytesWithCapacity(size: Int32) -> Bytes {
+    if size <= 0 {
+        return Bytes.new()
+    }
+    if size > 67108864 {
+        return Bytes.withCapacity(67108864)
+    }
+    return Bytes.withCapacity(size)
+}
+
+fn bytesToValidString(buf: Bytes) -> String {
+    match String.fromUtf8(buf) {
+        Ok(s) => {
+            return s
+        },
+        Err(_) => {
+            assert false
+            return ""
+        },
+    }
+}
+
+fn nibbleToLower(v: Int32) -> Int32 {
+    if v < 10 {
+        return 48 + v
+    }
+    return 87 + v
+}
+
+fn nibbleToUpper(v: Int32) -> Int32 {
+    if v < 10 {
+        return 48 + v
+    }
+    return 55 + v
+}
+
+fn decodeHexNibble(b: Int32) -> Int32 {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    return -1
+}
+
+@doc("Encodes bytes as a lowercase RFC 4648 base16 hexadecimal string.")
+pub fn encode(data: Bytes) -> String
+    requires data.len() <= 1073741823
+    ensures result.len() == data.len() * 2
+{
+    let n = data.len()
+    if n == 0 {
+        return ""
+    }
+    let mut out = safeBytesWithCapacity(n * 2)
+    let mut i: Int32 = 0
+    while i < n {
+        let b = data.byteAt(i)
+        out.push(nibbleToLower(b / 16))
+        out.push(nibbleToLower(b % 16))
+        i += 1
+    }
+    return bytesToValidString(out)
+}
+
+@doc("Encodes bytes as an uppercase RFC 4648 base16 hexadecimal string.")
+pub fn encodeUpper(data: Bytes) -> String
+    requires data.len() <= 1073741823
+    ensures result.len() == data.len() * 2
+{
+    let n = data.len()
+    if n == 0 {
+        return ""
+    }
+    let mut out = safeBytesWithCapacity(n * 2)
+    let mut i: Int32 = 0
+    while i < n {
+        let b = data.byteAt(i)
+        out.push(nibbleToUpper(b / 16))
+        out.push(nibbleToUpper(b % 16))
+        i += 1
+    }
+    return bytesToValidString(out)
+}
+
+@doc("Decodes a strict hexadecimal string (upper or lower case) into Bytes, rejecting odd lengths and non-hex bytes.")
+pub fn decode(s: String) -> Result<Bytes, String>
+    ensures (s.len() % 2 != 0) implies result.isErr()
+{
+    let n = s.len()
+    if n % 2 != 0 {
+        return Err("hex input must have even length")
+    }
+    if n == 0 {
+        return Ok(Bytes.new())
+    }
+    let mut out = safeBytesWithCapacity(n / 2)
+    let mut i: Int32 = 0
+    while i < n {
+        let hi = decodeHexNibble(s.byteAt(i))
+        if hi < 0 {
+            return Err("invalid hex byte at offset ${i}")
+        }
+        let lo = decodeHexNibble(s.byteAt(i + 1))
+        if lo < 0 {
+            let pos = i + 1
+            return Err("invalid hex byte at offset ${pos}")
+        }
+        out.push(hi * 16 + lo)
+        i += 2
+    }
+    return Ok(out)
+}

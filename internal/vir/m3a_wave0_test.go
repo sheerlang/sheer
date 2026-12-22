@@ -414,3 +414,85 @@ pub fn useBoxed() -> Int32
 `
 	assertAllVCsPassZ3(t, z3Bin, src)
 }
+
+func TestM3A_ByteRegexVacuityCappedRetryZ3(t *testing.T) {
+	z3Bin, ok := checkZ3(t)
+	if !ok {
+		t.Skip("z3 not found in PATH")
+	}
+
+	// Satisfiable Result<Bytes, String> contract: must have ExactForSat==true,
+	// ExactUnderCap==true, non-empty CappedRetryScript, and pass via CappedRetryScript.
+	satSrc := `module app.byte_regex_vacuity_sat
+
+pub fn encodeScalarMock(cp: Int32) -> Result<Bytes, String>
+    ensures ((cp >= 0 && cp <= 55295) || (cp >= 57344 && cp <= 1114111)) implies
+        match result {
+            Ok(b) => b.len() >= 1 && b.len() <= 4,
+            Err(_) => false,
+        }
+    ensures !((cp >= 0 && cp <= 55295) || (cp >= 57344 && cp <= 1114111)) implies
+        match result {
+            Ok(_) => false,
+            Err(_) => true,
+        }
+{
+    return Err("mock")
+}
+`
+	prog := checkSingle(t, satSrc)
+	vp := vir.Lower(prog, vir.LowerOptions{ContractsOnly: true})
+	if cst.HasErrors(vp.Diagnostics) {
+		t.Fatalf("unexpected diagnostics: %v", vp.Diagnostics)
+	}
+	foundSatVac := false
+	for _, vc := range vp.VCs {
+		if vc.Kind == vir.VCVacuity && vc.DeclName == "encodeScalarMock" {
+			foundSatVac = true
+			if !vc.ExactForSat || !vc.ExactUnderCap || vc.CappedRetryScript == "" {
+				t.Fatalf("expected ExactForSat=true, ExactUnderCap=true, non-empty CappedRetryScript for %s", vc.ID)
+			}
+			got := runZ3Query(t, z3Bin, vp.Preamble, vc.CappedRetryScript)
+			if got != "sat" {
+				t.Fatalf("expected CappedRetryScript sat for %s, got %q", vc.ID, got)
+			}
+		}
+	}
+	if !foundSatVac {
+		t.Fatalf("expected VC-VACUITY for encodeScalarMock")
+	}
+
+	// Contradictory Result<Bytes, String> contract: unconstrained script MUST be unsat.
+	unsatSrc := `module app.byte_regex_vacuity_unsat
+
+pub fn impossibleBytes(x: Int32) -> Result<Bytes, String>
+    ensures match result {
+        Ok(b) => b.len() < 0,
+        Err(_) => false,
+    }
+{
+    return Err("impossible")
+}
+`
+	uprog := checkSingle(t, unsatSrc)
+	uvp := vir.Lower(uprog, vir.LowerOptions{ContractsOnly: true})
+	if cst.HasErrors(uvp.Diagnostics) {
+		t.Fatalf("unexpected diagnostics: %v", uvp.Diagnostics)
+	}
+	foundUnsatVac := false
+	for _, vc := range uvp.VCs {
+		if vc.Kind == vir.VCVacuity && vc.DeclName == "impossibleBytes" {
+			foundUnsatVac = true
+			if !vc.ExactForSat {
+				t.Fatalf("expected ExactForSat=true for %s", vc.ID)
+			}
+			got := runZ3Query(t, z3Bin, uvp.Preamble, vc.Script)
+			if got != "unsat" {
+				t.Fatalf("expected unsat for contradictory %s, got %q", vc.ID, got)
+			}
+		}
+	}
+	if !foundUnsatVac {
+		t.Fatalf("expected VC-VACUITY for impossibleBytes")
+	}
+}

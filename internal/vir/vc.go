@@ -271,8 +271,9 @@ func finalizeVC(in vcBuildInput) *VC {
 		}
 	}
 
-	// Save base Skolemized assertions BEFORE adding ground seq.nth lemmas so
-	// M3's CappedRetryScript can replace symbolic collections cleanly without seq.nth blowup.
+	// Save base Skolemized assertions and decls BEFORE adding ground seq.nth lemmas
+	// or lifting regex selectors so M3's CappedRetryScript can operate on the clean base.
+	baseDecls := append([]SymDecl(nil), decls...)
 	baseAssertions := append([]Expr(nil), assertions...)
 
 	// -------------------------------------------------------------------------
@@ -290,6 +291,13 @@ func finalizeVC(in vcBuildInput) *VC {
 			assertions = append(assertions, ax)
 		}
 	}
+
+	// Lift guarded positive-polarity `(str.in_re <selector> shr_byte_re)` to top-level
+	// fresh raw String constants (`(= <selector> __re_s_N)` + `(str.in_re __re_s_N shr_byte_re)`).
+	// Equisatisfiable for both SAT and UNSAT (since `""` matches `shr_byte_re`), and
+	// eliminates Z3 5.5.0 seq-regex solver hangs on guarded nested datatype selectors
+	// such as `Result<Bytes, String>`.
+	liftGuardedByteRegexSelectors(&decls, &assertions)
 
 	// Emit SMT-LIB2 script (inside push/pop).
 	collAcc := &CollQuantAccessors{
@@ -334,10 +342,115 @@ func finalizeVC(in vcBuildInput) *VC {
 	// M3: VC-VACUITY ExactForSat / ExactUnderCap / CappedRetryScript
 	// -------------------------------------------------------------------------
 	if in.polarity == VCPolaritySat {
-		computeVacuityExactnessAndRetry(vc, in, decls, baseAssertions, collAcc, invTruncated)
+		computeVacuityExactnessAndRetry(vc, in, baseDecls, baseAssertions, collAcc, invTruncated)
 	}
 
 	return vc
+}
+
+// liftGuardedByteRegexSelectors rewrites positive-polarity `(str.in_re X shr_byte_re)`
+// occurring under a positive implication guard `(=> guard ...)` when X is a non-symbol
+// (e.g. nested datatype selector `(bytes_raw (sel_Ok r))`), introducing a fresh raw SMT
+// String constant `__re_s_N` with `(= X __re_s_N)` under the guard and `(str.in_re __re_s_N shr_byte_re)`
+// at top level. Because `""` satisfies `shr_byte_re`, this transformation is strictly
+// equisatisfiable for both SAT and UNSAT while avoiding Z3's seq-regex stalls on guarded selectors.
+func liftGuardedByteRegexSelectors(decls *[]SymDecl, assertions *[]Expr) {
+	used := make(map[string]bool, len(*decls))
+	for _, d := range *decls {
+		used[d.Name] = true
+	}
+	seq := 0
+	var extra []Expr
+	freshRawStr := func() Expr {
+		for {
+			name := fmt.Sprintf("__re_s_%d", seq)
+			seq++
+			if !used[name] {
+				used[name] = true
+				// Type: nil (raw SMT String, never Sheer UTF-8 String).
+				*decls = append(*decls, SymDecl{Name: name, Sort: "String", Type: nil})
+				return SymExpr(name, nil)
+			}
+		}
+	}
+	var rewritePos func(e Expr, underGuard bool) Expr
+	rewritePos = func(e Expr, underGuard bool) Expr {
+		if e.Kind != ExprCall {
+			return e
+		}
+		switch e.Op {
+		case "and":
+			changed := false
+			lifted := make(map[string]Expr)
+			out := make([]Expr, 0, len(e.Args))
+			// First pass: lift `(str.in_re X shr_byte_re)` conjuncts under guard.
+			for _, a := range e.Args {
+				if underGuard && a.Kind == ExprCall && a.Op == "str.in_re" && len(a.Args) == 2 &&
+					a.Args[0].Kind != ExprSym && a.Args[0].Kind != ExprString &&
+					a.Args[1].Kind == ExprSym && a.Args[1].SMT() == "shr_byte_re" {
+					key := a.Args[0].SMT()
+					s, exists := lifted[key]
+					if !exists {
+						s = freshRawStr()
+						lifted[key] = s
+						extra = append(extra, StrInByteRe(s))
+						out = append(out, Eq(a.Args[0], s))
+					}
+					changed = true
+					continue
+				}
+				out = append(out, a)
+			}
+			// Second pass: lift sibling `(<= (str.len X) K)` (with K >= 0) for lifted X
+			// to top level as `(<= (str.len __re_s_N) K)`, and recurse on remaining args.
+			finalArgs := make([]Expr, 0, len(out))
+			for _, a := range out {
+				if len(lifted) > 0 && a.Kind == ExprCall && a.Op == "<=" && len(a.Args) == 2 &&
+					a.Args[0].Kind == ExprCall && a.Args[0].Op == "str.len" && len(a.Args[0].Args) == 1 &&
+					a.Args[1].Kind == ExprInt && a.Args[1].IntVal != nil && a.Args[1].IntVal.Sign() >= 0 {
+					if s, ok := lifted[a.Args[0].Args[0].SMT()]; ok {
+						extra = append(extra, Le(StrLen(s), a.Args[1]))
+						changed = true
+						continue
+					}
+				}
+				na := rewritePos(a, underGuard)
+				if na.SMT() != a.SMT() {
+					changed = true
+				}
+				finalArgs = append(finalArgs, na)
+			}
+			if !changed {
+				return e
+			}
+			if len(finalArgs) == 0 {
+				return BoolExpr(true)
+			}
+			return And(finalArgs...)
+		case "=>":
+			if len(e.Args) == 2 {
+				rhs := rewritePos(e.Args[1], true)
+				if rhs.SMT() != e.Args[1].SMT() {
+					return Implies(e.Args[0], rhs)
+				}
+			}
+		case "str.in_re":
+			if underGuard && len(e.Args) == 2 &&
+				e.Args[0].Kind != ExprSym && e.Args[0].Kind != ExprString &&
+				e.Args[1].Kind == ExprSym && e.Args[1].SMT() == "shr_byte_re" {
+				s := freshRawStr()
+				extra = append(extra, StrInByteRe(s))
+				return Eq(e.Args[0], s)
+			}
+		}
+		return e
+	}
+	for i, a := range *assertions {
+		(*assertions)[i] = rewritePos(a, false)
+	}
+	if len(extra) > 0 {
+		*assertions = append(*assertions, extra...)
+	}
 }
 
 func isTrackedAsParam(coll Expr, tracked []trackedTerm) bool {
@@ -1683,15 +1796,19 @@ func computeVacuityExactnessAndRetry(
 	env := in.env
 	reg := env.reg
 
-	// 1. Scan assertions for over-approximating UFs and quantifiers.
+	// 1. Scan assertions for over-approximating UFs, quantifiers, and byte-regex constraints.
 	hasOverApproxUF := false
 	hasQuant := false
+	hasByteRegex := false
 	var scanExpr func(e Expr)
 	scanExpr = func(e Expr) {
 		switch e.Kind {
 		case ExprCall:
 			if isOverApproxOp(reg, e.Op) {
 				hasOverApproxUF = true
+			}
+			if e.Op == "str.in_re" {
+				hasByteRegex = true
 			}
 			for _, a := range e.Args {
 				scanExpr(a)
@@ -1797,6 +1914,19 @@ func computeVacuityExactnessAndRetry(
 	// and no quantifiers.
 	vc.ExactForSat = !invTruncated && !hasOverApproxUF && !hasSetOrMap && !hasNonTrivialColl && !hasBottomColl && !hasQuant
 	if vc.ExactForSat {
+		if hasByteRegex {
+			// Build a strictly strengthened length-capped retry script (`str.len <= 4` on
+			// byte-regex strings) for Z3's seq-regex solver when an unconstrained SAT
+			// query times out. Sound because every model of the strengthened formula is
+			// a model of the exact original formula; if capped retry returns unsat or
+			// unknown, RunL2 stays fail-closed (never claiming StatusRefuted).
+			capDecls := append([]SymDecl(nil), decls...)
+			capAssertions := append([]Expr(nil), assertions...)
+			liftGuardedByteRegexSelectors(&capDecls, &capAssertions)
+			addByteRegexLenCaps(&capAssertions, 4)
+			vc.CappedRetryScript = formatVCScript(capDecls, capAssertions, collAcc)
+			vc.ExactUnderCap = true
+		}
 		return
 	}
 
@@ -1997,6 +2127,50 @@ func computeVacuityExactnessAndRetry(
 
 	vc.CappedRetryScript = formatVCScript(capDecls, capAssertions, collAcc)
 	vc.ExactUnderCap = unrollExact && !stillHasQuantOrUF
+}
+
+// addByteRegexLenCaps appends sound strengthening bounds `(<= (str.len target) maxLen)`
+// for every deterministic distinct `target` occurring in `(str.in_re target shr_byte_re)`
+// inside `assertions`. Used exclusively in VC-VACUITY `CappedRetryScript` (timeout/unknown
+// fallback) so Z3's seq-regex solver can find a short valid byte witness without unrolling
+// `re.*` across `2^31 - 1` lengths.
+func addByteRegexLenCaps(assertions *[]Expr, maxLen int64) {
+	seen := make(map[string]bool)
+	var targets []Expr
+	var scan func(e Expr)
+	scan = func(e Expr) {
+		switch e.Kind {
+		case ExprCall:
+			if e.Op == "str.in_re" && len(e.Args) == 2 && e.Args[1].SMT() == "shr_byte_re" {
+				key := e.Args[0].SMT()
+				if !seen[key] {
+					seen[key] = true
+					targets = append(targets, e.Args[0])
+				}
+				return
+			}
+			for _, a := range e.Args {
+				scan(a)
+			}
+		case ExprLet:
+			for _, bd := range e.Bindings {
+				scan(bd.Value)
+			}
+			if e.Body != nil {
+				scan(*e.Body)
+			}
+		case ExprForall, ExprExists:
+			if e.Body != nil {
+				scan(*e.Body)
+			}
+		}
+	}
+	for _, a := range *assertions {
+		scan(a)
+	}
+	for _, tgt := range targets {
+		*assertions = append(*assertions, Le(StrLen(tgt), IntExpr(maxLen)))
+	}
 }
 
 func unrollQuantifiersUnderCap(env *progEnv, e Expr, capLen int) (Expr, bool) {
