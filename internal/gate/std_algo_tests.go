@@ -38,6 +38,11 @@ var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
 		ExpectedOracleImport: "slices",
 		OracleNote:           "Go slices stdlib oracle cross-backend differential suite covering Deque, stable merge sort, binary search, dedup, and list combinators.",
 	},
+	"std.compress.inflate": {
+		TestFile:             "internal/codegen/m3b_inflate_diff_test.go",
+		ExpectedOracleImport: "compress/flate",
+		OracleNote:           "Go compress/flate, compress/zlib, compress/gzip, hash/crc32, and hash/adler32 oracle cross-backend differential suite covering raw DEFLATE, zlib, multi-member gzip with FHCRC, Adler-32, IEEE CRC-32, bomb caps, and malformed stream rejections.",
+	},
 	"std.crypto.constant_time": {
 		TestFile:             "internal/codegen/m3b_crypto_diff_test.go",
 		ExpectedOracleImport: "crypto/subtle",

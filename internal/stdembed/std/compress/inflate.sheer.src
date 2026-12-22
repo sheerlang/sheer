@@ -1,0 +1,986 @@
+@doc("""
+Pure Sheer RFC 1951 (raw DEFLATE), RFC 1950 (zlib), and RFC 1952 (gzip) decompression
+with IEEE 802.3 CRC-32 and Adler-32 checksums.
+
+Security & correctness guardrails:
+- Decompression bomb protection: every `inflate*` entry point requires an explicit `maxOutput`
+  cap in `[0, HARD_MAX_OUTPUT]` (returning `Err` for invalid bounds rather than pre-allocating
+  `maxOutput` bytes) and verifies remaining capacity using subtraction before every write.
+- Strict Huffman tree validation matching Go `compress/flate`: rejects oversubscribed trees,
+  incomplete trees (except empty trees until decoded and single length-1 trees whose unused
+  1-bit code `1` is rejected), `HLIT > 286`, `HDIST > 30`, repeat-16 with no previous length,
+  code-length repeats past `HLIT + HDIST`, and dynamic blocks with EOB symbol 256 length 0.
+- `inflateRaw` strictly rejects trailing bytes after the byte-aligned final DEFLATE block
+  (diverging intentionally from Go `compress/flate.NewReader`, which ignores trailing data).
+- `inflateGzip` verifies `FHCRC` when present and supports concatenated multi-member gzip
+  streams while rejecting trailing non-gzip garbage.
+""")
+module std.compress.inflate
+
+@doc("Default maximum decompressed output size in bytes (16 MiB).")
+pub const DEFAULT_MAX_OUTPUT: Int32 = 16777216
+
+@doc("Hard upper bound on decompressed output size in bytes (64 MiB).")
+pub const HARD_MAX_OUTPUT: Int32 = 67108864
+
+const MASK32: Int64 = 4294967295
+
+const ADLER_MOD: Int32 = 65521
+
+const CRC32_POLY: Int64 = 3988292384
+
+const MAX_HUFF_BITS: Int32 = 15
+
+struct BitReader {
+    data: Bytes,
+    dataLen: Int32,
+    byteIdx: Int32,
+    bitBuf: Int64,
+    bitCount: Int32,
+}
+
+struct HuffTree {
+    counts: List<Int32>,
+    symbols: List<Int32>,
+    maxLen: Int32,
+}
+
+struct DeflateTables {
+    lenBase: List<Int32>,
+    lenExtra: List<Int32>,
+    distBase: List<Int32>,
+    distExtra: List<Int32>,
+    clOrder: List<Int32>,
+}
+
+struct InflateResult {
+    output: Bytes,
+    endByteIdx: Int32,
+}
+
+fn zeroIntList(n: Int32) -> List<Int32> {
+    let mut xs: List<Int32> = List.new()
+    let mut i: Int32 = 0
+    while i < n {
+        xs.push(0)
+        i += 1
+    }
+    return xs
+}
+
+fn makeDeflateTables() -> DeflateTables {
+    return DeflateTables {
+        lenBase: [
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            13,
+            15,
+            17,
+            19,
+            23,
+            27,
+            31,
+            35,
+            43,
+            51,
+            59,
+            67,
+            83,
+            99,
+            115,
+            131,
+            163,
+            195,
+            227,
+            258,
+        ],
+        lenExtra: [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+            1,
+            1,
+            2,
+            2,
+            2,
+            2,
+            3,
+            3,
+            3,
+            3,
+            4,
+            4,
+            4,
+            4,
+            5,
+            5,
+            5,
+            5,
+            0,
+        ],
+        distBase: [
+            1,
+            2,
+            3,
+            4,
+            5,
+            7,
+            9,
+            13,
+            17,
+            25,
+            33,
+            49,
+            65,
+            97,
+            129,
+            193,
+            257,
+            385,
+            513,
+            769,
+            1025,
+            1537,
+            2049,
+            3073,
+            4097,
+            6145,
+            8193,
+            12289,
+            16385,
+            24577,
+        ],
+        distExtra: [
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+            2,
+            2,
+            3,
+            3,
+            4,
+            4,
+            5,
+            5,
+            6,
+            6,
+            7,
+            7,
+            8,
+            8,
+            9,
+            9,
+            10,
+            10,
+            11,
+            11,
+            12,
+            12,
+            13,
+            13,
+        ],
+        clOrder: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15],
+    }
+}
+
+fn makeCrc32Table() -> List<Int64> {
+    let mut table: List<Int64> = List.new()
+    let mut i: Int32 = 0
+    while i < 256 {
+        let mut c = Int64.fromInt32(i)
+        let mut k: Int32 = 0
+        while k < 8 {
+            if c.bitAnd(1) != 0 {
+                c = c.shrU(1).bitXor(CRC32_POLY)
+            } else {
+                c = c.shrU(1)
+            }
+            k += 1
+        }
+        table.push(c.bitAnd(MASK32))
+        i += 1
+    }
+    return table
+}
+
+fn crc32Range(data: Bytes, start: Int32, end: Int32) -> Int64 {
+    let table = makeCrc32Table()
+    let mut crc: Int64 = MASK32
+    let mut i = start
+    while i < end {
+        let b = Int64.fromInt32(data.byteAt(i))
+        let idx = Int32.truncFrom(crc.bitXor(b).bitAnd(255))
+        crc = crc.shrU(8).bitXor(table[idx])
+        i += 1
+    }
+    return crc.bitXor(MASK32).bitAnd(MASK32)
+}
+
+@doc("Computes the RFC 1950 Adler-32 checksum of data as an unsigned 32-bit value in Int64.")
+pub fn adler32(data: Bytes) -> Int64
+    ensures result >= 0 && result <= 4294967295
+{
+    let mut a: Int32 = 1
+    let mut b: Int32 = 0
+    let n = data.len()
+    let mut i: Int32 = 0
+    while i < n {
+        a += data.byteAt(i)
+        if a >= ADLER_MOD {
+            a -= ADLER_MOD
+        }
+        b += a
+        if b >= ADLER_MOD {
+            b -= ADLER_MOD
+        }
+        i += 1
+    }
+    return (Int64.fromInt32(b) * 65536 + Int64.fromInt32(a)).bitAnd(MASK32)
+}
+
+@doc("Computes the IEEE 802.3 CRC-32 checksum of data as an unsigned 32-bit value in Int64.")
+pub fn crc32(data: Bytes) -> Int64
+    ensures result >= 0 && result <= 4294967295
+{
+    return crc32Range(data: data, start: 0, end: data.len())
+}
+
+fn newBitReader(data: Bytes, startOffset: Int32) -> BitReader {
+    return BitReader {
+        data: data,
+        dataLen: data.len(),
+        byteIdx: startOffset,
+        bitBuf: 0,
+        bitCount: 0,
+    }
+}
+
+fn readBit(mut self: BitReader) -> Result<Int32, String> {
+    if self.bitCount == 0 {
+        if self.byteIdx >= self.dataLen {
+            return Err("unexpected end of deflate stream")
+        }
+        self.bitBuf = Int64.fromInt32(self.data.byteAt(self.byteIdx))
+        self.byteIdx += 1
+        self.bitCount = 8
+    }
+    let bit = Int32.truncFrom(self.bitBuf.bitAnd(1))
+    self.bitBuf = self.bitBuf.shrU(1)
+    self.bitCount -= 1
+    return Ok(bit)
+}
+
+fn readBits(mut self: BitReader, n: Int32) -> Result<Int32, String> {
+    if n == 0 {
+        return Ok(0)
+    }
+    while self.bitCount < n {
+        if self.byteIdx >= self.dataLen {
+            return Err("unexpected end of deflate stream")
+        }
+        let b = Int64.fromInt32(self.data.byteAt(self.byteIdx))
+        self.byteIdx += 1
+        self.bitBuf = self.bitBuf.bitOr(b.shl(self.bitCount))
+        self.bitCount += 8
+    }
+    let mask = Int64.fromInt32(1).shl(n) - 1
+    let val = Int32.truncFrom(self.bitBuf.bitAnd(mask))
+    self.bitBuf = self.bitBuf.shrU(n)
+    self.bitCount -= n
+    return Ok(val)
+}
+
+fn alignToByte(mut self: BitReader) {
+    let drop = self.bitCount % 8
+    if drop > 0 {
+        self.bitBuf = self.bitBuf.shrU(drop)
+        self.bitCount -= drop
+    }
+    while self.bitCount >= 8 {
+        self.byteIdx -= 1
+        self.bitCount -= 8
+    }
+    self.bitBuf = 0
+    self.bitCount = 0
+}
+
+fn readU16LEAligned(mut self: BitReader) -> Result<Int32, String> {
+    if self.dataLen - self.byteIdx < 2 {
+        return Err("unexpected end of deflate stream")
+    }
+    let lo = self.data.byteAt(self.byteIdx)
+    let hi = self.data.byteAt(self.byteIdx + 1)
+    self.byteIdx += 2
+    return Ok(lo + hi * 256)
+}
+
+fn buildHuffmanTree(lengths: List<Int32>) -> Result<HuffTree, String> {
+    let mut counts = zeroIntList(MAX_HUFF_BITS + 1)
+    let mut maxLen: Int32 = 0
+    let mut numSymbols: Int32 = 0
+    let n = lengths.len()
+    let mut i: Int32 = 0
+    while i < n {
+        let l = lengths[i]
+        if l < 0 || l > MAX_HUFF_BITS {
+            return Err("invalid huffman code length")
+        }
+        if l > 0 {
+            counts[l] = counts[l] + 1
+            numSymbols += 1
+            if l > maxLen {
+                maxLen = l
+            }
+        }
+        i += 1
+    }
+
+    if numSymbols == 0 {
+        return Ok(HuffTree { counts: counts, symbols: List.new(), maxLen: 0 })
+    }
+
+    let mut left: Int32 = 1
+    let mut l: Int32 = 1
+    while l <= maxLen {
+        left = left * 2 - counts[l]
+        if left < 0 {
+            return Err("oversubscribed huffman tree")
+        }
+        l += 1
+    }
+    if left > 0 && !(numSymbols == 1 && maxLen == 1) {
+        return Err("incomplete huffman tree")
+    }
+
+    let mut offs = zeroIntList(MAX_HUFF_BITS + 1)
+    let mut k: Int32 = 1
+    while k < MAX_HUFF_BITS {
+        offs[k + 1] = offs[k] + counts[k]
+        k += 1
+    }
+
+    let mut symbols = zeroIntList(numSymbols)
+    let mut sym: Int32 = 0
+    while sym < n {
+        let bl = lengths[sym]
+        if bl > 0 {
+            let dst = offs[bl]
+            symbols[dst] = sym
+            offs[bl] = dst + 1
+        }
+        sym += 1
+    }
+
+    return Ok(HuffTree { counts: counts, symbols: symbols, maxLen: maxLen })
+}
+
+fn decodeSymbol(mut self: BitReader, tree: HuffTree) -> Result<Int32, String> {
+    if tree.maxLen == 0 {
+        return Err("cannot decode from empty huffman tree")
+    }
+    let mut code: Int32 = 0
+    let mut first: Int32 = 0
+    let mut index: Int32 = 0
+    let mut length: Int32 = 1
+    while length <= tree.maxLen {
+        match self.readBit() {
+            Err(msg) => {
+                return Err(msg)
+            },
+            Ok(bit) => {
+                code = code * 2 + bit
+                let count = tree.counts[length]
+                if code - count < first {
+                    return Ok(tree.symbols[index + (code - first)])
+                }
+                index += count
+                first = (first + count) * 2
+            },
+        }
+        length += 1
+    }
+    return Err("invalid huffman code")
+}
+
+fn buildFixedLitTree() -> Result<HuffTree, String> {
+    let mut lengths: List<Int32> = List.new()
+    let mut i: Int32 = 0
+    while i < 144 {
+        lengths.push(8)
+        i += 1
+    }
+    while i < 256 {
+        lengths.push(9)
+        i += 1
+    }
+    while i < 280 {
+        lengths.push(7)
+        i += 1
+    }
+    while i < 288 {
+        lengths.push(8)
+        i += 1
+    }
+    return buildHuffmanTree(lengths)
+}
+
+fn buildFixedDistTree() -> Result<HuffTree, String> {
+    let mut lengths: List<Int32> = List.new()
+    let mut i: Int32 = 0
+    while i < 32 {
+        lengths.push(5)
+        i += 1
+    }
+    return buildHuffmanTree(lengths)
+}
+
+struct DynamicTrees {
+    litTree: HuffTree,
+    distTree: HuffTree,
+}
+
+fn readDynamicTrees(mut self: BitReader, tables: DeflateTables) -> Result<DynamicTrees, String> {
+    let hlitRaw = match self.readBits(5) {
+        Err(msg) => {
+            return Err(msg)
+        },
+        Ok(v) => v,
+    }
+    let hdistRaw = match self.readBits(5) {
+        Err(msg) => {
+            return Err(msg)
+        },
+        Ok(v) => v,
+    }
+    let hclenRaw = match self.readBits(4) {
+        Err(msg) => {
+            return Err(msg)
+        },
+        Ok(v) => v,
+    }
+
+    let hlit = hlitRaw + 257
+    let hdist = hdistRaw + 1
+    let hclen = hclenRaw + 4
+
+    if hlit > 286 {
+        return Err("deflate dynamic block HLIT exceeds 286")
+    }
+    if hdist > 30 {
+        return Err("deflate dynamic block HDIST exceeds 30")
+    }
+
+    let mut clLengths = zeroIntList(19)
+    let mut i: Int32 = 0
+    while i < hclen {
+        match self.readBits(3) {
+            Err(msg) => {
+                return Err(msg)
+            },
+            Ok(v) => {
+                clLengths[tables.clOrder[i]] = v
+            },
+        }
+        i += 1
+    }
+
+    let clTree = match buildHuffmanTree(clLengths) {
+        Err(msg) => {
+            return Err(msg)
+        },
+        Ok(t) => t,
+    }
+
+    let total = hlit + hdist
+    let mut allLengths: List<Int32> = List.new()
+    while allLengths.len() < total {
+        let sym = match self.decodeSymbol(clTree) {
+            Err(msg) => {
+                return Err(msg)
+            },
+            Ok(s) => s,
+        }
+        if sym < 16 {
+            allLengths.push(sym)
+        } else if sym == 16 {
+            if allLengths.len() == 0 {
+                return Err("deflate code length repeat 16 with no previous length")
+            }
+            let extra = match self.readBits(2) {
+                Err(msg) => {
+                    return Err(msg)
+                },
+                Ok(v) => v,
+            }
+            let repeat = 3 + extra
+            if repeat > total - allLengths.len() {
+                return Err("deflate code length repeat exceeds HLIT + HDIST")
+            }
+            let prev = allLengths[allLengths.len() - 1]
+            let mut r: Int32 = 0
+            while r < repeat {
+                allLengths.push(prev)
+                r += 1
+            }
+        } else if sym == 17 {
+            let extra = match self.readBits(3) {
+                Err(msg) => {
+                    return Err(msg)
+                },
+                Ok(v) => v,
+            }
+            let repeat = 3 + extra
+            if repeat > total - allLengths.len() {
+                return Err("deflate code length repeat exceeds HLIT + HDIST")
+            }
+            let mut r: Int32 = 0
+            while r < repeat {
+                allLengths.push(0)
+                r += 1
+            }
+        } else if sym == 18 {
+            let extra = match self.readBits(7) {
+                Err(msg) => {
+                    return Err(msg)
+                },
+                Ok(v) => v,
+            }
+            let repeat = 11 + extra
+            if repeat > total - allLengths.len() {
+                return Err("deflate code length repeat exceeds HLIT + HDIST")
+            }
+            let mut r: Int32 = 0
+            while r < repeat {
+                allLengths.push(0)
+                r += 1
+            }
+        } else {
+            return Err("invalid deflate code length symbol")
+        }
+    }
+
+    if allLengths[256] == 0 {
+        return Err("deflate dynamic block missing end-of-block symbol 256")
+    }
+
+    let mut litLengths: List<Int32> = List.new()
+    let mut li: Int32 = 0
+    while li < hlit {
+        litLengths.push(allLengths[li])
+        li += 1
+    }
+    let mut distLengths: List<Int32> = List.new()
+    let mut di: Int32 = 0
+    while di < hdist {
+        distLengths.push(allLengths[hlit + di])
+        di += 1
+    }
+
+    let litTree = match buildHuffmanTree(litLengths) {
+        Err(msg) => {
+            return Err(msg)
+        },
+        Ok(t) => t,
+    }
+    let distTree = match buildHuffmanTree(distLengths) {
+        Err(msg) => {
+            return Err(msg)
+        },
+        Ok(t) => t,
+    }
+    return Ok(DynamicTrees { litTree: litTree, distTree: distTree })
+}
+
+fn decodeHuffmanBlock(mut self: BitReader, litTree: HuffTree, distTree: HuffTree, tables: DeflateTables, out: Bytes, maxOutput: Int32) -> Result<Bytes, String> {
+    let mut buf = out
+    let mut done = false
+    while !done {
+        let sym = match self.decodeSymbol(litTree) {
+            Err(msg) => {
+                return Err(msg)
+            },
+            Ok(s) => s,
+        }
+        if sym < 256 {
+            if 1 > maxOutput - buf.len() {
+                return Err("decompressed output exceeds maxOutput")
+            }
+            buf.push(sym)
+        } else if sym == 256 {
+            done = true
+        } else if sym <= 285 {
+            let lenIdx = sym - 257
+            let extraLenBits = tables.lenExtra[lenIdx]
+            let extraLen = match self.readBits(extraLenBits) {
+                Err(msg) => {
+                    return Err(msg)
+                },
+                Ok(v) => v,
+            }
+            let length = tables.lenBase[lenIdx] + extraLen
+
+            let distSym = match self.decodeSymbol(distTree) {
+                Err(msg) => {
+                    return Err(msg)
+                },
+                Ok(s) => s,
+            }
+            if distSym < 0 || distSym >= 30 {
+                return Err("invalid deflate distance symbol")
+            }
+            let extraDistBits = tables.distExtra[distSym]
+            let extraDist = match self.readBits(extraDistBits) {
+                Err(msg) => {
+                    return Err(msg)
+                },
+                Ok(v) => v,
+            }
+            let dist = tables.distBase[distSym] + extraDist
+            if dist < 1 || dist > buf.len() {
+                return Err("invalid deflate back-reference distance")
+            }
+            if length > maxOutput - buf.len() {
+                return Err("decompressed output exceeds maxOutput")
+            }
+            let mut k: Int32 = 0
+            while k < length {
+                let copyByte = buf.byteAt(buf.len() - dist)
+                buf.push(copyByte)
+                k += 1
+            }
+        } else {
+            return Err("invalid deflate literal/length symbol")
+        }
+    }
+    return Ok(buf)
+}
+
+fn inflateDeflateAt(data: Bytes, startOffset: Int32, maxOutput: Int32) -> Result<InflateResult, String> {
+    let tables = makeDeflateTables()
+    let mut reader = newBitReader(data: data, startOffset: startOffset)
+    let mut out = Bytes.new()
+    let mut hasFixed = false
+    let mut fixedLit = HuffTree { counts: List.new(), symbols: List.new(), maxLen: 0 }
+    let mut fixedDist = HuffTree { counts: List.new(), symbols: List.new(), maxLen: 0 }
+
+    let mut finished = false
+    while !finished {
+        let bfinal = match reader.readBits(1) {
+            Err(msg) => {
+                return Err(msg)
+            },
+            Ok(v) => v,
+        }
+        let btype = match reader.readBits(2) {
+            Err(msg) => {
+                return Err(msg)
+            },
+            Ok(v) => v,
+        }
+
+        if btype == 0 {
+            reader.alignToByte()
+            let blockLen = match reader.readU16LEAligned() {
+                Err(msg) => {
+                    return Err(msg)
+                },
+                Ok(v) => v,
+            }
+            let nlen = match reader.readU16LEAligned() {
+                Err(msg) => {
+                    return Err(msg)
+                },
+                Ok(v) => v,
+            }
+            if blockLen.bitXor(nlen).bitAnd(65535) != 65535 {
+                return Err("deflate stored block LEN/NLEN mismatch")
+            }
+            if blockLen > reader.dataLen - reader.byteIdx {
+                return Err("unexpected end of deflate stored block")
+            }
+            if blockLen > maxOutput - out.len() {
+                return Err("decompressed output exceeds maxOutput")
+            }
+            let mut k: Int32 = 0
+            while k < blockLen {
+                out.push(reader.data.byteAt(reader.byteIdx + k))
+                k += 1
+            }
+            reader.byteIdx += blockLen
+        } else if btype == 1 {
+            if !hasFixed {
+                fixedLit = match buildFixedLitTree() {
+                    Err(msg) => {
+                        return Err(msg)
+                    },
+                    Ok(t) => t,
+                }
+                fixedDist = match buildFixedDistTree() {
+                    Err(msg) => {
+                        return Err(msg)
+                    },
+                    Ok(t) => t,
+                }
+                hasFixed = true
+            }
+            out = match reader.decodeHuffmanBlock(
+                litTree: fixedLit,
+                distTree: fixedDist,
+                tables: tables,
+                out: out,
+                maxOutput: maxOutput,
+            ) {
+                Err(msg) => {
+                    return Err(msg)
+                },
+                Ok(b) => b,
+            }
+        } else if btype == 2 {
+            let dynTrees = match reader.readDynamicTrees(tables) {
+                Err(msg) => {
+                    return Err(msg)
+                },
+                Ok(t) => t,
+            }
+            out = match reader.decodeHuffmanBlock(
+                litTree: dynTrees.litTree,
+                distTree: dynTrees.distTree,
+                tables: tables,
+                out: out,
+                maxOutput: maxOutput,
+            ) {
+                Err(msg) => {
+                    return Err(msg)
+                },
+                Ok(b) => b,
+            }
+        } else {
+            return Err("invalid deflate block type 3")
+        }
+
+        if bfinal == 1 {
+            finished = true
+        }
+    }
+
+    reader.alignToByte()
+    return Ok(InflateResult { output: out, endByteIdx: reader.byteIdx })
+}
+
+fn readBeU32(data: Bytes, offset: Int32) -> Int64 {
+    let b0 = Int64.fromInt32(data.byteAt(offset))
+    let b1 = Int64.fromInt32(data.byteAt(offset + 1))
+    let b2 = Int64.fromInt32(data.byteAt(offset + 2))
+    let b3 = Int64.fromInt32(data.byteAt(offset + 3))
+    return b0.shl(24).bitOr(b1.shl(16)).bitOr(b2.shl(8)).bitOr(b3)
+}
+
+fn readLeU32(data: Bytes, offset: Int32) -> Int64 {
+    let b0 = Int64.fromInt32(data.byteAt(offset))
+    let b1 = Int64.fromInt32(data.byteAt(offset + 1))
+    let b2 = Int64.fromInt32(data.byteAt(offset + 2))
+    let b3 = Int64.fromInt32(data.byteAt(offset + 3))
+    return b0.bitOr(b1.shl(8)).bitOr(b2.shl(16)).bitOr(b3.shl(24))
+}
+
+@doc("Decompresses a raw RFC 1951 DEFLATE stream up to maxOutput bytes. Strictly rejects trailing bytes after the final byte-aligned block and returns Err if maxOutput is outside [0, HARD_MAX_OUTPUT].")
+pub fn inflateRaw(data: Bytes, maxOutput: Int32) -> Result<Bytes, String>
+    ensures (maxOutput < 0 || maxOutput > 67108864) implies result.isErr()
+    ensures match result {
+        Ok(b) => b.len() <= maxOutput,
+        Err(_) => true,
+    }
+{
+    if maxOutput < 0 || maxOutput > HARD_MAX_OUTPUT {
+        return Err("maxOutput out of range [0, 67108864]")
+    }
+    match inflateDeflateAt(data: data, startOffset: 0, maxOutput: maxOutput) {
+        Err(msg) => {
+            return Err(msg)
+        },
+        Ok(res) => {
+            if res.endByteIdx != data.len() {
+                return Err("unexpected trailing bytes after raw deflate stream")
+            }
+            return Ok(res.output)
+        },
+    }
+}
+
+@doc("Decompresses an RFC 1950 zlib stream up to maxOutput bytes, validating the header checksum, rejecting preset dictionaries (FDICT), verifying the Adler-32 trailer, and rejecting trailing bytes.")
+pub fn inflateZlib(data: Bytes, maxOutput: Int32) -> Result<Bytes, String>
+    ensures (maxOutput < 0 || maxOutput > 67108864) implies result.isErr()
+    ensures match result {
+        Ok(b) => b.len() <= maxOutput,
+        Err(_) => true,
+    }
+{
+    if maxOutput < 0 || maxOutput > HARD_MAX_OUTPUT {
+        return Err("maxOutput out of range [0, 67108864]")
+    }
+    let n = data.len()
+    if n < 6 {
+        return Err("zlib stream too short")
+    }
+    let cmf = data.byteAt(0)
+    let flg = data.byteAt(1)
+    if cmf.bitAnd(15) != 8 {
+        return Err("unsupported zlib compression method")
+    }
+    if cmf.shrU(4) > 7 {
+        return Err("invalid zlib window size")
+    }
+    if (cmf * 256 + flg) % 31 != 0 {
+        return Err("invalid zlib header checksum")
+    }
+    if flg.bitAnd(32) != 0 {
+        return Err("zlib preset dictionary (FDICT) is not supported")
+    }
+    match inflateDeflateAt(data: data, startOffset: 2, maxOutput: maxOutput) {
+        Err(msg) => {
+            return Err(msg)
+        },
+        Ok(res) => {
+            if res.endByteIdx != n - 4 {
+                return Err("invalid zlib trailer length or unexpected trailing bytes")
+            }
+            let expected = readBeU32(data: data, offset: res.endByteIdx)
+            let actual = adler32(res.output)
+            if actual != expected {
+                return Err("zlib adler32 checksum mismatch")
+            }
+            return Ok(res.output)
+        },
+    }
+}
+
+@doc("Decompresses an RFC 1952 gzip stream (including concatenated multi-member streams) up to maxOutput bytes, verifying FHCRC when present, CRC-32, and ISIZE, and rejecting reserved flag bits or trailing garbage.")
+pub fn inflateGzip(data: Bytes, maxOutput: Int32) -> Result<Bytes, String>
+    ensures (maxOutput < 0 || maxOutput > 67108864) implies result.isErr()
+    ensures match result {
+        Ok(b) => b.len() <= maxOutput,
+        Err(_) => true,
+    }
+{
+    if maxOutput < 0 || maxOutput > HARD_MAX_OUTPUT {
+        return Err("maxOutput out of range [0, 67108864]")
+    }
+    let n = data.len()
+    if n == 0 {
+        return Err("empty gzip stream")
+    }
+
+    let mut totalOut = Bytes.new()
+    let mut pos: Int32 = 0
+    while pos < n {
+        if n - pos < 18 {
+            return Err("gzip member too short")
+        }
+        let hdrStart = pos
+        if data.byteAt(pos) != 31 || data.byteAt(pos + 1) != 139 {
+            return Err("invalid gzip magic header")
+        }
+        if data.byteAt(pos + 2) != 8 {
+            return Err("unsupported gzip compression method")
+        }
+        let flg = data.byteAt(pos + 3)
+        if flg.bitAnd(224) != 0 {
+            return Err("invalid gzip reserved flag bits")
+        }
+        pos += 10
+
+        if flg.bitAnd(4) != 0 {
+            if n - pos < 2 {
+                return Err("truncated gzip FEXTRA length")
+            }
+            let xlen = data.byteAt(pos) + data.byteAt(pos + 1) * 256
+            pos += 2
+            if xlen > n - pos {
+                return Err("truncated gzip FEXTRA data")
+            }
+            pos += xlen
+        }
+
+        if flg.bitAnd(8) != 0 {
+            let mut foundNameNul = false
+            while pos < n && !foundNameNul {
+                if data.byteAt(pos) == 0 {
+                    foundNameNul = true
+                }
+                pos += 1
+            }
+            if !foundNameNul {
+                return Err("unterminated gzip FNAME field")
+            }
+        }
+
+        if flg.bitAnd(16) != 0 {
+            let mut foundCommentNul = false
+            while pos < n && !foundCommentNul {
+                if data.byteAt(pos) == 0 {
+                    foundCommentNul = true
+                }
+                pos += 1
+            }
+            if !foundCommentNul {
+                return Err("unterminated gzip FCOMMENT field")
+            }
+        }
+
+        if flg.bitAnd(2) != 0 {
+            if n - pos < 2 {
+                return Err("truncated gzip FHCRC field")
+            }
+            let expectedHdrCrc = Int64.fromInt32(data.byteAt(pos) + data.byteAt(pos + 1) * 256)
+            let actualHdrCrc = crc32Range(data: data, start: hdrStart, end: pos).bitAnd(65535)
+            if actualHdrCrc != expectedHdrCrc {
+                return Err("gzip FHCRC header checksum mismatch")
+            }
+            pos += 2
+        }
+
+        let remBudget = maxOutput - totalOut.len()
+        match inflateDeflateAt(data: data, startOffset: pos, maxOutput: remBudget) {
+            Err(msg) => {
+                return Err(msg)
+            },
+            Ok(res) => {
+                let tPos = res.endByteIdx
+                if n - tPos < 8 {
+                    return Err("truncated gzip trailer")
+                }
+                let expectedCrc = readLeU32(data: data, offset: tPos)
+                let expectedIsize = readLeU32(data: data, offset: tPos + 4)
+                let actualCrc = crc32(res.output)
+                if actualCrc != expectedCrc {
+                    return Err("gzip CRC-32 checksum mismatch")
+                }
+                let actualIsize = Int64.fromInt32(res.output.len()).bitAnd(MASK32)
+                if actualIsize != expectedIsize {
+                    return Err("gzip ISIZE mismatch")
+                }
+                totalOut.append(res.output)
+                pos = tPos + 8
+            },
+        }
+    }
+
+    return Ok(totalOut)
+}

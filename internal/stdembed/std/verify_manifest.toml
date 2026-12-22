@@ -11,6 +11,11 @@ file = "std/collections.sheer"
 verify_level = "l2_algo_checked"
 rationale = "Two-stack amortized O(1) Deque and iterative stable merge sort, binary search, dedup, and higher-order list algorithms verified via Z3 ContractsOnly plus Go slices oracle differential tests."
 
+[modules."std.compress.inflate"]
+file = "std/compress/inflate.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Pure Sheer RFC 1951 raw DEFLATE, RFC 1950 zlib, RFC 1952 multi-member gzip decompression, IEEE CRC-32, and Adler-32 with bomb-cap enforcement verified via Z3 ContractsOnly plus Go compress/flate, compress/zlib, compress/gzip, hash/crc32, and hash/adler32 oracle differential tests."
+
 [modules."std.crypto.constant_time"]
 file = "std/crypto/constant_time.sheer"
 verify_level = "l2_algo_checked"
