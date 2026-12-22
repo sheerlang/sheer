@@ -19,9 +19,10 @@ import (
 // StdAlgoTestSpec pairs an `l2_algo_checked` std.* module with its mandatory
 // external-oracle cross-backend differential test file (Opus B6).
 type StdAlgoTestSpec struct {
-	TestFile   string   // repo-relative path, e.g. "internal/codegen/m3a_text_conv_diff_test.go"
-	OracleNote string   // human description of oracle
-	RFCMarkers []string // optional explicit RFC/spec markers checked if no Go stdlib oracle pkg is imported
+	TestFile             string   // repo-relative path, e.g. "internal/codegen/m3a_text_conv_diff_test.go"
+	OracleNote           string   // human description of oracle
+	ExpectedOracleImport string   // optional per-module Go stdlib oracle import required even in shared test files
+	RFCMarkers           []string // optional explicit RFC/spec markers checked if no Go stdlib oracle pkg is imported
 }
 
 // StdAlgoTestRegistry maps every l2_algo_checked std.* module to its
@@ -33,20 +34,24 @@ var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
 		RFCMarkers: []string{"POSIX Utility Syntax", "GNU getopt"},
 	},
 	"std.collections": {
-		TestFile:   "internal/codegen/m3a_collections_path_diff_test.go",
-		OracleNote: "Go slices stdlib oracle cross-backend differential suite covering Deque, stable merge sort, binary search, dedup, and list combinators.",
+		TestFile:             "internal/codegen/m3a_collections_path_diff_test.go",
+		ExpectedOracleImport: "slices",
+		OracleNote:           "Go slices stdlib oracle cross-backend differential suite covering Deque, stable merge sort, binary search, dedup, and list combinators.",
 	},
 	"std.encoding.base64": {
-		TestFile:   "internal/codegen/m3a_encodings_diff_test.go",
-		OracleNote: "Go encoding/base64 Strict oracle cross-backend differential suite covering RFC 4648 Std/URL padded/raw codecs and canonical trailing-bit rejection.",
+		TestFile:             "internal/codegen/m3a_encodings_diff_test.go",
+		ExpectedOracleImport: "encoding/base64",
+		OracleNote:           "Go encoding/base64 Strict oracle cross-backend differential suite covering RFC 4648 Std/URL padded/raw codecs and canonical trailing-bit rejection.",
 	},
 	"std.encoding.hex": {
-		TestFile:   "internal/codegen/m3a_encodings_diff_test.go",
-		OracleNote: "Go encoding/hex oracle cross-backend differential suite covering RFC 4648 base16 lowercase/uppercase encode and strict decode.",
+		TestFile:             "internal/codegen/m3a_encodings_diff_test.go",
+		ExpectedOracleImport: "encoding/hex",
+		OracleNote:           "Go encoding/hex oracle cross-backend differential suite covering RFC 4648 base16 lowercase/uppercase encode and strict decode.",
 	},
 	"std.encoding.json": {
-		TestFile:   "internal/codegen/m3a_json_diff_test.go",
-		OracleNote: "Go encoding/json oracle plus RFC 8259 / JSONTestSuite cross-backend differential suite covering strict JSON parsing, canonical stringify/stringifyPretty, and typed accessors.",
+		TestFile:             "internal/codegen/m3a_json_diff_test.go",
+		ExpectedOracleImport: "encoding/json",
+		OracleNote:           "Go encoding/json oracle plus RFC 8259 / JSONTestSuite cross-backend differential suite covering strict JSON parsing, canonical stringify/stringifyPretty, and typed accessors.",
 	},
 	"std.encoding.toml": {
 		TestFile:   "internal/codegen/m3a_toml_diff_test.go",
@@ -54,32 +59,47 @@ var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
 		RFCMarkers: []string{"TOML v1.0", "sheer.toml"},
 	},
 	"std.encoding.utf8": {
-		TestFile:   "internal/codegen/m3a_encodings_diff_test.go",
-		OracleNote: "Go unicode/utf8 oracle cross-backend differential suite covering strict RFC 3629 UTF-8 scalar codecs and maximal-subpart lossy decoding.",
+		TestFile:             "internal/codegen/m3a_encodings_diff_test.go",
+		ExpectedOracleImport: "unicode/utf8",
+		OracleNote:           "Go unicode/utf8 oracle cross-backend differential suite covering strict RFC 3629 UTF-8 scalar codecs and maximal-subpart lossy decoding.",
 	},
 	"std.path": {
-		TestFile:   "internal/codegen/m3a_collections_path_diff_test.go",
-		OracleNote: "Go path stdlib oracle cross-backend differential suite covering lexical Clean, Join, Dir, Base, Ext, stem, normalizeSlashes, splitSegments, and hasTraversal.",
+		TestFile:             "internal/codegen/m3a_collections_path_diff_test.go",
+		ExpectedOracleImport: "path",
+		OracleNote:           "Go path stdlib oracle cross-backend differential suite covering lexical Clean, Join, Dir, Base, Ext, stem, normalizeSlashes, splitSegments, and hasTraversal.",
 	},
 	"std.text": {
-		TestFile:   "internal/codegen/m3a_text_conv_diff_test.go",
-		OracleNote: "Go strings stdlib oracle cross-backend differential suite covering all exported std.text functions.",
+		TestFile:             "internal/codegen/m3a_text_conv_diff_test.go",
+		ExpectedOracleImport: "strings",
+		OracleNote:           "Go strings stdlib oracle cross-backend differential suite covering all exported std.text functions.",
 	},
 	"std.text.conv": {
-		TestFile:   "internal/codegen/m3a_text_conv_diff_test.go",
-		OracleNote: "Go strconv stdlib oracle cross-backend differential suite covering Bool/Int32/Int64/Float64 formatting and parsing.",
+		TestFile:             "internal/codegen/m3a_text_conv_diff_test.go",
+		ExpectedOracleImport: "strconv",
+		OracleNote:           "Go strconv stdlib oracle cross-backend differential suite covering Bool/Int32/Int64/Float64 formatting and parsing.",
 	},
 }
 
 var approvedStdAlgoOracleImports = map[string]bool{
 	"strconv":         true,
+	"strings":         true,
 	"encoding/json":   true,
 	"encoding/base64": true,
 	"encoding/hex":    true,
+	"encoding/csv":    true,
 	"unicode/utf8":    true,
 	"path":            true,
 	"slices":          true,
 	"sort":            true,
+	"crypto/sha256":   true,
+	"crypto/hmac":     true,
+	"crypto/subtle":   true,
+	"regexp":          true,
+	"compress/flate":  true,
+	"compress/zlib":   true,
+	"compress/gzip":   true,
+	"hash/crc32":      true,
+	"hash/adler32":    true,
 }
 
 // CheckStdAlgoTests enforces SHR-GATE-STD-ALGO-001 (Opus B6):
@@ -221,12 +241,14 @@ func checkStdAlgoModule(repoRoot, modPath, sheerSrc string, spec StdAlgoTestSpec
 
 	// Collect testing import aliases and approved Go oracle imports.
 	testingAliases := make(map[string]bool)
+	importedPkgs := make(map[string]bool)
 	hasOracleImport := false
 	for _, imp := range goFile.Imports {
 		importPath, unqErr := strconv.Unquote(imp.Path.Value)
 		if unqErr != nil {
 			continue
 		}
+		importedPkgs[importPath] = true
 		if importPath == "testing" {
 			if imp.Name == nil {
 				testingAliases["testing"] = true
@@ -263,8 +285,18 @@ func checkStdAlgoModule(repoRoot, modPath, sheerSrc string, spec StdAlgoTestSpec
 		})
 	}
 
-	// Check (b): approved independent Go oracle import OR explicit RFC/spec markers.
-	if !hasOracleImport {
+	// Check (b): per-module expected oracle import (if specified), or approved
+	// independent Go oracle import / explicit RFC markers.
+	if spec.ExpectedOracleImport != "" {
+		if !approvedStdAlgoOracleImports[spec.ExpectedOracleImport] || !importedPkgs[spec.ExpectedOracleImport] {
+			vs = append(vs, Violation{
+				Code:    "SHR-GATE-STD-ALGO-001",
+				Check:   "std-algo-tests",
+				File:    testRel,
+				Message: fmt.Sprintf("paired test file for %q must import required oracle package %q", modPath, spec.ExpectedOracleImport),
+			})
+		}
+	} else if !hasOracleImport {
 		if len(spec.RFCMarkers) == 0 {
 			vs = append(vs, Violation{
 				Code:    "SHR-GATE-STD-ALGO-001",
@@ -295,8 +327,10 @@ func checkStdAlgoModule(repoRoot, modPath, sheerSrc string, spec StdAlgoTestSpec
 		}
 	}
 
-	// Check (c): parse embedded `.sheer.src` via cst.Parse and verify EVERY exported
-	// `pub fn` name (including associated functions and value methods) appears in testText.
+	// Check (c): parse embedded `.sheer.src` via cst.Parse and verify that Sheer
+	// test source strings in declarations that actually `import <modPath>` call
+	// EVERY exported `pub fn` (preventing Go keywords, comments, or sibling-module
+	// tests in shared files from satisfying coverage).
 	parsedSheer, diags := cst.Parse(modPath+".sheer", sheerSrc)
 	if parsedSheer == nil || cst.HasErrors(diags) {
 		vs = append(vs, Violation{
@@ -308,19 +342,115 @@ func checkStdAlgoModule(repoRoot, modPath, sheerSrc string, spec StdAlgoTestSpec
 		return vs
 	}
 
+	modSheerCorpus, hasModImport := extractModuleSheerTestCorpus(goFile, modPath)
+	if !hasModImport {
+		vs = append(vs, Violation{
+			Code:    "SHR-GATE-STD-ALGO-001",
+			Check:   "std-algo-tests",
+			File:    testRel,
+			Message: fmt.Sprintf("paired test file for %q does not contain any Sheer test source importing %q", modPath, modPath),
+		})
+		return vs
+	}
+
 	exportedFns := collectExportedPubFnNames(parsedSheer)
 	for _, fnName := range exportedFns {
-		if !containsSheerIdent(testText, fnName) {
+		if !containsSheerCall(modSheerCorpus, fnName) {
 			vs = append(vs, Violation{
 				Code:    "SHR-GATE-STD-ALGO-001",
 				Check:   "std-algo-tests",
 				File:    testRel,
-				Message: fmt.Sprintf("paired test file for %q does not reference exported pub fn %q", modPath, fnName),
+				Message: fmt.Sprintf("paired test file for %q does not invoke exported pub fn %q inside Sheer test sources importing %q", modPath, fnName, modPath),
 			})
 		}
 	}
 
 	return vs
+}
+
+// extractModuleSheerTestCorpus inspects each top-level Go declaration in `goFile`,
+// collects its string literals, and concatenates the string literals of every
+// declaration that contains a Sheer import of `modPath` (`import <modPath>.` or
+// `import <modPath>\n`). This isolates per-module coverage even in shared test files
+// and prevents Go comments or Go identifiers from satisfying Sheer pub fn checks.
+func extractModuleSheerTestCorpus(goFile *ast.File, modPath string) (string, bool) {
+	var corpus strings.Builder
+	foundImport := false
+	for _, decl := range goFile.Decls {
+		if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.IMPORT {
+			continue
+		}
+		var lits []string
+		declImportsMod := false
+		ast.Inspect(decl, func(n ast.Node) bool {
+			bl, ok := n.(*ast.BasicLit)
+			if !ok || bl.Kind != token.STRING {
+				return true
+			}
+			s, err := strconv.Unquote(bl.Value)
+			if err != nil {
+				return true
+			}
+			lits = append(lits, s)
+			if sheerStringImportsModule(s, modPath) {
+				declImportsMod = true
+			}
+			return true
+		})
+		if declImportsMod {
+			foundImport = true
+			for _, s := range lits {
+				corpus.WriteString(s)
+				corpus.WriteByte('\n')
+			}
+		}
+	}
+	return corpus.String(), foundImport
+}
+
+func sheerStringImportsModule(s, modPath string) bool {
+	needle := "import " + modPath
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		end := pos + len(needle)
+		leftOK := pos == 0 || !isSheerIdentChar(s[pos-1])
+		rightOK := end == len(s) || s[end] == '.' || s[end] == ' ' || s[end] == '\t' || s[end] == '\n' || s[end] == '\r' || s[end] == '{'
+		if leftOK && rightOK {
+			return true
+		}
+		offset = pos + 1
+	}
+}
+
+func containsSheerCall(haystack, needle string) bool {
+	if needle == "" {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		end := pos + len(needle)
+		leftOK := pos == 0 || !isSheerIdentChar(haystack[pos-1])
+		if leftOK {
+			j := end
+			for j < len(haystack) && (haystack[j] == ' ' || haystack[j] == '\t') {
+				j++
+			}
+			if j < len(haystack) && (haystack[j] == '(' || haystack[j] == '<') {
+				return true
+			}
+		}
+		offset = pos + 1
+	}
 }
 
 func isTestingTFunc(ft *ast.FuncType, testingAliases map[string]bool) bool {

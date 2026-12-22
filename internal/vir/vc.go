@@ -2131,17 +2131,21 @@ func computeVacuityExactnessAndRetry(
 
 // addByteRegexLenCaps appends sound strengthening bounds `(<= (str.len target) maxLen)`
 // for every deterministic distinct `target` occurring in `(str.in_re target shr_byte_re)`
-// inside `assertions`. Used exclusively in VC-VACUITY `CappedRetryScript` (timeout/unknown
-// fallback) so Z3's seq-regex solver can find a short valid byte witness without unrolling
-// `re.*` across `2^31 - 1` lengths.
+// inside `assertions` that does not reference any let- or quantifier-bound variable.
+// Used exclusively in VC-VACUITY `CappedRetryScript` (timeout/unknown fallback) so Z3's
+// seq-regex solver can find a short valid byte witness without unrolling `re.*` across
+// `2^31 - 1` lengths.
 func addByteRegexLenCaps(assertions *[]Expr, maxLen int64) {
 	seen := make(map[string]bool)
 	var targets []Expr
-	var scan func(e Expr)
-	scan = func(e Expr) {
+	var scan func(e Expr, bound []string)
+	scan = func(e Expr, bound []string) {
 		switch e.Kind {
 		case ExprCall:
 			if e.Op == "str.in_re" && len(e.Args) == 2 && e.Args[1].SMT() == "shr_byte_re" {
+				if exprMentionsAny(e.Args[0], bound) {
+					return
+				}
 				key := e.Args[0].SMT()
 				if !seen[key] {
 					seen[key] = true
@@ -2150,23 +2154,31 @@ func addByteRegexLenCaps(assertions *[]Expr, maxLen int64) {
 				return
 			}
 			for _, a := range e.Args {
-				scan(a)
+				scan(a, bound)
 			}
 		case ExprLet:
+			nextBound := bound
 			for _, bd := range e.Bindings {
-				scan(bd.Value)
+				scan(bd.Value, bound)
+				if bd.Name != "" {
+					nextBound = append(nextBound, bd.Name)
+				}
 			}
 			if e.Body != nil {
-				scan(*e.Body)
+				scan(*e.Body, nextBound)
 			}
 		case ExprForall, ExprExists:
+			nextBound := bound
+			if e.QVar != "" {
+				nextBound = append(nextBound, e.QVar)
+			}
 			if e.Body != nil {
-				scan(*e.Body)
+				scan(*e.Body, nextBound)
 			}
 		}
 	}
 	for _, a := range *assertions {
-		scan(a)
+		scan(a, nil)
 	}
 	for _, tgt := range targets {
 		*assertions = append(*assertions, Le(StrLen(tgt), IntExpr(maxLen)))

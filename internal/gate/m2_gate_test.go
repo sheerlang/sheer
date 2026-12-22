@@ -564,7 +564,7 @@ import (
 
 func TestHexPartial(t *testing.T) {
 	_ = hex.EncodeToString(nil)
-	_ = "HexCodec.new encode"
+	_ = "import std.encoding.hex.{HexCodec, encode}\nlet c = HexCodec.new(); let s = encode(b)"
 }
 `
 		if err := os.WriteFile(filepath.Join(testDir, "partial_test.go"), []byte(partialSrc), 0o644); err != nil {
@@ -575,6 +575,43 @@ func TestHexPartial(t *testing.T) {
 		})
 		if len(vs) != 1 || vs[0].Code != "SHR-GATE-STD-ALGO-001" || !strings.Contains(vs[0].Message, `"decode"`) {
 			t.Fatalf("expected 1 SHR-GATE-STD-ALGO-001 violation mentioning missing pub fn decode, got: %v", vs)
+		}
+	})
+
+	t.Run("Go comments and sibling-module functions do not satisfy per-module Sheer call check", func(t *testing.T) {
+		tmp := t.TempDir()
+		testDir := filepath.Join(tmp, "internal", "codegen")
+		if err := os.MkdirAll(testDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		gamedSrc := `package codegen
+
+import (
+	"encoding/hex"
+	"testing"
+)
+
+// HexCodec.new() encode() decode() in a Go comment must not count!
+func TestOtherModule(t *testing.T) {
+	_ = hex.EncodeToString(nil)
+	const other = "import std.encoding.base64.{encode, decode}\nlet s = encode(b); let r = decode(s)"
+	_ = other
+}
+
+func TestHexMissingDecode(t *testing.T) {
+	const src = "import std.encoding.hex.{HexCodec, encode}\nlet c = HexCodec.new(); let s = encode(b)"
+	_ = src
+}
+`
+		if err := os.WriteFile(filepath.Join(testDir, "gamed_test.go"), []byte(gamedSrc), 0o644); err != nil {
+			t.Fatalf("write gamed_test.go: %v", err)
+		}
+		vs := checkStdAlgoModule(tmp, "std.encoding.hex", sampleSheerSrc, StdAlgoTestSpec{
+			TestFile:             "internal/codegen/gamed_test.go",
+			ExpectedOracleImport: "encoding/hex",
+		})
+		if len(vs) != 1 || vs[0].Code != "SHR-GATE-STD-ALGO-001" || !strings.Contains(vs[0].Message, `"decode"`) {
+			t.Fatalf("expected 1 SHR-GATE-STD-ALGO-001 violation rejecting gamed coverage for decode, got: %v", vs)
 		}
 	})
 
@@ -593,7 +630,7 @@ import (
 
 func TestHexDiff(t *testing.T) {
 	_ = hex.EncodeToString(nil)
-	const src = "let c = HexCodec.new(); let s = encode(b); let r = decode(s)"
+	const src = "import std.encoding.hex.{HexCodec, encode, decode}\nlet c = HexCodec.new(); let s = encode(b); let r = decode(s)"
 	_ = src
 }
 `
@@ -601,8 +638,9 @@ func TestHexDiff(t *testing.T) {
 			t.Fatalf("write full_test.go: %v", err)
 		}
 		vs := checkStdAlgoModule(tmp, "std.encoding.hex", sampleSheerSrc, StdAlgoTestSpec{
-			TestFile:   "internal/codegen/full_test.go",
-			OracleNote: "Go encoding/hex",
+			TestFile:             "internal/codegen/full_test.go",
+			ExpectedOracleImport: "encoding/hex",
+			OracleNote:           "Go encoding/hex",
 		})
 		if len(vs) != 0 {
 			t.Fatalf("expected 0 violations for complete test file, got: %v", vs)
@@ -621,7 +659,7 @@ import "testing"
 
 // RFC 4648 Section 10 test vectors.
 func TestHexRFC(t *testing.T) {
-	const src = "let c = HexCodec.new(); let s = encode(b); let r = decode(s)"
+	const src = "import std.encoding.hex.{HexCodec, encode, decode}\nlet c = HexCodec.new(); let s = encode(b); let r = decode(s)"
 	_ = src
 }
 `
