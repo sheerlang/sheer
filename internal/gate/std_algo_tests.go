@@ -98,6 +98,11 @@ var StdAlgoTestRegistry = map[string]StdAlgoTestSpec{
 		ExpectedOracleImport: "path",
 		OracleNote:           "Go path stdlib oracle cross-backend differential suite covering lexical Clean, Join, Dir, Base, Ext, stem, normalizeSlashes, splitSegments, and hasTraversal.",
 	},
+	"std.regex": {
+		TestFile:             "internal/codegen/m3b_regex_diff_test.go",
+		ExpectedOracleImport: "regexp",
+		OracleNote:           "Go regexp oracle cross-backend differential suite covering linear-time Unicode-scalar Thompson NFA compile, isMatch, isFullMatch, find, findAll, replaceAll, split, empty-match parity, ReDoS resistance, deep epsilon chains, and strict syntax/limit rejections.",
+	},
 	"std.text": {
 		TestFile:             "internal/codegen/m3a_text_conv_diff_test.go",
 		ExpectedOracleImport: "strings",

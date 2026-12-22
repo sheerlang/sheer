@@ -109,6 +109,11 @@ file = "std/random.sheer"
 verify_level = "l2_runtime_checked"
 rationale = "Root effect Random is backed by closed Host ABI v1 runtime bindings with runtime-checked postconditions."
 
+[modules."std.regex"]
+file = "std/regex.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Pure Sheer linear-time Unicode-scalar Thompson NFA / Pike VM regular expression engine with explicit-stack epsilon closure and overflow-safe state budgeting, verified via Z3 ContractsOnly plus Go regexp oracle differential tests."
+
 [modules."std.testing"]
 file = "std/testing.sheer"
 verify_level = "l2_proved"

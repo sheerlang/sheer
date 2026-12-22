@@ -1,0 +1,1922 @@
+@doc("""
+Pure Sheer linear-time Unicode-scalar regular expression engine (Thompson NFA / Pike VM).
+
+Guarantees O(n * m) matching time with zero catastrophic backtracking and iterative explicit-stack
+epsilon-closure execution. Operates on Unicode scalar values (never splitting multi-byte UTF-8
+sequences), while Match start/end fields report exact UTF-8 byte offsets on valid scalar boundaries.
+
+Supported syntax (RE2 / Go regexp compatible subset):
+- Literals, `.` (any Unicode scalar except `\\n`), `^` (start of input), `$` (end of input).
+- Concatenation, alternation `|`, grouping `(...)` and non-capturing `(?:...)`.
+- Greedy quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` (leftmost-first semantics).
+- Character classes `[abc]`, `[^abc]`, ranges `[a-z]`, shorthands `\\d`, `\\D`, `\\w`, `\\W`, `\\s`, `\\S`.
+- Escapes `\\n`, `\\r`, `\\t`, shorthand classes, and ASCII punctuation escapes as literals.
+- `replaceAll` performs literal replacement without `$1` capture expansion (matching Go `regexp.ReplaceAllLiteralString`).
+
+Limits and documented divergences from Go `regexp`:
+- `MAX_PATTERN_LEN = 4096`, `MAX_STATES = 4096`, `MAX_NESTING = 128`.
+- `MAX_REPEAT = 256` (Go `regexp` permits up to 1000).
+- No lazy quantifiers (`*?`, `+?`, `??`, `{m,n}?`) or consecutive/stacked quantifiers (`a**`, `a{2}{3}`).
+- No backreferences, lookarounds, inline flags `(?i)`, named groups `(?P<...>)`, POSIX classes `[[:...:]]`,
+  or unsupported letter/digit escapes (`\\b`, `\\B`, `\\A`, `\\z`, `\\x`, `\\p`, `\\P`, `\\Q`, `\\E`, `\\f`, `\\v`, `\\1`..`\\9`).
+""")
+module std.regex
+
+import std.encoding.utf8.{decodeScalarAt}
+
+@doc("Maximum permitted pattern byte length.")
+pub const MAX_PATTERN_LEN: Int32 = 4096
+
+@doc("Maximum permitted number of compiled Thompson NFA states.")
+pub const MAX_STATES: Int32 = 4096
+
+@doc("Maximum permitted repeat count in {n}, {n,}, or {n,m} quantifiers (diverges from Go regexp's 1000).")
+pub const MAX_REPEAT: Int32 = 256
+
+@doc("Maximum permitted parser and compiler nesting depth.")
+pub const MAX_NESTING: Int32 = 128
+
+const MAX_SCALAR: Int32 = 1114111
+
+const OP_MATCH: Int32 = 0
+
+const OP_LIT: Int32 = 1
+
+const OP_ANY: Int32 = 2
+
+const OP_CLASS: Int32 = 3
+
+const OP_SPLIT: Int32 = 4
+
+const OP_ASSERT_START: Int32 = 5
+
+const OP_ASSERT_END: Int32 = 6
+
+const AST_EMPTY: Int32 = 0
+
+const AST_LIT: Int32 = 1
+
+const AST_ANY: Int32 = 2
+
+const AST_CLASS: Int32 = 3
+
+const AST_ASSERT_START: Int32 = 4
+
+const AST_ASSERT_END: Int32 = 5
+
+const AST_CONCAT: Int32 = 6
+
+const AST_ALT: Int32 = 7
+
+const AST_QUEST: Int32 = 8
+
+const AST_STAR: Int32 = 9
+
+const AST_PLUS: Int32 = 10
+
+const AST_REPEAT: Int32 = 11
+
+struct Inst {
+    op: Int32,
+    arg: Int32,
+    out1: Int32,
+    out2: Int32,
+}
+
+struct ScalarRange {
+    lo: Int32,
+    hi: Int32,
+}
+
+struct CharClass {
+    negated: Bool,
+    ranges: List<ScalarRange>,
+}
+
+@doc("An opaque compiled linear-time Thompson NFA regular expression.")
+pub struct Regex {
+    states: List<Inst>,
+    classes: List<CharClass>,
+    start: Int32,
+    patternEmpty: Bool,
+}
+
+@doc("A match span in an input string with exact UTF-8 byte offsets on Unicode scalar boundaries.")
+pub struct Match {
+    pub start: Int32,
+    pub end: Int32,
+    pub text: String,
+}
+
+struct DecodedInput {
+    scalars: List<Int32>,
+    offsets: List<Int32>,
+}
+
+struct ScalarMatch {
+    startIdx: Int32,
+    endIdx: Int32,
+}
+
+struct AstNode {
+    kind: Int32,
+    a: Int32,
+    b: Int32,
+    c: Int32,
+    children: List<Int32>,
+}
+
+struct RepeatParse {
+    matched: Bool,
+    min: Int32,
+    max: Int32,
+    nextPos: Int32,
+    errMsg: String,
+}
+
+struct ClassAtom {
+    isShorthand: Bool,
+    scalar: Int32,
+    ranges: List<ScalarRange>,
+}
+
+struct Parser {
+    pat: List<Int32>,
+    pos: Int32,
+    nodes: List<AstNode>,
+    classes: List<CharClass>,
+}
+
+struct Compiler {
+    nodes: List<AstNode>,
+    nullable: List<Bool>,
+    states: List<Inst>,
+}
+
+struct SimRunner {
+    states: List<Inst>,
+    classes: List<CharClass>,
+    visited: List<Int32>,
+    stack: List<Int32>,
+    curStates: List<Int32>,
+    curStarts: List<Int32>,
+    nextStates: List<Int32>,
+    nextStarts: List<Int32>,
+    numScalars: Int32,
+    gen: Int32,
+}
+
+fn safeBytesWithCapacity(size: Int32) -> Bytes {
+    if size <= 0 {
+        return Bytes.new()
+    }
+    if size > 67108864 {
+        return Bytes.withCapacity(67108864)
+    }
+    return Bytes.withCapacity(size)
+}
+
+fn bytesToValidString(buf: Bytes) -> String {
+    match String.fromUtf8(buf) {
+        Ok(s) => {
+            return s
+        },
+        Err(_) => {
+            assert false
+            return ""
+        },
+    }
+}
+
+fn isAsciiDigit(cp: Int32) -> Bool {
+    return cp >= 48 && cp <= 57
+}
+
+fn isAsciiPunct(cp: Int32) -> Bool {
+    return (cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64) || (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126)
+}
+
+fn decodeInput(s: String) -> DecodedInput {
+    let raw = s.toBytes()
+    let n = raw.len()
+    let mut scalars: List<Int32> = List.new()
+    let mut offsets: List<Int32> = List.new()
+    let mut i: Int32 = 0
+    while i < n {
+        offsets.push(i)
+        match decodeScalarAt(data: raw, offset: i) {
+            Ok(sc) => {
+                scalars.push(sc.codepoint)
+                i += sc.byteLen
+            },
+            Err(_) => {
+                assert false
+                return DecodedInput { scalars: scalars, offsets: offsets }
+            },
+        }
+    }
+    offsets.push(n)
+    return DecodedInput { scalars: scalars, offsets: offsets }
+}
+
+fn shorthandRanges(esc: Int32) -> List<ScalarRange> {
+    if esc == 100 {
+        return [ScalarRange { lo: 48, hi: 57 }]
+    }
+    if esc == 68 {
+        return [ScalarRange { lo: 0, hi: 47 }, ScalarRange { lo: 58, hi: MAX_SCALAR }]
+    }
+    if esc == 119 {
+        return [
+            ScalarRange { lo: 48, hi: 57 },
+            ScalarRange { lo: 65, hi: 90 },
+            ScalarRange { lo: 95, hi: 95 },
+            ScalarRange { lo: 97, hi: 122 },
+        ]
+    }
+    if esc == 87 {
+        return [
+            ScalarRange { lo: 0, hi: 47 },
+            ScalarRange { lo: 58, hi: 64 },
+            ScalarRange { lo: 91, hi: 94 },
+            ScalarRange { lo: 96, hi: 96 },
+            ScalarRange { lo: 123, hi: MAX_SCALAR },
+        ]
+    }
+    if esc == 115 {
+        return [
+            ScalarRange { lo: 9, hi: 10 },
+            ScalarRange { lo: 12, hi: 13 },
+            ScalarRange { lo: 32, hi: 32 },
+        ]
+    }
+    return [
+        ScalarRange { lo: 0, hi: 8 },
+        ScalarRange { lo: 11, hi: 11 },
+        ScalarRange { lo: 14, hi: 31 },
+        ScalarRange { lo: 33, hi: MAX_SCALAR },
+    ]
+}
+
+fn isShorthandEsc(esc: Int32) -> Bool {
+    return esc == 100 || esc == 68 || esc == 119 || esc == 87 || esc == 115 || esc == 83
+}
+
+fn rangeLessOrEq(a: ScalarRange, b: ScalarRange) -> Bool {
+    if a.lo < b.lo {
+        return true
+    }
+    if a.lo > b.lo {
+        return false
+    }
+    return a.hi <= b.hi
+}
+
+fn sortAndMergeRanges(items: List<ScalarRange>) -> List<ScalarRange> {
+    let n = items.len()
+    if n <= 1 {
+        return items
+    }
+    let n64 = Int64.fromInt32(n)
+    let mut src = items
+    let mut width: Int64 = 1
+    while width < n64 {
+        let mut dst: List<ScalarRange> = List.new()
+        let mut left64: Int64 = 0
+        while left64 < n64 {
+            let mut mid64 = left64 + width
+            if mid64 > n64 {
+                mid64 = n64
+            }
+            let mut right64 = mid64 + width
+            if right64 > n64 {
+                right64 = n64
+            }
+            let mut i = Int32.truncFrom(left64)
+            let mid = Int32.truncFrom(mid64)
+            let right = Int32.truncFrom(right64)
+            let mut j = mid
+            while i < mid && j < right {
+                if rangeLessOrEq(a: src[i], b: src[j]) {
+                    dst.push(src[i])
+                    i += 1
+                } else {
+                    dst.push(src[j])
+                    j += 1
+                }
+            }
+            while i < mid {
+                dst.push(src[i])
+                i += 1
+            }
+            while j < right {
+                dst.push(src[j])
+                j += 1
+            }
+            left64 = right64
+        }
+        src = dst
+        width = width * 2
+    }
+    let mut merged: List<ScalarRange> = List.new()
+    let mut curLo = src[0].lo
+    let mut curHi = src[0].hi
+    let mut k: Int32 = 1
+    while k < n {
+        let r = src[k]
+        if r.lo <= curHi || (curHi < MAX_SCALAR && r.lo == curHi + 1) {
+            if r.hi > curHi {
+                curHi = r.hi
+            }
+        } else {
+            merged.push(ScalarRange { lo: curLo, hi: curHi })
+            curLo = r.lo
+            curHi = r.hi
+        }
+        k += 1
+    }
+    merged.push(ScalarRange { lo: curLo, hi: curHi })
+    return merged
+}
+
+fn matchCharClass(cc: CharClass, cp: Int32) -> Bool {
+    let ranges = cc.ranges
+    let mut lo: Int32 = 0
+    let mut hi = ranges.len()
+    let mut found = false
+    while lo < hi && !found {
+        let mid = lo + (hi - lo) / 2
+        let r = ranges[mid]
+        if cp < r.lo {
+            hi = mid
+        } else if cp > r.hi {
+            lo = mid + 1
+        } else {
+            found = true
+        }
+    }
+    if cc.negated {
+        return !found
+    }
+    return found
+}
+
+fn tryParseRepeat(pat: List<Int32>, startPos: Int32) -> RepeatParse {
+    let noMatch = RepeatParse {
+        matched: false,
+        min: 0,
+        max: 0,
+        nextPos: startPos,
+        errMsg: "",
+    }
+    let n = pat.len()
+    if startPos >= n || pat[startPos] != 123 {
+        return noMatch
+    }
+    let mut i = startPos + 1
+    if i >= n || !isAsciiDigit(pat[i]) {
+        return noMatch
+    }
+    let mut minVal: Int32 = 0
+    let mut overflow = false
+    while i < n && isAsciiDigit(pat[i]) {
+        let d = pat[i] - 48
+        if !overflow {
+            if minVal > MAX_REPEAT {
+                overflow = true
+            } else {
+                minVal = minVal * 10 + d
+                if minVal > MAX_REPEAT {
+                    overflow = true
+                }
+            }
+        }
+        i += 1
+    }
+    if i >= n {
+        return noMatch
+    }
+    if pat[i] == 125 {
+        let mut msg = ""
+        if overflow || minVal > MAX_REPEAT {
+            msg = "repeat count exceeds MAX_REPEAT"
+        }
+        return RepeatParse {
+            matched: true,
+            min: minVal,
+            max: minVal,
+            nextPos: i + 1,
+            errMsg: msg,
+        }
+    }
+    if pat[i] != 44 {
+        return noMatch
+    }
+    i += 1
+    if i >= n {
+        return noMatch
+    }
+    if pat[i] == 125 {
+        let mut msg = ""
+        if overflow || minVal > MAX_REPEAT {
+            msg = "repeat count exceeds MAX_REPEAT"
+        }
+        return RepeatParse {
+            matched: true,
+            min: minVal,
+            max: -1,
+            nextPos: i + 1,
+            errMsg: msg,
+        }
+    }
+    if !isAsciiDigit(pat[i]) {
+        return noMatch
+    }
+    let mut maxVal: Int32 = 0
+    while i < n && isAsciiDigit(pat[i]) {
+        let d = pat[i] - 48
+        if !overflow {
+            if maxVal > MAX_REPEAT {
+                overflow = true
+            } else {
+                maxVal = maxVal * 10 + d
+                if maxVal > MAX_REPEAT {
+                    overflow = true
+                }
+            }
+        }
+        i += 1
+    }
+    if i >= n || pat[i] != 125 {
+        return noMatch
+    }
+    let mut msg = ""
+    if overflow || minVal > MAX_REPEAT || maxVal > MAX_REPEAT {
+        msg = "repeat count exceeds MAX_REPEAT"
+    } else if minVal > maxVal {
+        msg = "invalid repeat range: min > max"
+    }
+    return RepeatParse {
+        matched: true,
+        min: minVal,
+        max: maxVal,
+        nextPos: i + 1,
+        errMsg: msg,
+    }
+}
+
+fn addNode(mut self: Parser, node: AstNode) -> Int32 {
+    let idx = self.nodes.len()
+    self.nodes.push(node)
+    return idx
+}
+
+fn addClass(mut self: Parser, cc: CharClass) -> Int32 {
+    let idx = self.classes.len()
+    self.classes.push(cc)
+    return idx
+}
+
+fn parseClassEscape(mut self: Parser) -> Result<ClassAtom, String> {
+    self.pos += 1
+    if self.pos >= self.pat.len() {
+        return Err("trailing backslash in character class")
+    }
+    let esc = self.pat[self.pos]
+    self.pos += 1
+    if esc == 110 {
+        return Ok(ClassAtom { isShorthand: false, scalar: 10, ranges: List.new() })
+    }
+    if esc == 114 {
+        return Ok(ClassAtom { isShorthand: false, scalar: 13, ranges: List.new() })
+    }
+    if esc == 116 {
+        return Ok(ClassAtom { isShorthand: false, scalar: 9, ranges: List.new() })
+    }
+    if isShorthandEsc(esc) {
+        return Ok(ClassAtom { isShorthand: true, scalar: 0, ranges: shorthandRanges(esc) })
+    }
+    if isAsciiPunct(esc) {
+        return Ok(ClassAtom { isShorthand: false, scalar: esc, ranges: List.new() })
+    }
+    return Err("unsupported escape sequence in character class")
+}
+
+fn parseClassItem(mut self: Parser) -> Result<ClassAtom, String> {
+    let ch = self.pat[self.pos]
+    if ch == 92 {
+        return self.parseClassEscape()
+    }
+    self.pos += 1
+    return Ok(ClassAtom { isShorthand: false, scalar: ch, ranges: List.new() })
+}
+
+fn parseCharClass(mut self: Parser) -> Result<Int32, String> {
+    self.pos += 1
+    let n = self.pat.len()
+    if self.pos >= n {
+        return Err("unclosed character class '['")
+    }
+    let mut negated = false
+    if self.pat[self.pos] == 94 {
+        negated = true
+        self.pos += 1
+    }
+    if self.pos >= n {
+        return Err("unclosed character class '['")
+    }
+    let mut ranges: List<ScalarRange> = List.new()
+    let mut first = true
+    let mut closed = false
+    while self.pos < n && !closed {
+        let ch = self.pat[self.pos]
+        if !first && ch == 93 {
+            self.pos += 1
+            closed = true
+        } else {
+            if ch == 91 && self.pos + 1 < n && self.pat[self.pos + 1] == 58 {
+                return Err("POSIX character classes [[:...:]] are not supported")
+            }
+            match self.parseClassItem() {
+                Err(e) => {
+                    return Err(e)
+                },
+                Ok(left) => {
+                    if self.pos < n && self.pat[self.pos] == 45 && self.pos + 1 < n && self.pat[self.pos + 1] != 93 {
+                        if left.isShorthand {
+                            return Err("cannot use shorthand class as character range start")
+                        }
+                        self.pos += 1
+                        if self.pat[self.pos] == 91 && self.pos + 1 < n && self.pat[self.pos + 1] == 58 {
+                            return Err("POSIX character classes [[:...:]] are not supported")
+                        }
+                        match self.parseClassItem() {
+                            Err(e) => {
+                                return Err(e)
+                            },
+                            Ok(right) => {
+                                if right.isShorthand {
+                                    return Err("cannot use shorthand class as character range end")
+                                }
+                                if left.scalar > right.scalar {
+                                    return Err("invalid character class range: start > end")
+                                }
+                                ranges.push(ScalarRange { lo: left.scalar, hi: right.scalar })
+                            },
+                        }
+                    } else if left.isShorthand {
+                        let mut k: Int32 = 0
+                        while k < left.ranges.len() {
+                            ranges.push(left.ranges[k])
+                            k += 1
+                        }
+                    } else {
+                        ranges.push(ScalarRange { lo: left.scalar, hi: left.scalar })
+                    }
+                },
+            }
+            first = false
+        }
+    }
+    if !closed {
+        return Err("unclosed character class '['")
+    }
+    let cid = self.addClass(CharClass { negated: negated, ranges: sortAndMergeRanges(ranges) })
+    return Ok(
+        self.addNode(
+            AstNode {
+                kind: AST_CLASS,
+                a: cid,
+                b: 0,
+                c: 0,
+                children: List.new(),
+            },
+        ),
+    )
+}
+
+fn parseEscapeAtom(mut self: Parser) -> Result<Int32, String> {
+    self.pos += 1
+    if self.pos >= self.pat.len() {
+        return Err("trailing backslash in regex")
+    }
+    let esc = self.pat[self.pos]
+    self.pos += 1
+    if esc == 110 {
+        return Ok(
+            self.addNode(
+                AstNode {
+                    kind: AST_LIT,
+                    a: 10,
+                    b: 0,
+                    c: 0,
+                    children: List.new(),
+                },
+            ),
+        )
+    }
+    if esc == 114 {
+        return Ok(
+            self.addNode(
+                AstNode {
+                    kind: AST_LIT,
+                    a: 13,
+                    b: 0,
+                    c: 0,
+                    children: List.new(),
+                },
+            ),
+        )
+    }
+    if esc == 116 {
+        return Ok(
+            self.addNode(
+                AstNode {
+                    kind: AST_LIT,
+                    a: 9,
+                    b: 0,
+                    c: 0,
+                    children: List.new(),
+                },
+            ),
+        )
+    }
+    if isShorthandEsc(esc) {
+        let cid = self.addClass(CharClass { negated: false, ranges: shorthandRanges(esc) })
+        return Ok(
+            self.addNode(
+                AstNode {
+                    kind: AST_CLASS,
+                    a: cid,
+                    b: 0,
+                    c: 0,
+                    children: List.new(),
+                },
+            ),
+        )
+    }
+    if isAsciiPunct(esc) {
+        return Ok(
+            self.addNode(
+                AstNode {
+                    kind: AST_LIT,
+                    a: esc,
+                    b: 0,
+                    c: 0,
+                    children: List.new(),
+                },
+            ),
+        )
+    }
+    return Err("unsupported escape sequence in regex")
+}
+
+fn parseAtom(mut self: Parser, depth: Int32) -> Result<Int32, String> {
+    let ch = self.pat[self.pos]
+    if ch == 42 || ch == 43 || ch == 63 {
+        return Err("unexpected quantifier without preceding atom")
+    }
+    if ch == 123 {
+        let rp = tryParseRepeat(pat: self.pat, startPos: self.pos)
+        if rp.matched {
+            return Err("unexpected repeat quantifier without preceding atom")
+        }
+        self.pos += 1
+        return Ok(
+            self.addNode(
+                AstNode {
+                    kind: AST_LIT,
+                    a: 123,
+                    b: 0,
+                    c: 0,
+                    children: List.new(),
+                },
+            ),
+        )
+    }
+    if ch == 40 {
+        if depth + 1 > MAX_NESTING {
+            return Err("regex exceeds maximum nesting depth")
+        }
+        self.pos += 1
+        if self.pos < self.pat.len() && self.pat[self.pos] == 63 {
+            if self.pos + 1 < self.pat.len() && self.pat[self.pos + 1] == 58 {
+                self.pos += 2
+            } else {
+                return Err("unsupported group extension '(?...'")
+            }
+        }
+        match self.parseAlt(depth + 1) {
+            Err(e) => {
+                return Err(e)
+            },
+            Ok(inner) => {
+                if self.pos >= self.pat.len() || self.pat[self.pos] != 41 {
+                    return Err("unclosed group '('")
+                }
+                self.pos += 1
+                return Ok(inner)
+            },
+        }
+    }
+    if ch == 46 {
+        self.pos += 1
+        return Ok(
+            self.addNode(
+                AstNode {
+                    kind: AST_ANY,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    children: List.new(),
+                },
+            ),
+        )
+    }
+    if ch == 94 {
+        self.pos += 1
+        return Ok(
+            self.addNode(
+                AstNode {
+                    kind: AST_ASSERT_START,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    children: List.new(),
+                },
+            ),
+        )
+    }
+    if ch == 36 {
+        self.pos += 1
+        return Ok(
+            self.addNode(
+                AstNode {
+                    kind: AST_ASSERT_END,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    children: List.new(),
+                },
+            ),
+        )
+    }
+    if ch == 91 {
+        return self.parseCharClass()
+    }
+    if ch == 92 {
+        return self.parseEscapeAtom()
+    }
+    self.pos += 1
+    return Ok(
+        self.addNode(
+            AstNode {
+                kind: AST_LIT,
+                a: ch,
+                b: 0,
+                c: 0,
+                children: List.new(),
+            },
+        ),
+    )
+}
+
+fn parseConcat(mut self: Parser, depth: Int32) -> Result<Int32, String> {
+    let mut items: List<Int32> = List.new()
+    let n = self.pat.len()
+    let mut done = false
+    while self.pos < n && !done {
+        let ch = self.pat[self.pos]
+        if ch == 124 || ch == 41 {
+            done = true
+        } else {
+            match self.parseAtom(depth) {
+                Err(e) => {
+                    return Err(e)
+                },
+                Ok(atom) => {
+                    let mut node = atom
+                    let mut hasQuant = false
+                    if self.pos < n {
+                        let q = self.pat[self.pos]
+                        if q == 42 {
+                            self.pos += 1
+                            node = self.addNode(
+                                AstNode {
+                                    kind: AST_STAR,
+                                    a: atom,
+                                    b: 0,
+                                    c: 0,
+                                    children: List.new(),
+                                },
+                            )
+                            hasQuant = true
+                        } else if q == 43 {
+                            self.pos += 1
+                            node = self.addNode(
+                                AstNode {
+                                    kind: AST_PLUS,
+                                    a: atom,
+                                    b: 0,
+                                    c: 0,
+                                    children: List.new(),
+                                },
+                            )
+                            hasQuant = true
+                        } else if q == 63 {
+                            self.pos += 1
+                            node = self.addNode(
+                                AstNode {
+                                    kind: AST_QUEST,
+                                    a: atom,
+                                    b: 0,
+                                    c: 0,
+                                    children: List.new(),
+                                },
+                            )
+                            hasQuant = true
+                        } else if q == 123 {
+                            let rp = tryParseRepeat(pat: self.pat, startPos: self.pos)
+                            if rp.matched {
+                                if rp.errMsg.len() > 0 {
+                                    return Err(rp.errMsg)
+                                }
+                                self.pos = rp.nextPos
+                                node = self.addNode(
+                                    AstNode {
+                                        kind: AST_REPEAT,
+                                        a: atom,
+                                        b: rp.min,
+                                        c: rp.max,
+                                        children: List.new(),
+                                    },
+                                )
+                                hasQuant = true
+                            }
+                        }
+                    }
+                    if hasQuant && self.pos < n {
+                        let after = self.pat[self.pos]
+                        if after == 42 || after == 43 || after == 63 {
+                            return Err("consecutive or lazy quantifiers are not supported")
+                        }
+                        if after == 123 {
+                            let rp2 = tryParseRepeat(pat: self.pat, startPos: self.pos)
+                            if rp2.matched {
+                                return Err("consecutive quantifiers are not supported")
+                            }
+                        }
+                    }
+                    items.push(node)
+                },
+            }
+        }
+    }
+    if items.len() == 0 {
+        return Ok(
+            self.addNode(
+                AstNode {
+                    kind: AST_EMPTY,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    children: List.new(),
+                },
+            ),
+        )
+    }
+    if items.len() == 1 {
+        return Ok(items[0])
+    }
+    return Ok(
+        self.addNode(
+            AstNode {
+                kind: AST_CONCAT,
+                a: 0,
+                b: 0,
+                c: 0,
+                children: items,
+            },
+        ),
+    )
+}
+
+fn parseAlt(mut self: Parser, depth: Int32) -> Result<Int32, String> {
+    if depth > MAX_NESTING {
+        return Err("regex exceeds maximum nesting depth")
+    }
+    match self.parseConcat(depth) {
+        Err(e) => {
+            return Err(e)
+        },
+        Ok(first) => {
+            if self.pos >= self.pat.len() || self.pat[self.pos] != 124 {
+                return Ok(first)
+            }
+            let mut branches: List<Int32> = List.new()
+            branches.push(first)
+            while self.pos < self.pat.len() && self.pat[self.pos] == 124 {
+                self.pos += 1
+                match self.parseConcat(depth) {
+                    Err(e) => {
+                        return Err(e)
+                    },
+                    Ok(br) => {
+                        branches.push(br)
+                    },
+                }
+            }
+            return Ok(
+                self.addNode(
+                    AstNode {
+                        kind: AST_ALT,
+                        a: 0,
+                        b: 0,
+                        c: 0,
+                        children: branches,
+                    },
+                ),
+            )
+        },
+    }
+}
+
+fn safeAddStates(a: Int32, b: Int32) -> Result<Int32, String> {
+    if b > MAX_STATES - a {
+        return Err("regex exceeds maximum NFA state limit")
+    }
+    return Ok(a + b)
+}
+
+fn safeMulStates(count: Int32, factor: Int32) -> Result<Int32, String> {
+    if count == 0 || factor == 0 {
+        return Ok(0)
+    }
+    if count > MAX_STATES / factor {
+        return Err("regex exceeds maximum NFA state limit")
+    }
+    return Ok(count * factor)
+}
+
+fn computeNullable(nodes: List<AstNode>) -> List<Bool> {
+    let n = nodes.len()
+    let mut nullable: List<Bool> = List.new()
+    let mut i: Int32 = 0
+    while i < n {
+        let nd = nodes[i]
+        let mut isNull = false
+        if nd.kind == AST_EMPTY || nd.kind == AST_ASSERT_START || nd.kind == AST_ASSERT_END || nd.kind == AST_QUEST || nd.kind == AST_STAR {
+            isNull = true
+        } else if nd.kind == AST_PLUS {
+            isNull = nullable[nd.a]
+        } else if nd.kind == AST_REPEAT {
+            isNull = nd.b == 0 || nullable[nd.a]
+        } else if nd.kind == AST_CONCAT {
+            isNull = true
+            let mut j: Int32 = 0
+            while j < nd.children.len() && isNull {
+                if !nullable[nd.children[j]] {
+                    isNull = false
+                }
+                j += 1
+            }
+        } else if nd.kind == AST_ALT {
+            let mut j: Int32 = 0
+            while j < nd.children.len() && !isNull {
+                if nullable[nd.children[j]] {
+                    isNull = true
+                }
+                j += 1
+            }
+        }
+        nullable.push(isNull)
+        i += 1
+    }
+    return nullable
+}
+
+fn countAstStates(nodes: List<AstNode>, nullable: List<Bool>, nodeIdx: Int32, depth: Int32) -> Result<Int32, String> {
+    if depth > MAX_NESTING {
+        return Err("regex exceeds maximum nesting depth")
+    }
+    let nd = nodes[nodeIdx]
+    if nd.kind == AST_EMPTY {
+        return Ok(0)
+    }
+    if nd.kind == AST_LIT || nd.kind == AST_ANY || nd.kind == AST_CLASS || nd.kind == AST_ASSERT_START || nd.kind == AST_ASSERT_END {
+        return Ok(1)
+    }
+    if nd.kind == AST_CONCAT {
+        let mut total: Int32 = 0
+        let mut i: Int32 = 0
+        while i < nd.children.len() {
+            match countAstStates(
+                nodes: nodes,
+                nullable: nullable,
+                nodeIdx: nd.children[i],
+                depth: depth + 1,
+            ) {
+                Err(e) => {
+                    return Err(e)
+                },
+                Ok(c) => {
+                    match safeAddStates(a: total, b: c) {
+                        Err(e) => {
+                            return Err(e)
+                        },
+                        Ok(sum) => {
+                            total = sum
+                        },
+                    }
+                },
+            }
+            i += 1
+        }
+        return Ok(total)
+    }
+    if nd.kind == AST_ALT {
+        let mut total: Int32 = nd.children.len() - 1
+        if total > MAX_STATES {
+            return Err("regex exceeds maximum NFA state limit")
+        }
+        let mut i: Int32 = 0
+        while i < nd.children.len() {
+            match countAstStates(
+                nodes: nodes,
+                nullable: nullable,
+                nodeIdx: nd.children[i],
+                depth: depth + 1,
+            ) {
+                Err(e) => {
+                    return Err(e)
+                },
+                Ok(c) => {
+                    match safeAddStates(a: total, b: c) {
+                        Err(e) => {
+                            return Err(e)
+                        },
+                        Ok(sum) => {
+                            total = sum
+                        },
+                    }
+                },
+            }
+            i += 1
+        }
+        return Ok(total)
+    }
+    if nd.kind == AST_QUEST || nd.kind == AST_PLUS {
+        match countAstStates(
+            nodes: nodes,
+            nullable: nullable,
+            nodeIdx: nd.a,
+            depth: depth + 1,
+        ) {
+            Err(e) => {
+                return Err(e)
+            },
+            Ok(c) => {
+                return safeAddStates(a: c, b: 1)
+            },
+        }
+    }
+    if nd.kind == AST_STAR {
+        match countAstStates(
+            nodes: nodes,
+            nullable: nullable,
+            nodeIdx: nd.a,
+            depth: depth + 1,
+        ) {
+            Err(e) => {
+                return Err(e)
+            },
+            Ok(c) => {
+                let mut extra: Int32 = 1
+                if nullable[nd.a] {
+                    extra = 2
+                }
+                return safeAddStates(a: c, b: extra)
+            },
+        }
+    }
+    match countAstStates(
+        nodes: nodes,
+        nullable: nullable,
+        nodeIdx: nd.a,
+        depth: depth + 1,
+    ) {
+        Err(e) => {
+            return Err(e)
+        },
+        Ok(childCount) => {
+            let minR = nd.b
+            let maxR = nd.c
+            if maxR < 0 {
+                if minR == 0 {
+                    let mut extra: Int32 = 1
+                    if nullable[nd.a] {
+                        extra = 2
+                    }
+                    return safeAddStates(a: childCount, b: extra)
+                }
+                match safeMulStates(count: childCount, factor: minR) {
+                    Err(e) => {
+                        return Err(e)
+                    },
+                    Ok(prod) => {
+                        return safeAddStates(a: prod, b: 1)
+                    },
+                }
+            }
+            match safeMulStates(count: childCount, factor: maxR) {
+                Err(e) => {
+                    return Err(e)
+                },
+                Ok(prod) => {
+                    return safeAddStates(a: prod, b: maxR - minR)
+                },
+            }
+        },
+    }
+}
+
+fn emit(mut self: Compiler, inst: Inst) -> Int32 {
+    let idx = self.states.len()
+    self.states.push(inst)
+    return idx
+}
+
+fn compileNode(mut self: Compiler, nodeIdx: Int32, nextState: Int32, depth: Int32) -> Result<Int32, String> {
+    if depth > MAX_NESTING {
+        return Err("regex exceeds maximum nesting depth")
+    }
+    let nd = self.nodes[nodeIdx]
+    if nd.kind == AST_EMPTY {
+        return Ok(nextState)
+    }
+    if nd.kind == AST_LIT {
+        return Ok(
+            self.emit(
+                Inst {
+                    op: OP_LIT,
+                    arg: nd.a,
+                    out1: nextState,
+                    out2: -1,
+                },
+            ),
+        )
+    }
+    if nd.kind == AST_ANY {
+        return Ok(
+            self.emit(
+                Inst {
+                    op: OP_ANY,
+                    arg: 0,
+                    out1: nextState,
+                    out2: -1,
+                },
+            ),
+        )
+    }
+    if nd.kind == AST_CLASS {
+        return Ok(
+            self.emit(
+                Inst {
+                    op: OP_CLASS,
+                    arg: nd.a,
+                    out1: nextState,
+                    out2: -1,
+                },
+            ),
+        )
+    }
+    if nd.kind == AST_ASSERT_START {
+        return Ok(
+            self.emit(
+                Inst {
+                    op: OP_ASSERT_START,
+                    arg: 0,
+                    out1: nextState,
+                    out2: -1,
+                },
+            ),
+        )
+    }
+    if nd.kind == AST_ASSERT_END {
+        return Ok(
+            self.emit(
+                Inst {
+                    op: OP_ASSERT_END,
+                    arg: 0,
+                    out1: nextState,
+                    out2: -1,
+                },
+            ),
+        )
+    }
+    if nd.kind == AST_CONCAT {
+        let mut cur = nextState
+        let mut i = nd.children.len() - 1
+        while i >= 0 {
+            match self.compileNode(nodeIdx: nd.children[i], nextState: cur, depth: depth + 1) {
+                Err(e) => {
+                    return Err(e)
+                },
+                Ok(entry) => {
+                    cur = entry
+                },
+            }
+            i -= 1
+        }
+        return Ok(cur)
+    }
+    if nd.kind == AST_ALT {
+        let k = nd.children.len()
+        match self.compileNode(nodeIdx: nd.children[k - 1], nextState: nextState, depth: depth + 1) {
+            Err(e) => {
+                return Err(e)
+            },
+            Ok(lastEntry) => {
+                let mut cur = lastEntry
+                let mut i = k - 2
+                while i >= 0 {
+                    match self.compileNode(
+                        nodeIdx: nd.children[i],
+                        nextState: nextState,
+                        depth: depth + 1,
+                    ) {
+                        Err(e) => {
+                            return Err(e)
+                        },
+                        Ok(leftEntry) => {
+                            cur = self.emit(
+                                Inst {
+                                    op: OP_SPLIT,
+                                    arg: 0,
+                                    out1: leftEntry,
+                                    out2: cur,
+                                },
+                            )
+                        },
+                    }
+                    i -= 1
+                }
+                return Ok(cur)
+            },
+        }
+    }
+    if nd.kind == AST_QUEST {
+        match self.compileNode(nodeIdx: nd.a, nextState: nextState, depth: depth + 1) {
+            Err(e) => {
+                return Err(e)
+            },
+            Ok(body) => {
+                return Ok(
+                    self.emit(
+                        Inst {
+                            op: OP_SPLIT,
+                            arg: 0,
+                            out1: body,
+                            out2: nextState,
+                        },
+                    ),
+                )
+            },
+        }
+    }
+    if nd.kind == AST_STAR {
+        let splitIdx = self.emit(
+            Inst {
+                op: OP_SPLIT,
+                arg: 0,
+                out1: -1,
+                out2: nextState,
+            },
+        )
+        match self.compileNode(nodeIdx: nd.a, nextState: splitIdx, depth: depth + 1) {
+            Err(e) => {
+                return Err(e)
+            },
+            Ok(body) => {
+                self.states[splitIdx] = Inst {
+                    op: OP_SPLIT,
+                    arg: 0,
+                    out1: body,
+                    out2: nextState,
+                }
+                if self.nullable[nd.a] {
+                    return Ok(
+                        self.emit(
+                            Inst {
+                                op: OP_SPLIT,
+                                arg: 0,
+                                out1: body,
+                                out2: nextState,
+                            },
+                        ),
+                    )
+                }
+                return Ok(splitIdx)
+            },
+        }
+    }
+    if nd.kind == AST_PLUS {
+        let splitIdx = self.emit(
+            Inst {
+                op: OP_SPLIT,
+                arg: 0,
+                out1: -1,
+                out2: nextState,
+            },
+        )
+        match self.compileNode(nodeIdx: nd.a, nextState: splitIdx, depth: depth + 1) {
+            Err(e) => {
+                return Err(e)
+            },
+            Ok(body) => {
+                self.states[splitIdx] = Inst {
+                    op: OP_SPLIT,
+                    arg: 0,
+                    out1: body,
+                    out2: nextState,
+                }
+                return Ok(body)
+            },
+        }
+    }
+    let minR = nd.b
+    let maxR = nd.c
+    if maxR < 0 {
+        if minR == 0 {
+            let splitIdx = self.emit(
+                Inst {
+                    op: OP_SPLIT,
+                    arg: 0,
+                    out1: -1,
+                    out2: nextState,
+                },
+            )
+            match self.compileNode(nodeIdx: nd.a, nextState: splitIdx, depth: depth + 1) {
+                Err(e) => {
+                    return Err(e)
+                },
+                Ok(body) => {
+                    self.states[splitIdx] = Inst {
+                        op: OP_SPLIT,
+                        arg: 0,
+                        out1: body,
+                        out2: nextState,
+                    }
+                    if self.nullable[nd.a] {
+                        return Ok(
+                            self.emit(
+                                Inst {
+                                    op: OP_SPLIT,
+                                    arg: 0,
+                                    out1: body,
+                                    out2: nextState,
+                                },
+                            ),
+                        )
+                    }
+                    return Ok(splitIdx)
+                },
+            }
+        }
+        let splitIdx = self.emit(
+            Inst {
+                op: OP_SPLIT,
+                arg: 0,
+                out1: -1,
+                out2: nextState,
+            },
+        )
+        match self.compileNode(nodeIdx: nd.a, nextState: splitIdx, depth: depth + 1) {
+            Err(e) => {
+                return Err(e)
+            },
+            Ok(body) => {
+                self.states[splitIdx] = Inst {
+                    op: OP_SPLIT,
+                    arg: 0,
+                    out1: body,
+                    out2: nextState,
+                }
+                let mut cur = body
+                let mut r: Int32 = 1
+                while r < minR {
+                    match self.compileNode(nodeIdx: nd.a, nextState: cur, depth: depth + 1) {
+                        Err(e) => {
+                            return Err(e)
+                        },
+                        Ok(entry) => {
+                            cur = entry
+                        },
+                    }
+                    r += 1
+                }
+                return Ok(cur)
+            },
+        }
+    }
+    let mut cur = nextState
+    let mut opt: Int32 = 0
+    while opt < maxR - minR {
+        match self.compileNode(nodeIdx: nd.a, nextState: cur, depth: depth + 1) {
+            Err(e) => {
+                return Err(e)
+            },
+            Ok(body) => {
+                cur = self.emit(
+                    Inst {
+                        op: OP_SPLIT,
+                        arg: 0,
+                        out1: body,
+                        out2: nextState,
+                    },
+                )
+            },
+        }
+        opt += 1
+    }
+    let mut req: Int32 = 0
+    while req < minR {
+        match self.compileNode(nodeIdx: nd.a, nextState: cur, depth: depth + 1) {
+            Err(e) => {
+                return Err(e)
+            },
+            Ok(entry) => {
+                cur = entry
+            },
+        }
+        req += 1
+    }
+    return Ok(cur)
+}
+
+fn instMatchesScalar(inst: Inst, classes: List<CharClass>, cp: Int32) -> Bool {
+    if inst.op == OP_LIT {
+        return cp == inst.arg
+    }
+    if inst.op == OP_ANY {
+        return cp != 10
+    }
+    if inst.op == OP_CLASS {
+        return matchCharClass(cc: classes[inst.arg], cp: cp)
+    }
+    return false
+}
+
+fn newVisited(n: Int32) -> List<Int32> {
+    let mut v: List<Int32> = List.new()
+    let mut i: Int32 = 0
+    while i < n {
+        v.push(0)
+        i += 1
+    }
+    return v
+}
+
+fn newSimRunner(re: Regex, numScalars: Int32) -> SimRunner {
+    return SimRunner {
+        states: re.states,
+        classes: re.classes,
+        visited: newVisited(re.states.len()),
+        stack: List.new(),
+        curStates: List.new(),
+        curStarts: List.new(),
+        nextStates: List.new(),
+        nextStarts: List.new(),
+        numScalars: numScalars,
+        gen: 0,
+    }
+}
+
+fn addToCur(mut self: SimRunner, pc: Int32, startIdx: Int32, evalPos: Int32, gen: Int32) -> Unit {
+    self.stack.clear()
+    self.stack.push(pc)
+    let numStates = self.states.len()
+    while !self.stack.isEmpty() {
+        match self.stack.pop() {
+            None => {},
+            Some(s) => {
+                if s >= 0 && s < numStates && self.visited[s] != gen {
+                    self.visited[s] = gen
+                    let inst = self.states[s]
+                    if inst.op == OP_SPLIT {
+                        self.stack.push(inst.out2)
+                        self.stack.push(inst.out1)
+                    } else if inst.op == OP_ASSERT_START {
+                        if evalPos == 0 {
+                            self.stack.push(inst.out1)
+                        }
+                    } else if inst.op == OP_ASSERT_END {
+                        if evalPos == self.numScalars {
+                            self.stack.push(inst.out1)
+                        }
+                    } else {
+                        self.curStates.push(s)
+                        self.curStarts.push(startIdx)
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn addToNext(mut self: SimRunner, pc: Int32, startIdx: Int32, evalPos: Int32, gen: Int32) -> Unit {
+    self.stack.clear()
+    self.stack.push(pc)
+    let numStates = self.states.len()
+    while !self.stack.isEmpty() {
+        match self.stack.pop() {
+            None => {},
+            Some(s) => {
+                if s >= 0 && s < numStates && self.visited[s] != gen {
+                    self.visited[s] = gen
+                    let inst = self.states[s]
+                    if inst.op == OP_SPLIT {
+                        self.stack.push(inst.out2)
+                        self.stack.push(inst.out1)
+                    } else if inst.op == OP_ASSERT_START {
+                        if evalPos == 0 {
+                            self.stack.push(inst.out1)
+                        }
+                    } else if inst.op == OP_ASSERT_END {
+                        if evalPos == self.numScalars {
+                            self.stack.push(inst.out1)
+                        }
+                    } else {
+                        self.nextStates.push(s)
+                        self.nextStarts.push(startIdx)
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn nextGen(mut self: SimRunner) -> Int32 {
+    if self.gen >= 2000000000 {
+        self.visited = newVisited(self.states.len())
+        self.gen = 0
+    }
+    self.gen += 1
+    return self.gen
+}
+
+fn findFrom(mut self: SimRunner, startState: Int32, scalars: List<Int32>, startPos: Int32, stopOnFirst: Bool) -> Option<ScalarMatch> {
+    let numScalars = scalars.len()
+    if startPos < 0 || startPos > numScalars {
+        return None
+    }
+    self.curStates.clear()
+    self.curStarts.clear()
+    self.nextStates.clear()
+    self.nextStarts.clear()
+    let mut matched = false
+    let mut bestStart: Int32 = -1
+    let mut bestEnd: Int32 = -1
+    let mut curGen = self.nextGen()
+    let mut pos = startPos
+    let mut done = false
+    while pos <= numScalars && !done {
+        if !matched {
+            self.addToCur(
+                pc: startState,
+                startIdx: pos,
+                evalPos: pos,
+                gen: curGen,
+            )
+        }
+        let nxtGen = self.nextGen()
+        self.nextStates.clear()
+        self.nextStarts.clear()
+        let curLen = self.curStates.len()
+        let mut t: Int32 = 0
+        let mut stepCutoff = false
+        while t < curLen && !stepCutoff {
+            let s = self.curStates[t]
+            let stIdx = self.curStarts[t]
+            let inst = self.states[s]
+            if inst.op == OP_MATCH {
+                bestStart = stIdx
+                bestEnd = pos
+                matched = true
+                stepCutoff = true
+            } else if pos < numScalars {
+                if instMatchesScalar(inst: inst, classes: self.classes, cp: scalars[pos]) {
+                    self.addToNext(
+                        pc: inst.out1,
+                        startIdx: stIdx,
+                        evalPos: pos + 1,
+                        gen: nxtGen,
+                    )
+                }
+            }
+            t += 1
+        }
+        if stopOnFirst && matched {
+            done = true
+        } else if pos == numScalars {
+            done = true
+        } else {
+            self.curStates = self.nextStates
+            self.curStarts = self.nextStarts
+            self.nextStates = List.new()
+            self.nextStarts = List.new()
+            curGen = nxtGen
+            if self.curStates.isEmpty() && matched {
+                done = true
+            } else {
+                pos += 1
+            }
+        }
+    }
+    if matched {
+        return Some(ScalarMatch { startIdx: bestStart, endIdx: bestEnd })
+    }
+    return None
+}
+
+@doc("Compiles a regular expression pattern into a linear-time Unicode-scalar Thompson NFA.")
+pub fn compile(pattern: String) -> Result<Regex, String> {
+    if pattern.len() > MAX_PATTERN_LEN {
+        return Err("regex pattern exceeds MAX_PATTERN_LEN")
+    }
+    let dec = decodeInput(pattern)
+    let mut parser = Parser {
+        pat: dec.scalars,
+        pos: 0,
+        nodes: List.new(),
+        classes: List.new(),
+    }
+    match parser.parseAlt(0) {
+        Err(e) => {
+            return Err(e)
+        },
+        Ok(root) => {
+            if parser.pos < parser.pat.len() {
+                return Err("unexpected ')' in regex")
+            }
+            let nullable = computeNullable(parser.nodes)
+            match countAstStates(
+                nodes: parser.nodes,
+                nullable: nullable,
+                nodeIdx: root,
+                depth: 0,
+            ) {
+                Err(e) => {
+                    return Err(e)
+                },
+                Ok(astStates) => {
+                    if astStates > MAX_STATES - 1 {
+                        return Err("regex exceeds maximum NFA state limit")
+                    }
+                    let mut comp = Compiler {
+                        nodes: parser.nodes,
+                        nullable: nullable,
+                        states: List.new(),
+                    }
+                    let matchState = comp.emit(
+                        Inst {
+                            op: OP_MATCH,
+                            arg: 0,
+                            out1: -1,
+                            out2: -1,
+                        },
+                    )
+                    match comp.compileNode(nodeIdx: root, nextState: matchState, depth: 0) {
+                        Err(e) => {
+                            return Err(e)
+                        },
+                        Ok(startState) => {
+                            return Ok(
+                                Regex {
+                                    states: comp.states,
+                                    classes: parser.classes,
+                                    start: startState,
+                                    patternEmpty: pattern.len() == 0,
+                                },
+                            )
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+@doc("Reports whether re matches any substring of input.")
+pub fn isMatch(re: Regex, input: String) -> Bool {
+    let dec = decodeInput(input)
+    let mut sim = newSimRunner(re: re, numScalars: dec.scalars.len())
+    match sim.findFrom(
+        startState: re.start,
+        scalars: dec.scalars,
+        startPos: 0,
+        stopOnFirst: true,
+    ) {
+        Some(_) => {
+            return true
+        },
+        None => {
+            return false
+        },
+    }
+}
+
+@doc("Reports whether re matches the entire input string from start to end (anchored full match).")
+pub fn isFullMatch(re: Regex, input: String) -> Bool {
+    let dec = decodeInput(input)
+    let numScalars = dec.scalars.len()
+    let mut sim = newSimRunner(re: re, numScalars: numScalars)
+    let startGen = sim.nextGen()
+    sim.addToCur(
+        pc: re.start,
+        startIdx: 0,
+        evalPos: 0,
+        gen: startGen,
+    )
+    let mut pos: Int32 = 0
+    while pos < numScalars {
+        if sim.curStates.isEmpty() {
+            return false
+        }
+        let nxtGen = sim.nextGen()
+        sim.nextStates.clear()
+        sim.nextStarts.clear()
+        let curLen = sim.curStates.len()
+        let mut t: Int32 = 0
+        while t < curLen {
+            let s = sim.curStates[t]
+            let inst = sim.states[s]
+            if inst.op != OP_MATCH {
+                if instMatchesScalar(inst: inst, classes: sim.classes, cp: dec.scalars[pos]) {
+                    sim.addToNext(
+                        pc: inst.out1,
+                        startIdx: 0,
+                        evalPos: pos + 1,
+                        gen: nxtGen,
+                    )
+                }
+            }
+            t += 1
+        }
+        sim.curStates = sim.nextStates
+        sim.curStarts = sim.nextStarts
+        sim.nextStates = List.new()
+        sim.nextStarts = List.new()
+        pos += 1
+    }
+    let mut k: Int32 = 0
+    while k < sim.curStates.len() {
+        if sim.states[sim.curStates[k]].op == OP_MATCH {
+            return true
+        }
+        k += 1
+    }
+    return false
+}
+
+@doc("Finds the leftmost-first match of re in input, returning None if no match exists.")
+pub fn find(re: Regex, input: String) -> Option<Match>
+    ensures match result {
+        Some(m) => m.start >= 0 && m.start <= m.end && m.end <= input.len(),
+        None => true,
+    }
+{
+    let dec = decodeInput(input)
+    let mut sim = newSimRunner(re: re, numScalars: dec.scalars.len())
+    match sim.findFrom(
+        startState: re.start,
+        scalars: dec.scalars,
+        startPos: 0,
+        stopOnFirst: false,
+    ) {
+        Some(sm) => {
+            let start = dec.offsets[sm.startIdx]
+            let end = dec.offsets[sm.endIdx]
+            if start < 0 || start > end || end > input.len() {
+                assert false
+                return None
+            }
+            return Some(Match { start: start, end: end, text: input.slice(start..<end) })
+        },
+        None => {
+            return None
+        },
+    }
+}
+
+@doc("Finds all non-overlapping leftmost-first matches of re in input, matching Go regexp.FindAllStringIndex empty-match semantics.")
+pub fn findAll(re: Regex, input: String) -> List<Match> {
+    let dec = decodeInput(input)
+    let numScalars = dec.scalars.len()
+    let mut sim = newSimRunner(re: re, numScalars: numScalars)
+    let mut out: List<Match> = List.new()
+    let mut pos: Int32 = 0
+    let mut prevMatchEnd: Int32 = -1
+    let mut done = false
+    while pos <= numScalars && !done {
+        match sim.findFrom(
+            startState: re.start,
+            scalars: dec.scalars,
+            startPos: pos,
+            stopOnFirst: false,
+        ) {
+            None => {
+                done = true
+            },
+            Some(sm) => {
+                let mut accept = true
+                if sm.endIdx == pos {
+                    if sm.startIdx == prevMatchEnd {
+                        accept = false
+                    }
+                    pos += 1
+                } else {
+                    pos = sm.endIdx
+                }
+                prevMatchEnd = sm.endIdx
+                if accept {
+                    let start = dec.offsets[sm.startIdx]
+                    let end = dec.offsets[sm.endIdx]
+                    out.push(Match { start: start, end: end, text: input.slice(start..<end) })
+                }
+            },
+        }
+    }
+    return out
+}
+
+@doc("Replaces all matches of re in input with literal replacement string (no $1 capture expansion, matching Go regexp.ReplaceAllLiteralString).")
+pub fn replaceAll(re: Regex, input: String, replacement: String) -> String {
+    let dec = decodeInput(input)
+    let numScalars = dec.scalars.len()
+    let mut sim = newSimRunner(re: re, numScalars: numScalars)
+    let replBytes = replacement.toBytes()
+    let mut out = safeBytesWithCapacity(input.len())
+    let mut lastMatchEnd: Int32 = 0
+    let mut searchPos: Int32 = 0
+    let mut done = false
+    while searchPos <= numScalars && !done {
+        match sim.findFrom(
+            startState: re.start,
+            scalars: dec.scalars,
+            startPos: searchPos,
+            stopOnFirst: false,
+        ) {
+            None => {
+                done = true
+            },
+            Some(sm) => {
+                let gapStart = dec.offsets[lastMatchEnd]
+                let gapEnd = dec.offsets[sm.startIdx]
+                if gapEnd > gapStart {
+                    out.append(input.slice(gapStart..<gapEnd).toBytes())
+                }
+                if sm.endIdx > lastMatchEnd || sm.startIdx == 0 {
+                    out.append(replBytes)
+                }
+                lastMatchEnd = sm.endIdx
+                if searchPos + 1 > sm.endIdx {
+                    searchPos += 1
+                } else {
+                    searchPos = sm.endIdx
+                }
+            },
+        }
+    }
+    let tailStart = dec.offsets[lastMatchEnd]
+    let tailEnd = dec.offsets[numScalars]
+    if tailEnd > tailStart {
+        out.append(input.slice(tailStart..<tailEnd).toBytes())
+    }
+    return bytesToValidString(out)
+}
+
+@doc("Splits input around all matches of re, matching Go regexp.Split(input, -1).")
+pub fn split(re: Regex, input: String) -> List<String> {
+    if !re.patternEmpty && input.len() == 0 {
+        return [""]
+    }
+    let matches = findAll(re: re, input: input)
+    let mut out: List<String> = List.new()
+    let mut beg: Int32 = 0
+    let mut end: Int32 = 0
+    let mut i: Int32 = 0
+    while i < matches.len() {
+        let m = matches[i]
+        end = m.start
+        if m.end != 0 {
+            out.push(input.slice(beg..<end))
+        }
+        beg = m.end
+        i += 1
+    }
+    if end != input.len() {
+        out.push(input.slice(beg..<input.len()))
+    }
+    return out
+}
