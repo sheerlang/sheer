@@ -168,11 +168,12 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	virProg := vir.Lower(loaded.Program, vir.LowerOptions{
+	lowerOpts := vir.LowerOptions{
 		IncludeTests: effectiveIncludeTests,
 		VerifyDeps:   *verifyDeps,
 		VerifyAll:    *verifyAll,
-	})
+	}
+	virProg := vir.Lower(loaded.Program, lowerOpts)
 
 	var allDiags []cst.Diagnostic
 	allDiags = append(allDiags, loaded.Program.Diagnostics...)
@@ -223,6 +224,7 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 	}
 
 	report := verify.AssembleVerifyReport(solverKind, resolvedPath, allDiags, l2Results, l3Results, *l3Strict)
+	report.TrustedStdContracts = verify.CollectTrustedStdContracts(loaded.Program, lowerOpts)
 	if writeErr := writeVerifyReport(stdout, report, *jsonOut); writeErr != nil {
 		fmt.Fprintf(stderr, "sheer verify: %v\n", writeErr)
 		return 1

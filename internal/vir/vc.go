@@ -49,6 +49,14 @@ type recordedUtf8Term struct {
 	guard Expr
 }
 
+// recordedByteRead tracks an in-bounds Bytes byte extraction (`Bytes.byteAt`,
+// `Bytes.get`, or `Bytes[i]`) for the #G5 quantifier-free 0..255 ground lemma.
+type recordedByteRead struct {
+	raw   Expr
+	idx   Expr
+	guard Expr
+}
+
 // trackedTerm associates a lowered VIR expression with its semantic type and
 // whether it carries ParamInv (includes <= MaxInt32 length bounds) or only StructuralInv.
 type trackedTerm struct {
@@ -80,6 +88,7 @@ type vcBuildInput struct {
 	setOps                   []recordedSetOp
 	sameOps                  []recordedSameOp
 	utf8Terms                []recordedUtf8Term
+	byteReads                []recordedByteRead
 	invBuilder               func(term Expr, t sir.Type, isParam bool, truncated *bool) []Expr
 	hasTruncatedRecursiveInv bool
 	env                      *progEnv
@@ -269,7 +278,7 @@ func finalizeVC(in vcBuildInput) *VC {
 	// -------------------------------------------------------------------------
 	// Ground Term Harvesting & Quantifier-Free Ground Instantiation (P0-4, M2, M5, M1)
 	// -------------------------------------------------------------------------
-	extraLemmas, rawAxioms := buildGroundLemmas(in.env, in.polarity, decls, assertions, tracked, in.mapOps, in.setOps, in.sameOps, in.utf8Terms, in.invBuilder, &invTruncated)
+	extraLemmas, rawAxioms := buildGroundLemmas(in.env, in.polarity, decls, assertions, tracked, in.mapOps, in.setOps, in.sameOps, in.utf8Terms, in.byteReads, in.invBuilder, &invTruncated)
 	for _, l := range extraLemmas {
 		fl := Fold(l)
 		if fl.IsValid() && !(fl.Kind == ExprBool && fl.BoolVal) {
@@ -392,6 +401,7 @@ func buildGroundLemmas(
 	setOps []recordedSetOp,
 	sameOps []recordedSameOp,
 	utf8Terms []recordedUtf8Term,
+	byteReads []recordedByteRead,
 	invBuilder func(term Expr, t sir.Type, isParam bool, truncated *bool) []Expr,
 	invTruncated *bool,
 ) ([]Expr, []Expr) {
@@ -415,6 +425,10 @@ func buildGroundLemmas(
 	fmtSeen := make(map[string]bool)
 	var seqEqCalls []Expr
 	seqEqSeen := make(map[string]bool)
+	var ordRankCalls []Expr
+	ordRankSeen := make(map[string]bool)
+	var bytesAtCalls []Expr
+	bytesAtSeen := make(map[string]bool)
 	var m1Calls []Expr
 	m1Seen := make(map[string]bool)
 	var strLits []Expr
@@ -571,6 +585,23 @@ func buildGroundLemmas(
 				if !seqEqSeen[s] {
 					seqEqSeen[s] = true
 					seqEqCalls = append(seqEqCalls, e)
+				}
+			}
+			if strings.HasPrefix(e.Op, "shr_ord_rank_") && len(e.Args) == 1 && !exprMentionsAny(e, boundVars) {
+				s := e.SMT()
+				if !ordRankSeen[s] {
+					ordRankSeen[s] = true
+					ordRankCalls = append(ordRankCalls, e)
+				}
+			}
+			if e.Op == "str.to_code" && len(e.Args) == 1 &&
+				e.Args[0].Kind == ExprCall && e.Args[0].Op == "str.at" && len(e.Args[0].Args) == 2 &&
+				e.Args[0].Args[0].Kind == ExprCall && e.Args[0].Args[0].Op == "bytes_raw" &&
+				!exprMentionsAny(e, boundVars) {
+				s := e.SMT()
+				if !bytesAtSeen[s] {
+					bytesAtSeen[s] = true
+					bytesAtCalls = append(bytesAtCalls, e)
 				}
 			}
 			if e.Op == "shr_utf8_valid" {
@@ -974,6 +1005,42 @@ func buildGroundLemmas(
 				}
 			}
 		}
+	}
+
+	// 8b. #G1 (L1) Injective Real rank embedding ground injectivity lemmas:
+	//     (= (shr_ord_inv_<ID> (shr_ord_rank_<ID> t)) t)
+	for _, rc := range ordRankCalls {
+		var typeID int
+		if _, err := fmt.Sscanf(rc.Op, "shr_ord_rank_%d", &typeID); err == nil {
+			invOp := fmt.Sprintf("shr_ord_inv_%d", typeID)
+			t := rc.Args[0]
+			lemmas = append(lemmas, Eq(CallExpr(invOp, t.Type, rc), t))
+		}
+	}
+
+	// 8c. #G5 (B5) Quantifier-free byte-range (0..255) ground lemmas for Bytes reads.
+	byteReadEmitted := make(map[string]bool)
+	emitByteRange := func(raw, idx, guard Expr) {
+		if !raw.IsValid() || !idx.IsValid() {
+			return
+		}
+		val := StrToCode(StrAt(raw, idx))
+		key := raw.SMT() + "\x00" + idx.SMT() + "\x00" + guard.SMT()
+		if byteReadEmitted[key] {
+			return
+		}
+		byteReadEmitted[key] = true
+		lemma := Implies(
+			And(Le(IntExpr(0), idx), Lt(idx, StrLen(raw))),
+			And(Le(IntExpr(0), val), Le(val, IntExpr(255))),
+		)
+		emitGuarded(guard, lemma)
+	}
+	for _, br := range byteReads {
+		emitByteRange(br.raw, br.idx, br.guard)
+	}
+	for _, bc := range bytesAtCalls {
+		emitByteRange(bc.Args[0].Args[0], bc.Args[0].Args[1], Expr{})
 	}
 
 	// 9. M1 Opus B4/B5/B3/B2 Guarded Ground Lemmas.
@@ -1623,7 +1690,7 @@ func computeVacuityExactnessAndRetry(
 	scanExpr = func(e Expr) {
 		switch e.Kind {
 		case ExprCall:
-			if isOverApproxOp(e.Op) {
+			if isOverApproxOp(reg, e.Op) {
 				hasOverApproxUF = true
 			}
 			for _, a := range e.Args {
@@ -1909,7 +1976,7 @@ func computeVacuityExactnessAndRetry(
 		case ExprForall, ExprExists:
 			stillHasQuantOrUF = true
 		case ExprCall:
-			if isOverApproxOp(e.Op) {
+			if isOverApproxOp(reg, e.Op) {
 				stillHasQuantOrUF = true
 			}
 			for _, a := range e.Args {
@@ -2063,7 +2130,7 @@ func unrollQuantifiersUnderCap(env *progEnv, e Expr, capLen int) (Expr, bool) {
 	}
 }
 
-func isOverApproxOp(op string) bool {
+func isOverApproxOp(reg *TypeRegistry, op string) bool {
 	switch op {
 	case "shr_str_trim",
 		"shr_wmul_i32", "shr_wmul_i64",
@@ -2082,11 +2149,16 @@ func isOverApproxOp(op string) bool {
 		"shr_str_split", "shr_bytes_from_list":
 		return true
 	}
+	if reg != nil && reg.IsRecursiveEqOp(op) {
+		return true
+	}
 	return strings.HasPrefix(op, "shr_fmt_") ||
 		strings.HasPrefix(op, "shr_set_same_") ||
 		strings.HasPrefix(op, "shr_map_same_") ||
 		strings.HasPrefix(op, "shr_map_entries_") ||
 		strings.HasPrefix(op, "shr_seq_eq_") ||
+		strings.HasPrefix(op, "shr_ord_rank_") ||
+		strings.HasPrefix(op, "shr_ord_inv_") ||
 		strings.HasPrefix(op, "shr_iface_") ||
 		strings.HasPrefix(op, "shr_fn_") ||
 		strings.HasPrefix(op, "shr_fnapp_")

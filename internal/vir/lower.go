@@ -40,7 +40,10 @@ func SupportsHostOp(id stdembed.HostOpID) bool {
 // LowerStdModule lowers a single compiler-embedded `std.*` module from
 // prog.StdModules into a deterministic *vir.Program.
 //   - Pure Sheer functions/methods with bodies (`HostOp == HostOpNone && Body != nil`)
-//     receive full body + contract + AoRTE + VC-VACUITY lowering.
+//     receive full body + contract + AoRTE + VC-VACUITY lowering unless
+//     `opts.ContractsOnly == true`, in which case they are routed through
+//     `lowerContractOnlySig` (contract AoRTE + VC-VACUITY + `P implies Q`
+//     anti-vacuity without unfolding loop bodies).
 //   - Bodyless closed Host ABI v1 functions/methods/effect ops (`HostOp != HostOpNone`)
 //     receive contract AoRTE + VC-VACUITY lowering (skipping body lowering).
 func LowerStdModule(prog *sir.Program, mod *sir.Module, opts LowerOptions) *Program {
@@ -303,6 +306,10 @@ func lowerModule(env *progEnv, mod *sir.Module, opts LowerOptions, vcs *[]*VC, a
 					}
 					continue
 				}
+				if opts.ContractsOnly {
+					lowerContractOnlySig(env, mod, ownerName, m, vcs)
+					continue
+				}
 				lowerFunctionDecl(env, mod, ownerName, m, nil, nil, false, nil, "", nil, nil, nil, vcs)
 			}
 		}
@@ -320,6 +327,10 @@ func lowerModule(env *progEnv, mod *sir.Module, opts LowerOptions, vcs *[]*VC, a
 			}
 			continue
 		}
+		if opts.ContractsOnly {
+			lowerContractOnlySig(env, mod, sig.Name, sig, vcs)
+			continue
+		}
 		lowerFunctionDecl(env, mod, sig.Name, sig, nil, nil, false, nil, "", nil, nil, nil, vcs)
 	}
 
@@ -328,7 +339,7 @@ func lowerModule(env *progEnv, mod *sir.Module, opts LowerOptions, vcs *[]*VC, a
 		if implRec == nil || implRec.Decl == nil {
 			continue
 		}
-		lowerImplRecord(env, mod, implRec, vcs)
+		lowerImplRecord(env, mod, implRec, opts.ContractsOnly, vcs)
 	}
 }
 
@@ -1097,7 +1108,7 @@ func lowerFunctionDecl(
 // Impl Behavioral Subtyping (`VC-LSP-REQUIRES`, `VC-LSP-ENSURES`) — P1-5
 // -----------------------------------------------------------------------------
 
-func lowerImplRecord(env *progEnv, mod *sir.Module, implRec *sir.ImplRecord, vcs *[]*VC) {
+func lowerImplRecord(env *progEnv, mod *sir.Module, implRec *sir.ImplRecord, contractsOnly bool, vcs *[]*VC) {
 	if implRec.Target == nil || implRec.ForType == nil {
 		return
 	}
@@ -1175,6 +1186,10 @@ func lowerImplRecord(env *progEnv, mod *sir.Module, implRec *sir.ImplRecord, vcs
 			if m.HostOp != stdembed.HostOpNone {
 				lowerContractOnlySig(env, mod, ownerName, m, vcs)
 			}
+			continue
+		}
+		if contractsOnly {
+			lowerContractOnlySig(env, mod, ownerName, m, vcs)
 			continue
 		}
 

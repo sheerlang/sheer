@@ -247,6 +247,7 @@ type lowerState struct {
 	setOps                   []recordedSetOp
 	sameOps                  []recordedSameOp
 	utf8Terms                []recordedUtf8Term
+	byteReads                []recordedByteRead
 	spines                   []spineEntry
 	returned                 bool
 	inContract               bool
@@ -281,6 +282,7 @@ func (s *lowerState) fork() *lowerState {
 	cp.setOps = append([]recordedSetOp(nil), s.setOps...)
 	cp.sameOps = append([]recordedSameOp(nil), s.sameOps...)
 	cp.utf8Terms = append([]recordedUtf8Term(nil), s.utf8Terms...)
+	cp.byteReads = append([]recordedByteRead(nil), s.byteReads...)
 	cp.spines = append([]spineEntry(nil), s.spines...)
 	cp.unfoldLets = append([]LetBinding(nil), s.unfoldLets...)
 	cp.unfoldConds = append([]Expr(nil), s.unfoldConds...)
@@ -379,6 +381,20 @@ func (s *lowerState) recordUtf8Valid(term Expr) {
 		rec.guard = s.closeOverUnfoldLets(And(s.unfoldConds...))
 	}
 	s.utf8Terms = append(s.utf8Terms, rec)
+}
+
+func (s *lowerState) recordByteRead(raw, idx Expr) {
+	if !raw.IsValid() || !idx.IsValid() || s.quantDepth > 0 {
+		return
+	}
+	rec := recordedByteRead{
+		raw: s.closeOverUnfoldLets(raw),
+		idx: s.closeOverUnfoldLets(idx),
+	}
+	if len(s.unfoldConds) > 0 {
+		rec.guard = s.closeOverUnfoldLets(And(s.unfoldConds...))
+	}
+	s.byteReads = append(s.byteReads, rec)
 }
 
 func (s *lowerState) trackTerm(e Expr, t sir.Type, isParam bool) {
@@ -595,6 +611,7 @@ func (s *lowerState) emitVC(kind VCKind, polarity VCPolarity, span cst.Span, msg
 		setOps:                   s.setOps,
 		sameOps:                  s.sameOps,
 		utf8Terms:                s.utf8Terms,
+		byteReads:                s.byteReads,
 		invBuilder:               s.makeInvBuilder(),
 		hasTruncatedRecursiveInv: s.hasTruncatedRecursiveInv,
 		env:                      s.ctx.env,
@@ -2927,14 +2944,14 @@ func (s *lowerState) lowerBinaryExpr(e *cst.BinaryExpr) Expr {
 }
 
 func (s *lowerState) mergeSideEffects(sub *lowerState) {
-	s.mergeSideEffectsFrom(sub, len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms), Expr{})
+	s.mergeSideEffectsFrom(sub, len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms), len(s.byteReads), Expr{})
 }
 
 func (s *lowerState) mergeSideEffectsGuarded(sub *lowerState, guard Expr) {
-	s.mergeSideEffectsFrom(sub, len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms), guard)
+	s.mergeSideEffectsFrom(sub, len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms), len(s.byteReads), guard)
 }
 
-func (s *lowerState) mergeSideEffectsFrom(sub *lowerState, baseMap, baseSet, baseSame, baseUtf8 int, guard Expr) {
+func (s *lowerState) mergeSideEffectsFrom(sub *lowerState, baseMap, baseSet, baseSame, baseUtf8, baseByteReads int, guard Expr) {
 	if guard.IsValid() && len(s.unfoldLets) > 0 {
 		guard = s.closeOverUnfoldLets(guard)
 	}
@@ -2975,6 +2992,18 @@ func (s *lowerState) mergeSideEffectsFrom(sub *lowerState, baseMap, baseSet, bas
 				}
 			}
 			s.utf8Terms = append(s.utf8Terms, ut)
+		}
+	}
+	if len(sub.byteReads) > baseByteReads {
+		for _, br := range sub.byteReads[baseByteReads:] {
+			if guard.IsValid() {
+				if br.guard.IsValid() {
+					br.guard = And(br.guard, guard)
+				} else {
+					br.guard = guard
+				}
+			}
+			s.byteReads = append(s.byteReads, br)
 		}
 	}
 	if sub.hasTruncatedRecursiveInv {
@@ -3110,8 +3139,8 @@ func (s *lowerState) lowerCheckedArith(op cst.TokenKind, lhs, rhs Expr, typ sir.
 }
 
 func (s *lowerState) lowerComparison(op cst.TokenKind, lhs, rhs Expr, operandType sir.Type) Expr {
-	pt, isPrim := sir.Prune(operandType).(*sir.PrimType)
-	if isPrim && pt.Kind == sir.PrimFloat64 {
+	en := s.ctx.env.reg.Register(operandType, s.ctx.env.lookupType)
+	if en.Kind == TEPrim && en.Sort == "Float64" {
 		switch op {
 		case cst.TokLt:
 			return CallExpr("fp.lt", sir.TypeBool, lhs, rhs)
@@ -3123,7 +3152,7 @@ func (s *lowerState) lowerComparison(op cst.TokenKind, lhs, rhs Expr, operandTyp
 			return CallExpr("fp.geq", sir.TypeBool, lhs, rhs)
 		}
 	}
-	if isPrim && pt.Kind == sir.PrimString {
+	if en.Kind == TEPrim && en.Sort == "String" {
 		switch op {
 		case cst.TokLt:
 			return CallExpr("str.<", sir.TypeBool, lhs, rhs)
@@ -3135,15 +3164,35 @@ func (s *lowerState) lowerComparison(op cst.TokenKind, lhs, rhs Expr, operandTyp
 			return CallExpr("str.<=", sir.TypeBool, rhs, lhs)
 		}
 	}
+	if en.Kind == TEPrim && en.Sort == "Int" {
+		switch op {
+		case cst.TokLt:
+			return Lt(lhs, rhs)
+		case cst.TokLe:
+			return Le(lhs, rhs)
+		case cst.TokGt:
+			return Gt(lhs, rhs)
+		case cst.TokGe:
+			return Ge(lhs, rhs)
+		default:
+			return BoolExpr(true)
+		}
+	}
+	// #G1 (L1): Strict total order via injective Real rank embedding for generic
+	// `T: Ord` and all non-Int/Float64/String concrete Ord types (Bool, Unit, Bytes,
+	// struct, enum, List, Option, Result, Map, Set, wrapper).
+	rankUF := s.ctx.env.reg.OrdRankUFName(en)
+	rankL := CallExpr(rankUF, nil, lhs)
+	rankR := CallExpr(rankUF, nil, rhs)
 	switch op {
 	case cst.TokLt:
-		return Lt(lhs, rhs)
+		return Lt(rankL, rankR)
 	case cst.TokLe:
-		return Le(lhs, rhs)
+		return Le(rankL, rankR)
 	case cst.TokGt:
-		return Gt(lhs, rhs)
+		return Lt(rankR, rankL)
 	case cst.TokGe:
-		return Ge(lhs, rhs)
+		return Le(rankR, rankL)
 	default:
 		return BoolExpr(true)
 	}
@@ -3244,6 +3293,7 @@ func (s *lowerState) lowerIndexExpr(e *cst.IndexExpr) Expr {
 		raw := CallExpr("bytes_raw", sir.TypeString, target)
 		s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Bytes index out of bounds", nil,
 			And(Le(IntExpr(0), idx), Lt(idx, StrLen(raw))))
+		s.recordByteRead(raw, idx)
 		return StrToCode(StrAt(raw, idx))
 	}
 	return s.ctx.freshSym("idx", s.exprType(e))
@@ -4049,9 +4099,11 @@ func (s *lowerState) lowerBuiltinCall(e *cst.CallExpr, res *sir.CallResolution) 
 		case "byteAt":
 			s.emitVC(VCAORTEBounds, VCPolarityUnsat, e.Span, "Bytes.byteAt index out of bounds", nil,
 				And(Le(IntExpr(0), args[0]), Lt(args[0], StrLen(raw))))
+			s.recordByteRead(raw, args[0])
 			return StrToCode(StrAt(raw, args[0]))
 		case "get":
 			optEn := s.ctx.env.reg.Register(retType, s.ctx.env.lookupType)
+			s.recordByteRead(raw, args[0])
 			return Ite(
 				And(Le(IntExpr(0), args[0]), Lt(args[0], StrLen(raw))),
 				CallExpr(optEn.SomeCtor, retType, StrToCode(StrAt(raw, args[0]))),
@@ -5438,7 +5490,7 @@ func (s *lowerState) lowerIfExpr(e *cst.IfExpr) Expr {
 		return Expr{}
 	}
 	preIfLocalLen := len(s.locals)
-	baseMap, baseSet, baseSame, baseUtf8 := len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms)
+	baseMap, baseSet, baseSame, baseUtf8, baseByteReads := len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms), len(s.byteReads)
 
 	thenS := s.fork()
 	thenS.addPathCond(cond)
@@ -5465,22 +5517,22 @@ func (s *lowerState) lowerIfExpr(e *cst.IfExpr) Expr {
 
 	if thenS.returned && elseS.returned {
 		if s.inUnfold {
-			s.mergeSideEffectsFrom(thenS, baseMap, baseSet, baseSame, baseUtf8, cond)
-			s.mergeSideEffectsFrom(elseS, baseMap, baseSet, baseSame, baseUtf8, Not(cond))
+			s.mergeSideEffectsFrom(thenS, baseMap, baseSet, baseSame, baseUtf8, baseByteReads, cond)
+			s.mergeSideEffectsFrom(elseS, baseMap, baseSet, baseSame, baseUtf8, baseByteReads, Not(cond))
 		}
 		s.returned = true
 		return SymExpr("mk_unit", s.exprType(e))
 	}
 	if thenS.returned {
 		if s.inUnfold {
-			elseS.mergeSideEffectsFrom(thenS, baseMap, baseSet, baseSame, baseUtf8, cond)
+			elseS.mergeSideEffectsFrom(thenS, baseMap, baseSet, baseSame, baseUtf8, baseByteReads, cond)
 		}
 		*s = *elseS
 		return elseVal
 	}
 	if elseS.returned {
 		if s.inUnfold {
-			thenS.mergeSideEffectsFrom(elseS, baseMap, baseSet, baseSame, baseUtf8, Not(cond))
+			thenS.mergeSideEffectsFrom(elseS, baseMap, baseSet, baseSame, baseUtf8, baseByteReads, Not(cond))
 		}
 		*s = *thenS
 		return thenVal
@@ -5500,7 +5552,7 @@ func (s *lowerState) lowerIfExpr(e *cst.IfExpr) Expr {
 }
 
 func (s *lowerState) mergeBranches(cond Expr, thenS, elseS *lowerState, thenHypStart, elseHypStart, thenLetStart, elseLetStart int) {
-	baseMap, baseSet, baseSame, baseUtf8 := len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms)
+	baseMap, baseSet, baseSame, baseUtf8, baseByteReads := len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms), len(s.byteReads)
 	if !s.inUnfold {
 		// Preserve path-guarded assignments/let-bindings/postconditions from both branches.
 		for i := thenHypStart; i < len(thenS.hyps); i++ {
@@ -5553,8 +5605,8 @@ func (s *lowerState) mergeBranches(cond Expr, thenS, elseS *lowerState, thenHypS
 			}
 		}
 	}
-	s.mergeSideEffectsFrom(thenS, baseMap, baseSet, baseSame, baseUtf8, cond)
-	s.mergeSideEffectsFrom(elseS, baseMap, baseSet, baseSame, baseUtf8, Not(cond))
+	s.mergeSideEffectsFrom(thenS, baseMap, baseSet, baseSame, baseUtf8, baseByteReads, cond)
+	s.mergeSideEffectsFrom(elseS, baseMap, baseSet, baseSame, baseUtf8, baseByteReads, Not(cond))
 }
 
 func (s *lowerState) lowerMatchExpr(e *cst.MatchExpr) Expr {
@@ -5563,7 +5615,7 @@ func (s *lowerState) lowerMatchExpr(e *cst.MatchExpr) Expr {
 		return Expr{}
 	}
 	preMatchLocalLen := len(s.locals)
-	baseMap, baseSet, baseSame, baseUtf8 := len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms)
+	baseMap, baseSet, baseSame, baseUtf8, baseByteReads := len(s.mapOps), len(s.setOps), len(s.sameOps), len(s.utf8Terms), len(s.byteReads)
 	scrutType := s.exprType(e.Scrutinee)
 	scrutIsParam := isTrackedAsParam(scrut, s.tracked)
 	resType := s.exprType(e)
@@ -5620,14 +5672,14 @@ func (s *lowerState) lowerMatchExpr(e *cst.MatchExpr) Expr {
 
 	if len(reachable) == 0 {
 		for _, r := range returnedArms {
-			s.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, baseUtf8, r.cond)
+			s.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, baseUtf8, baseByteReads, r.cond)
 		}
 		s.returned = true
 		return SymExpr("mk_unit", resType)
 	}
 	if len(reachable) == 1 {
 		for _, r := range returnedArms {
-			reachable[0].state.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, baseUtf8, r.cond)
+			reachable[0].state.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, baseUtf8, baseByteReads, r.cond)
 		}
 		*s = *reachable[0].state
 		return reachable[0].val
@@ -5702,10 +5754,10 @@ func (s *lowerState) lowerMatchExpr(e *cst.MatchExpr) Expr {
 		s.actorState[i].expr = sym
 	}
 	for _, r := range reachable {
-		s.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, baseUtf8, r.cond)
+		s.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, baseUtf8, baseByteReads, r.cond)
 	}
 	for _, r := range returnedArms {
-		s.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, baseUtf8, r.cond)
+		s.mergeSideEffectsFrom(r.state, baseMap, baseSet, baseSame, baseUtf8, baseByteReads, r.cond)
 	}
 
 	armVal := func(r armOutcome) Expr {

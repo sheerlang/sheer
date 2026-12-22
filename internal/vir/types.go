@@ -187,6 +187,10 @@ type LowerOptions struct {
 	// VerifyAll lowers all non-std production modules in prog.Modules (including unlinked
 	// external modules) for both L2 and L3 verification.
 	VerifyAll bool
+	// ContractsOnly lowers module consts, type-wrapper `where` predicates, effect/interface
+	// specs, and function/method/impl `requires`/`ensures` contracts (AoRTE, VC-VACUITY,
+	// and `P implies Q` anti-vacuity) without unfolding function/loop bodies (`l2_algo_checked`).
+	ContractsOnly bool
 }
 
 // -----------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -46,7 +47,6 @@ func VerifyEmbeddedStd(ctx context.Context, opts Options) (*VerifyReport, error)
 
 	var diags []cst.Diagnostic
 	allL2 := make([]VCResult, 0)
-	var allL3 []L3ActorResult
 
 	manifest, err := stdembed.LoadVerifyManifest()
 	if err != nil {
@@ -69,6 +69,26 @@ func VerifyEmbeddedStd(ctx context.Context, opts Options) (*VerifyReport, error)
 	}
 
 	prog := sir.CheckFiles(nil, nil, sir.CheckOptions{})
+	return verifyEmbeddedStdWith(ctx, opts, prog, manifest, start)
+}
+
+func verifyEmbeddedStdWith(
+	ctx context.Context,
+	opts Options,
+	prog *sir.Program,
+	manifest *stdembed.VerifyManifest,
+	start time.Time,
+) (*VerifyReport, error) {
+	solverCfg := NormalizeSolverConfig(opts.Solver)
+	resolvedPath, resolveErr := ResolveSolverPath(solverCfg)
+	if resolveErr != nil {
+		resolvedPath = solverCfg.Path
+	}
+
+	var diags []cst.Diagnostic
+	allL2 := make([]VCResult, 0)
+	var allL3 []L3ActorResult
+
 	if len(prog.Diagnostics) > 0 {
 		diags = append(diags, prog.Diagnostics...)
 	}
@@ -89,6 +109,13 @@ func VerifyEmbeddedStd(ctx context.Context, opts Options) (*VerifyReport, error)
 			Passed:          false,
 			DurationMs:      time.Since(start).Milliseconds(),
 		}, nil
+	}
+
+	// B7 Dependency Monotonicity (SHR-STD-MANIFEST-004): l2_proved modules must
+	// never depend on l2_algo_checked or l2_runtime_checked modules.
+	monoDiags, monoViolated := collectStdDependencyViolations(prog, manifest)
+	if len(monoDiags) > 0 {
+		diags = append(diags, monoDiags...)
 	}
 
 	// Build deterministic 1-to-1 ordered module list across prog.StdModules and manifest.Modules.
@@ -151,7 +178,7 @@ func VerifyEmbeddedStd(ctx context.Context, opts Options) (*VerifyReport, error)
 			continue
 		}
 
-		modFailed := false
+		modFailed := monoViolated[modPath]
 		expectedURI := "<std:" + spec.File + ">"
 		if mod.FilePath != expectedURI {
 			diags = append(diags, cst.Diagnostic{
@@ -176,7 +203,11 @@ func VerifyEmbeddedStd(ctx context.Context, opts Options) (*VerifyReport, error)
 			modFailed = true
 		}
 
-		virProg := vir.LowerStdModule(prog, mod, vir.LowerOptions{})
+		lowerOpts := vir.LowerOptions{}
+		if spec.VerifyLevel == stdembed.VerifyLevelL2AlgoChecked {
+			lowerOpts.ContractsOnly = true
+		}
+		virProg := vir.LowerStdModule(prog, mod, lowerOpts)
 		if len(virProg.Diagnostics) > 0 {
 			diags = append(diags, virProg.Diagnostics...)
 			if cst.HasErrors(virProg.Diagnostics) {
@@ -290,7 +321,7 @@ func VerifyEmbeddedStd(ctx context.Context, opts Options) (*VerifyReport, error)
 			}
 		}
 
-		// Enforce exact L7 3-level rules.
+		// Enforce exact 4-level manifest rules (B7).
 		var modStatus StdVerifyStatus
 		switch spec.VerifyLevel {
 		case stdembed.VerifyLevelL2Proved:
@@ -318,6 +349,34 @@ func VerifyEmbeddedStd(ctx context.Context, opts Options) (*VerifyReport, error)
 				modStatus = StdStatusFailed
 			} else {
 				modStatus = StdStatusVerified
+			}
+
+		case stdembed.VerifyLevelL2AlgoChecked:
+			if inv.hostOpCount != 0 {
+				diags = append(diags, cst.Diagnostic{
+					Code:     "SHR-STD-MANIFEST-002",
+					Severity: cst.SeverityError,
+					File:     mod.FilePath,
+					Span:     cst.Span{Start: cst.Pos{Line: 1, Column: 1}, End: cst.Pos{Line: 1, Column: 1}},
+					Message:  fmt.Sprintf("l2_algo_checked module %q must have 0 Host ABI ops, found %d", modPath, inv.hostOpCount),
+				})
+				modFailed = true
+			}
+			if inv.bodyCount < 1 {
+				diags = append(diags, cst.Diagnostic{
+					Code:     "SHR-STD-MANIFEST-002",
+					Severity: cst.SeverityError,
+					File:     mod.FilePath,
+					Span:     cst.Span{Start: cst.Pos{Line: 1, Column: 1}, End: cst.Pos{Line: 1, Column: 1}},
+					Message:  fmt.Sprintf("l2_algo_checked module %q must define >= 1 function/method body, found 0", modPath),
+				})
+				modFailed = true
+			}
+			if modFailed {
+				modStatus = StdStatusFailed
+			} else {
+				// B7: l2_algo_checked modules NEVER report status "verified".
+				modStatus = StdVerifyAlgoChecked
 			}
 
 		case stdembed.VerifyLevelL2RuntimeChecked:
@@ -383,6 +442,8 @@ func VerifyEmbeddedStd(ctx context.Context, opts Options) (*VerifyReport, error)
 		switch modStatus {
 		case StdStatusVerified:
 			stdReport.ProvedModules++
+		case StdVerifyAlgoChecked:
+			stdReport.AlgoCheckedModules++
 		case StdStatusL2RuntimeChecked:
 			stdReport.RuntimeCheckedModules++
 		case StdStatusNoObligations:
@@ -532,4 +593,137 @@ func inspectStdModule(mod *sir.Module) stdModuleInventory {
 	}
 
 	return inv
+}
+
+// checkStdDependencyMonotonicity enforces Opus B7 (SHR-STD-MANIFEST-004):
+// every embedded std.* module classified as `l2_proved` MUST NOT import or
+// reference any embedded std.* module classified as `l2_algo_checked` or
+// `l2_runtime_checked`.
+func checkStdDependencyMonotonicity(prog *sir.Program, manifest *stdembed.VerifyManifest) []cst.Diagnostic {
+	diags, _ := collectStdDependencyViolations(prog, manifest)
+	return diags
+}
+
+func collectStdDependencyViolations(prog *sir.Program, manifest *stdembed.VerifyManifest) ([]cst.Diagnostic, map[string]bool) {
+	violated := make(map[string]bool)
+	if prog == nil || manifest == nil {
+		return nil, violated
+	}
+
+	specByMod := make(map[string]stdembed.ModuleVerifySpec, len(manifest.Modules))
+	for _, sp := range manifest.Modules {
+		specByMod[sp.Module] = sp
+	}
+
+	stdMods := slices.Clone(prog.StdModules)
+	slices.SortFunc(stdMods, func(a, b *sir.Module) int {
+		var ap, bp string
+		if a != nil {
+			ap = a.Path
+		}
+		if b != nil {
+			bp = b.Path
+		}
+		return cmp.Compare(ap, bp)
+	})
+
+	defaultSpan := cst.Span{Start: cst.Pos{Line: 1, Column: 1}, End: cst.Pos{Line: 1, Column: 1}}
+	var diags []cst.Diagnostic
+
+	for _, mod := range stdMods {
+		if mod == nil {
+			continue
+		}
+		srcSpec, ok := specByMod[mod.Path]
+		if !ok || srcSpec.VerifyLevel != stdembed.VerifyLevelL2Proved {
+			continue
+		}
+
+		seenTarget := make(map[string]bool)
+		recordDep := func(targetMod string, span cst.Span) {
+			if targetMod == "" || targetMod == mod.Path || seenTarget[targetMod] {
+				return
+			}
+			targetSpec, found := specByMod[targetMod]
+			if !found {
+				return
+			}
+			if targetSpec.VerifyLevel != stdembed.VerifyLevelL2AlgoChecked &&
+				targetSpec.VerifyLevel != stdembed.VerifyLevelL2RuntimeChecked {
+				return
+			}
+			seenTarget[targetMod] = true
+			violated[mod.Path] = true
+			if span.Start.Line <= 0 {
+				span = defaultSpan
+			}
+			diags = append(diags, cst.Diagnostic{
+				Code:     "SHR-STD-MANIFEST-004",
+				Severity: cst.SeverityError,
+				File:     mod.FilePath,
+				Span:     span,
+				Message:  fmt.Sprintf("l2_proved module %s must not depend on %s module %s", mod.Path, targetSpec.VerifyLevel, targetMod),
+			})
+		}
+
+		for _, imp := range mod.Imports {
+			if imp != nil {
+				recordDep(imp.SourceModule, imp.Span)
+			}
+		}
+
+		walkModuleExprs(mod, func(expr cst.Expr) {
+			if expr == nil {
+				return
+			}
+			sp := expr.NodeSpan()
+			if ce, ok := expr.(*cst.CallExpr); ok && prog.CallTargets != nil {
+				if res := prog.CallTargets[ce]; res != nil {
+					recordDep(res.Module, sp)
+					if res.Sig != nil {
+						recordDep(res.Sig.Module, sp)
+					}
+					if res.Impl != nil {
+						recordDep(res.Impl.Module, sp)
+					}
+					if res.EffectAtom != nil && res.EffectAtom.Kind == sir.AtomNamed {
+						recordDep(res.EffectAtom.Module, sp)
+					}
+				}
+			}
+			if prog.ResolvedRefs != nil {
+				if ref := prog.ResolvedRefs[expr]; ref != nil {
+					recordDep(ref.Module, sp)
+					if ref.Sig != nil {
+						recordDep(ref.Sig.Module, sp)
+					}
+				}
+			}
+			if prog.FnRefSigs != nil {
+				if sig := prog.FnRefSigs[expr]; sig != nil {
+					recordDep(sig.Module, sp)
+				}
+			}
+			if prog.ExprImpls != nil {
+				if rec := prog.ExprImpls[expr]; rec != nil {
+					recordDep(rec.Module, sp)
+				}
+			}
+			if sl, ok := expr.(*cst.StringLit); ok && prog.ResolvedInterps != nil {
+				for _, seg := range prog.ResolvedInterps[sl] {
+					if seg.RootConst != nil {
+						recordDep(seg.RootConst.Module, sp)
+					}
+					for _, fr := range seg.FieldRefs {
+						if fr != nil {
+							recordDep(fr.Module, sp)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	cst.SortDiagnostics(diags)
+	return diags, violated
 }

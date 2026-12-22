@@ -213,6 +213,7 @@ type StdVerifyStatus string
 
 const (
 	StdStatusVerified         StdVerifyStatus = "verified"
+	StdVerifyAlgoChecked      StdVerifyStatus = "l2_algo_checked"
 	StdStatusL2RuntimeChecked StdVerifyStatus = "l2_runtime_checked"
 	StdStatusNoObligations    StdVerifyStatus = "no_obligations"
 	StdStatusFailed           StdVerifyStatus = "failed"
@@ -239,6 +240,7 @@ type StdVerificationReport struct {
 	SpecVersion           string                  `json:"specVersion"`
 	TotalModules          int                     `json:"totalModules"`
 	ProvedModules         int                     `json:"provedModules"`
+	AlgoCheckedModules    int                     `json:"algoCheckedModules"`
 	RuntimeCheckedModules int                     `json:"runtimeCheckedModules"`
 	NoObligationsModules  int                     `json:"noObligationsModules"`
 	FailedModules         int                     `json:"failedModules"`
@@ -247,15 +249,16 @@ type StdVerificationReport struct {
 
 // VerifyReport aggregates L2 SMT and L3 Pure-Go verification results for `sheer verify`.
 type VerifyReport struct {
-	Solver          SolverKind             `json:"solver"`
-	SolverPath      string                 `json:"solverPath,omitempty"`
-	L2Results       []VCResult             `json:"l2Results"`
-	L3Results       []L3ActorResult        `json:"l3Results,omitempty"`
-	L3Summary       *L3Summary             `json:"l3Summary,omitempty"`
-	StdVerification *StdVerificationReport `json:"stdVerification,omitempty"`
-	Diagnostics     []cst.Diagnostic       `json:"diagnostics,omitempty"`
-	Passed          bool                   `json:"passed"`
-	DurationMs      int64                  `json:"durationMs"`
+	Solver              SolverKind             `json:"solver"`
+	SolverPath          string                 `json:"solverPath,omitempty"`
+	L2Results           []VCResult             `json:"l2Results"`
+	L3Results           []L3ActorResult        `json:"l3Results,omitempty"`
+	L3Summary           *L3Summary             `json:"l3Summary,omitempty"`
+	StdVerification     *StdVerificationReport `json:"stdVerification,omitempty"`
+	TrustedStdContracts []string               `json:"trustedStdContracts,omitempty"`
+	Diagnostics         []cst.Diagnostic       `json:"diagnostics,omitempty"`
+	Passed              bool                   `json:"passed"`
+	DurationMs          int64                  `json:"durationMs"`
 }
 
 // DiffSeverity classifies `sheer diff` findings into P0 (breaking/weakening) and P1 (audit).

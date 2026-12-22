@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sheerlang/sheer/internal/stdembed"
 	"github.com/sheerlang/sheer/internal/verify"
 )
 
@@ -34,6 +35,25 @@ func execCLIInDir(t *testing.T, dir string, args []string) (int, string, string)
 func TestM2CLI_VerifyStdTextAndJSONFromEmptyDir(t *testing.T) {
 	emptyDir := t.TempDir()
 
+	manifest, err := stdembed.LoadVerifyManifest()
+	if err != nil {
+		t.Fatalf("LoadVerifyManifest failed: %v", err)
+	}
+	var wantProved, wantAlgo, wantRuntime, wantNoObl int
+	for _, sp := range manifest.Modules {
+		switch sp.VerifyLevel {
+		case stdembed.VerifyLevelL2Proved:
+			wantProved++
+		case stdembed.VerifyLevelL2AlgoChecked:
+			wantAlgo++
+		case stdembed.VerifyLevelL2RuntimeChecked:
+			wantRuntime++
+		case stdembed.VerifyLevelNoObligations:
+			wantNoObl++
+		}
+	}
+	wantTotal := len(manifest.Modules)
+
 	t.Run("text mode from empty dir without sheer.toml", func(t *testing.T) {
 		code, out, errOut := execCLIInDir(t, emptyDir, []string{"verify", "--verify-std"})
 		if code != 0 {
@@ -44,14 +64,29 @@ func TestM2CLI_VerifyStdTextAndJSONFromEmptyDir(t *testing.T) {
 		}
 		for _, want := range []string{
 			"PASSED",
+			"l2_algo_checked",
 			"[verified] std.math",
 			"[l2_runtime_checked] std.random",
-			"[no_obligations] std.text",
-			"[no_obligations] std.collections",
-			"[no_obligations] std.encoding",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("verify --verify-std output missing %q:\n%s", want, out)
+			}
+		}
+		for _, sp := range manifest.Modules {
+			var wantStatus verify.StdVerifyStatus
+			switch sp.VerifyLevel {
+			case stdembed.VerifyLevelL2Proved:
+				wantStatus = verify.StdStatusVerified
+			case stdembed.VerifyLevelL2AlgoChecked:
+				wantStatus = verify.StdVerifyAlgoChecked
+			case stdembed.VerifyLevelL2RuntimeChecked:
+				wantStatus = verify.StdStatusL2RuntimeChecked
+			case stdembed.VerifyLevelNoObligations:
+				wantStatus = verify.StdStatusNoObligations
+			}
+			wantLine := "[" + string(wantStatus) + "] " + sp.Module
+			if !strings.Contains(out, wantLine) {
+				t.Errorf("verify --verify-std output missing %q:\n%s", wantLine, out)
 			}
 		}
 	})
@@ -74,12 +109,14 @@ func TestM2CLI_VerifyStdTextAndJSONFromEmptyDir(t *testing.T) {
 		if rep.StdVerification == nil {
 			t.Fatalf("expected stdVerification field in JSON report")
 		}
-		if rep.StdVerification.TotalModules != 11 ||
-			rep.StdVerification.ProvedModules != 1 ||
-			rep.StdVerification.RuntimeCheckedModules != 7 ||
-			rep.StdVerification.NoObligationsModules != 3 ||
+		if rep.StdVerification.TotalModules != wantTotal ||
+			rep.StdVerification.ProvedModules != wantProved ||
+			rep.StdVerification.AlgoCheckedModules != wantAlgo ||
+			rep.StdVerification.RuntimeCheckedModules != wantRuntime ||
+			rep.StdVerification.NoObligationsModules != wantNoObl ||
 			rep.StdVerification.FailedModules != 0 {
-			t.Fatalf("unexpected stdVerification summary: %+v", rep.StdVerification)
+			t.Fatalf("unexpected stdVerification summary: %+v (want total=%d proved=%d algo=%d runtime=%d noObl=%d failed=0)",
+				rep.StdVerification, wantTotal, wantProved, wantAlgo, wantRuntime, wantNoObl)
 		}
 	})
 

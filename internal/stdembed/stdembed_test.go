@@ -10,6 +10,10 @@ import (
 )
 
 func TestEmbeddedFilesDeterminismAndIntegrity(t *testing.T) {
+	manifest, err := LoadVerifyManifest()
+	if err != nil {
+		t.Fatalf("LoadVerifyManifest() failed: %v", err)
+	}
 	files1, err := Files()
 	if err != nil {
 		t.Fatalf("Files() failed: %v", err)
@@ -18,8 +22,8 @@ func TestEmbeddedFilesDeterminismAndIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Files() failed: %v", err)
 	}
-	if len(files1) != 11 {
-		t.Fatalf("expected 11 embedded std files, got %d", len(files1))
+	if len(files1) == 0 || len(files1) != len(manifest.Modules) {
+		t.Fatalf("expected embedded std files count (%d) to match manifest modules count (%d) and be > 0", len(files1), len(manifest.Modules))
 	}
 	if !slices.Equal(files1, files2) {
 		t.Fatalf("Files() is not deterministic across calls")
@@ -35,22 +39,20 @@ func TestEmbeddedFilesDeterminismAndIntegrity(t *testing.T) {
 		t.Fatalf("Files() did not return a defensive copy")
 	}
 
-	expectedMods := []string{
-		"std.collections",
-		"std.encoding",
-		"std.math",
-		"std.net.http",
-		"std.os.env",
-		"std.os.fs",
-		"std.os.io",
-		"std.os.net",
-		"std.random",
-		"std.text",
-		"std.time.clock",
+	expectedMods := make([]string, len(manifest.Modules))
+	for i, spec := range manifest.Modules {
+		expectedMods[i] = spec.Module
 	}
 	gotMods := ModulePaths()
 	if !slices.Equal(gotMods, expectedMods) {
 		t.Fatalf("ModulePaths() = %v, want %v", gotMods, expectedMods)
+	}
+
+	// Core invariant modules must always be present.
+	for _, coreMod := range []string{"std.math", "std.random", "std.time.clock", "std.os.io", "std.net.http"} {
+		if !slices.Contains(gotMods, coreMod) {
+			t.Errorf("core embedded std module %q missing from ModulePaths()", coreMod)
+		}
 	}
 
 	for _, mod := range expectedMods {
@@ -132,14 +134,18 @@ func TestVerifyManifestBijectionAndNegativeCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadVerifyManifest() failed: %v", err)
 	}
+	files, err := Files()
+	if err != nil {
+		t.Fatalf("Files() failed: %v", err)
+	}
 	if manifest.Schema != ExpectedManifestSchema {
 		t.Errorf("Schema = %q, want %q", manifest.Schema, ExpectedManifestSchema)
 	}
 	if manifest.SpecVersion != "0.0.3" {
 		t.Errorf("SpecVersion = %q, want %q", manifest.SpecVersion, "0.0.3")
 	}
-	if len(manifest.Modules) != 11 {
-		t.Fatalf("expected 11 manifest module entries, got %d", len(manifest.Modules))
+	if len(manifest.Modules) == 0 || len(manifest.Modules) != len(files) {
+		t.Fatalf("expected manifest module count (%d) to equal embedded Files() count (%d)", len(manifest.Modules), len(files))
 	}
 
 	mathSpec, ok := manifest.Lookup("std.math")
@@ -150,9 +156,10 @@ func TestVerifyManifestBijectionAndNegativeCases(t *testing.T) {
 	if !ok || randSpec.VerifyLevel != VerifyLevelL2RuntimeChecked || randSpec.Rationale == "" {
 		t.Errorf("unexpected std.random manifest spec: %+v (ok=%v)", randSpec, ok)
 	}
-	textSpec, ok := manifest.Lookup("std.text")
-	if !ok || textSpec.VerifyLevel != VerifyLevelNoObligations || textSpec.Rationale == "" {
-		t.Errorf("unexpected std.text manifest spec: %+v (ok=%v)", textSpec, ok)
+	for _, spec := range manifest.Modules {
+		if spec.VerifyLevel != VerifyLevelL2Proved && strings.TrimSpace(spec.Rationale) == "" {
+			t.Errorf("module %q with level %q missing rationale", spec.Module, spec.VerifyLevel)
+		}
 	}
 
 	baseRaw, err := stdFS.ReadFile(manifestEmbedPath)
@@ -160,6 +167,38 @@ func TestVerifyManifestBijectionAndNegativeCases(t *testing.T) {
 		t.Fatalf("read raw manifest: %v", err)
 	}
 	base := string(baseRaw)
+
+	t.Run("l2_algo_checked_valid_with_rationale", func(t *testing.T) {
+		withAlgo := strings.Replace(base, `[modules."std.math"]
+file = "std/math.sheer"
+verify_level = "l2_proved"
+`, `[modules."std.math"]
+file = "std/math.sheer"
+verify_level = "l2_algo_checked"
+rationale = "Contracts verified in Z3; algorithmic body validated by external-oracle differential tests."
+`, 1)
+		parsed, err := ParseVerifyManifest([]byte(withAlgo))
+		if err != nil {
+			t.Fatalf("expected valid l2_algo_checked manifest to parse, got: %v", err)
+		}
+		got, ok := parsed.Lookup("std.math")
+		if !ok || got.VerifyLevel != VerifyLevelL2AlgoChecked || got.Rationale == "" {
+			t.Fatalf("unexpected parsed l2_algo_checked entry: %+v (ok=%v)", got, ok)
+		}
+	})
+
+	t.Run("missing_rationale_on_l2_algo_checked", func(t *testing.T) {
+		noRat := strings.Replace(base, `[modules."std.math"]
+file = "std/math.sheer"
+verify_level = "l2_proved"
+`, `[modules."std.math"]
+file = "std/math.sheer"
+verify_level = "l2_algo_checked"
+`, 1)
+		if _, err := ParseVerifyManifest([]byte(noRat)); err == nil || !strings.Contains(err.Error(), "requires a non-empty rationale") {
+			t.Fatalf("expected missing rationale error on l2_algo_checked, got: %v", err)
+		}
+	})
 
 	t.Run("missing_module", func(t *testing.T) {
 		trimmed := strings.Replace(base, `[modules."std.math"]
@@ -197,14 +236,26 @@ verify_level = "l2_proved"
 	})
 
 	t.Run("missing_rationale_on_runtime_checked", func(t *testing.T) {
-		noRat := strings.Replace(base, `rationale = "Root effect Clock is backed by closed Host ABI v1 runtime bindings."`, "", 1)
+		noRat := strings.Replace(base, `[modules."std.math"]
+file = "std/math.sheer"
+verify_level = "l2_proved"
+`, `[modules."std.math"]
+file = "std/math.sheer"
+verify_level = "l2_runtime_checked"
+`, 1)
 		if _, err := ParseVerifyManifest([]byte(noRat)); err == nil || !strings.Contains(err.Error(), "requires a non-empty rationale") {
 			t.Fatalf("expected missing rationale error, got: %v", err)
 		}
 	})
 
 	t.Run("missing_rationale_on_no_obligations", func(t *testing.T) {
-		noRat := strings.Replace(base, `rationale = "Reserved pure standard text utilities namespace placeholder with no declarations."`, "", 1)
+		noRat := strings.Replace(base, `[modules."std.math"]
+file = "std/math.sheer"
+verify_level = "l2_proved"
+`, `[modules."std.math"]
+file = "std/math.sheer"
+verify_level = "no_obligations"
+`, 1)
 		if _, err := ParseVerifyManifest([]byte(noRat)); err == nil || !strings.Contains(err.Error(), "requires a non-empty rationale") {
 			t.Fatalf("expected missing rationale error on no_obligations, got: %v", err)
 		}

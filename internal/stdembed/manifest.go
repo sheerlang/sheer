@@ -13,6 +13,7 @@ type VerifyLevel string
 
 const (
 	VerifyLevelL2Proved         VerifyLevel = "l2_proved"
+	VerifyLevelL2AlgoChecked    VerifyLevel = "l2_algo_checked"
 	VerifyLevelL2RuntimeChecked VerifyLevel = "l2_runtime_checked"
 	VerifyLevelNoObligations    VerifyLevel = "no_obligations"
 )
@@ -164,7 +165,7 @@ func ParseVerifyManifest(data []byte) (*VerifyManifest, error) {
 		switch spec.VerifyLevel {
 		case VerifyLevelL2Proved:
 			// rationale is optional for l2_proved
-		case VerifyLevelL2RuntimeChecked, VerifyLevelNoObligations:
+		case VerifyLevelL2AlgoChecked, VerifyLevelL2RuntimeChecked, VerifyLevelNoObligations:
 			if strings.TrimSpace(spec.Rationale) == "" {
 				return nil, fmt.Errorf("manifest module %q with verify_level %q requires a non-empty rationale", spec.Module, spec.VerifyLevel)
 			}

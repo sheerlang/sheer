@@ -124,8 +124,8 @@ func FormatVerifyReportText(r *VerifyReport) string {
 	if r.StdVerification != nil {
 		fmt.Fprintf(&b, "sheer verify --verify-std (solver=%s) — %s\n", r.Solver, verdict)
 		sv := r.StdVerification
-		fmt.Fprintf(&b, "Embedded std.* modules: %d total (%d verified, %d l2_runtime_checked, %d no_obligations, %d failed)\n",
-			sv.TotalModules, sv.ProvedModules, sv.RuntimeCheckedModules, sv.NoObligationsModules, sv.FailedModules)
+		fmt.Fprintf(&b, "Embedded std.* modules: %d total (%d verified, %d l2_algo_checked, %d l2_runtime_checked, %d no_obligations, %d failed)\n",
+			sv.TotalModules, sv.ProvedModules, sv.AlgoCheckedModules, sv.RuntimeCheckedModules, sv.NoObligationsModules, sv.FailedModules)
 	} else {
 		fmt.Fprintf(&b, "sheer verify (solver=%s) — %s\n", r.Solver, verdict)
 	}
@@ -182,6 +182,13 @@ func FormatVerifyReportText(r *VerifyReport) string {
 		}
 		fmt.Fprintf(&b, "L3 Actors: %d total (%d verified, %d refuted, %d degraded, %d skipped_dependency)\n",
 			len(r.L3Results), l3Verified, l3Refuted, l3Degraded, l3SkippedDep)
+	}
+
+	if len(r.TrustedStdContracts) > 0 {
+		b.WriteString("\nTrusted std.* contracts assumed:\n")
+		for _, c := range r.TrustedStdContracts {
+			fmt.Fprintf(&b, "  - %s\n", c)
+		}
 	}
 
 	if len(r.Diagnostics) > 0 {

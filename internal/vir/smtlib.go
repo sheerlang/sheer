@@ -118,8 +118,14 @@ type TypeRegistry struct {
 	mapEntriesNeededSet map[int]bool
 	eqNeeded            []int
 	eqNeededSet         map[int]bool
+	eqSCCsValid         bool
+	eqSCCs              [][]*TypeEntry
+	eqSCCIsRec          []bool
+	recursiveEqSet      map[int]bool
 	seqEqNeeded         []int
 	seqEqNeededSet      map[int]bool
+	ordRankNeeded       []int
+	ordRankNeededSet    map[int]bool
 	fnAppNeeded         []int
 	fnAppNeededSet      map[int]bool
 	ifaceUFs            []ifaceUFDecl
@@ -167,7 +173,9 @@ func NewTypeRegistry() *TypeRegistry {
 		mapSameNeededSet:    make(map[int]bool),
 		mapEntriesNeededSet: make(map[int]bool),
 		eqNeededSet:         make(map[int]bool),
+		recursiveEqSet:      make(map[int]bool),
 		seqEqNeededSet:      make(map[int]bool),
+		ordRankNeededSet:    make(map[int]bool),
 		fnAppNeededSet:      make(map[int]bool),
 		ifaceUFSet:          make(map[string]bool),
 		bytesFromListResID:  -1,
@@ -313,6 +321,16 @@ func (r *TypeRegistry) SeqEqUFName(elemEntry *TypeEntry) string {
 		r.seqEqNeeded = append(r.seqEqNeeded, elemEntry.ID)
 	}
 	return fmt.Sprintf("shr_seq_eq_%d", elemEntry.ID)
+}
+
+// OrdRankUFName returns the `shr_ord_rank_<ID>` Real-embedding UF name for an
+// Ord type entry (and marks both `shr_ord_rank_<ID>` and `shr_ord_inv_<ID>` needed).
+func (r *TypeRegistry) OrdRankUFName(entry *TypeEntry) string {
+	if !r.ordRankNeededSet[entry.ID] {
+		r.ordRankNeededSet[entry.ID] = true
+		r.ordRankNeeded = append(r.ordRankNeeded, entry.ID)
+	}
+	return fmt.Sprintf("shr_ord_rank_%d", entry.ID)
 }
 
 // FnAppUFName returns the `shr_fnapp_<ID>` uninterpreted apply function name for
@@ -922,6 +940,7 @@ func (r *TypeRegistry) markEqNeeded(entry *TypeEntry) {
 		return
 	}
 	r.eqNeededSet[entry.ID] = true
+	r.eqSCCsValid = false
 	// Register children first so non-recursive helpers appear before callers.
 	switch entry.Kind {
 	case TEOption, TERange, TETask, TEWrapper, TESet:
@@ -941,6 +960,164 @@ func (r *TypeRegistry) markEqNeeded(entry *TypeEntry) {
 		}
 	}
 	r.eqNeeded = append(r.eqNeeded, entry.ID)
+}
+
+func isDirectEqHelper(e *TypeEntry) bool {
+	if e == nil || !e.ContainsFloat64 {
+		return false
+	}
+	switch e.Kind {
+	case TEPrim, TEList, TEMap:
+		return false
+	default:
+		return true
+	}
+}
+
+func directEqDeps(e *TypeEntry) []int {
+	var deps []int
+	seen := make(map[int]bool)
+	add := func(child *TypeEntry) {
+		if isDirectEqHelper(child) && !seen[child.ID] {
+			seen[child.ID] = true
+			deps = append(deps, child.ID)
+		}
+	}
+	switch e.Kind {
+	case TEOption, TERange, TEWrapper:
+		add(e.Elem)
+	case TEResult:
+		add(e.Key)
+		add(e.Val)
+	case TEStruct:
+		for _, f := range e.Fields {
+			add(f.Entry)
+		}
+	case TEEnum:
+		for _, vr := range e.Variants {
+			for _, pe := range vr.Payloads {
+				add(pe)
+			}
+		}
+	}
+	return deps
+}
+
+// ComputeEqSCCs computes Tarjan SCCs over all needed `shr_eq_<ID>` helpers in
+// deterministic dependency-first topological order and records which helpers
+// are recursive (or transitively call a recursive helper) in r.recursiveEqSet.
+func (r *TypeRegistry) ComputeEqSCCs() ([][]*TypeEntry, []bool) {
+	if r.eqSCCsValid {
+		return r.eqSCCs, r.eqSCCIsRec
+	}
+	eqIDs := append([]int(nil), r.eqNeeded...)
+	slices.Sort(eqIDs)
+
+	index := 0
+	indices := make(map[int]int, len(eqIDs))
+	lowlink := make(map[int]int, len(eqIDs))
+	onStack := make(map[int]bool, len(eqIDs))
+	var stack []int
+	var sccs [][]*TypeEntry
+
+	var strongConnect func(v int)
+	strongConnect = func(v int) {
+		indices[v] = index
+		lowlink[v] = index
+		index++
+		stack = append(stack, v)
+		onStack[v] = true
+
+		for _, w := range directEqDeps(r.entries[v]) {
+			if !r.eqNeededSet[w] {
+				continue
+			}
+			if _, visited := indices[w]; !visited {
+				strongConnect(w)
+				if lowlink[w] < lowlink[v] {
+					lowlink[v] = lowlink[w]
+				}
+			} else if onStack[w] {
+				if indices[w] < lowlink[v] {
+					lowlink[v] = indices[w]
+				}
+			}
+		}
+
+		if lowlink[v] == indices[v] {
+			var scc []*TypeEntry
+			for {
+				w := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				onStack[w] = false
+				scc = append(scc, r.entries[w])
+				if w == v {
+					break
+				}
+			}
+			slices.SortFunc(scc, func(a, b *TypeEntry) int {
+				return cmp.Compare(a.ID, b.ID)
+			})
+			sccs = append(sccs, scc)
+		}
+	}
+
+	for _, id := range eqIDs {
+		if _, visited := indices[id]; !visited {
+			strongConnect(id)
+		}
+	}
+
+	r.recursiveEqSet = make(map[int]bool, len(eqIDs))
+	isRecFlags := make([]bool, len(sccs))
+	for i, scc := range sccs {
+		isRec := len(scc) > 1
+		if len(scc) == 1 && slices.Contains(directEqDeps(scc[0]), scc[0].ID) {
+			isRec = true
+		}
+		isRecFlags[i] = isRec
+
+		reachesRec := isRec
+		if !reachesRec {
+			for _, e := range scc {
+				for _, dep := range directEqDeps(e) {
+					if r.recursiveEqSet[dep] {
+						reachesRec = true
+						break
+					}
+				}
+				if reachesRec {
+					break
+				}
+			}
+		}
+		if reachesRec {
+			for _, e := range scc {
+				r.recursiveEqSet[e.ID] = true
+			}
+		}
+	}
+
+	r.eqSCCs = sccs
+	r.eqSCCIsRec = isRecFlags
+	r.eqSCCsValid = true
+	return sccs, isRecFlags
+}
+
+// IsRecursiveEqOp reports whether op is a recursive (or transitively recursive)
+// `shr_eq_<ID>` equality helper.
+func (r *TypeRegistry) IsRecursiveEqOp(op string) bool {
+	if r == nil || !strings.HasPrefix(op, "shr_eq_") {
+		return false
+	}
+	var id int
+	if _, err := fmt.Sscanf(op, "shr_eq_%d", &id); err != nil {
+		return false
+	}
+	if !r.eqSCCsValid {
+		r.ComputeEqSCCs()
+	}
+	return r.recursiveEqSet[id]
 }
 
 // -----------------------------------------------------------------------------
@@ -1296,10 +1473,37 @@ func (r *TypeRegistry) EmitPreamble() []string {
 		lines = append(lines, fmt.Sprintf("(declare-fun shr_seq_eq_%d ((Seq %s) (Seq %s)) Bool)", id, elem.Sort, elem.Sort))
 	}
 
-	// 4. Composite Float64 equality definitions (M2).
-	for _, id := range r.eqNeeded {
+	// 4. Composite Float64 equality definitions (M2 + #G2 recursive SCCs).
+	eqSCCs, eqSCCIsRec := r.ComputeEqSCCs()
+	for i, scc := range eqSCCs {
+		if len(scc) == 1 {
+			e := scc[0]
+			if eqSCCIsRec[i] {
+				lines = append(lines, fmt.Sprintf("(define-fun-rec shr_eq_%d ((a %s) (b %s)) Bool %s)", e.ID, e.Sort, e.Sort, r.formatEqBody(e)))
+			} else {
+				lines = append(lines, fmt.Sprintf("(define-fun shr_eq_%d ((a %s) (b %s)) Bool %s)", e.ID, e.Sort, e.Sort, r.formatEqBody(e)))
+			}
+			continue
+		}
+		var decls, bodies strings.Builder
+		for j, e := range scc {
+			if j > 0 {
+				decls.WriteByte(' ')
+				bodies.WriteByte(' ')
+			}
+			fmt.Fprintf(&decls, "(shr_eq_%d ((a %s) (b %s)) Bool)", e.ID, e.Sort, e.Sort)
+			bodies.WriteString(r.formatEqBody(e))
+		}
+		lines = append(lines, fmt.Sprintf("(define-funs-rec (%s) (%s))", decls.String(), bodies.String()))
+	}
+
+	// 4b. Injective Real rank embeddings for generic/composite Ord types (#G1 / L1).
+	for _, id := range r.ordRankNeeded {
 		e := r.entries[id]
-		lines = append(lines, r.formatEqDef(e))
+		lines = append(lines,
+			fmt.Sprintf("(declare-fun shr_ord_rank_%d (%s) Real)", id, e.Sort),
+			fmt.Sprintf("(declare-fun shr_ord_inv_%d (Real) %s)", id, e.Sort),
+		)
 	}
 
 	// 5. String interpolation UFs (P1-9).
@@ -1409,7 +1613,7 @@ func formatDatatypeSCC(scc []*TypeEntry) string {
 	return b.String()
 }
 
-func (r *TypeRegistry) formatEqDef(e *TypeEntry) string {
+func (r *TypeRegistry) formatEqBody(e *TypeEntry) string {
 	a := SymExpr("a", e.Type)
 	b := SymExpr("b", e.Type)
 	var body Expr
@@ -1470,7 +1674,7 @@ func (r *TypeRegistry) formatEqDef(e *TypeEntry) string {
 	default:
 		body = Eq(a, b)
 	}
-	return fmt.Sprintf("(define-fun shr_eq_%d ((a %s) (b %s)) Bool %s)", e.ID, e.Sort, e.Sort, Fold(body).SMT())
+	return Fold(body).SMT()
 }
 
 // EmptySeqExpr returns `(as seq.empty (Seq <ElemSort>))` for a List element TypeEntry.

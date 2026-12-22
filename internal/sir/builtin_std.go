@@ -15,23 +15,22 @@ type stdEffectIdentity struct {
 	name string
 }
 
+// reservedStdNamespaceRoots lists hierarchical pure `std.*` namespace roots
+// whose root path and future submodules remain recognized by IsKnownStdModule
+// and IsKnownStdNamespacePattern independently of verify_manifest.toml levels (L8).
+var reservedStdNamespaceRoots = []string{
+	"std.collections",
+	"std.encoding",
+	"std.text",
+}
+
 var (
-	stdMetaOnce         sync.Once
-	stdPlaceholderRoots []string
-	stdDeclaredEffects  []stdEffectIdentity
+	stdMetaOnce        sync.Once
+	stdDeclaredEffects []stdEffectIdentity
 )
 
 func loadStdMetadataOnce() {
 	stdMetaOnce.Do(func() {
-		if manifest, err := stdembed.LoadVerifyManifest(); err == nil && manifest != nil {
-			for _, spec := range manifest.Modules {
-				if spec.VerifyLevel == stdembed.VerifyLevelNoObligations {
-					stdPlaceholderRoots = append(stdPlaceholderRoots, spec.Module)
-				}
-			}
-			slices.Sort(stdPlaceholderRoots)
-		}
-
 		// Derive known std effects directly from embedded std/*.sheer.src declarations
 		// (caching only immutable string identities, never CST pointers).
 		files, err := stdembed.Files()
@@ -61,14 +60,13 @@ func loadStdMetadataOnce() {
 }
 
 // IsKnownStdModule reports whether modPath is a recognized hierarchical `std.*`
-// standard library module path derived from internal/stdembed.
+// standard library module path derived from internal/stdembed or reserved pure roots.
 func IsKnownStdModule(modPath string) bool {
 	if stdembed.IsKnownStdModule(modPath) {
 		return true
 	}
-	loadStdMetadataOnce()
-	for _, root := range stdPlaceholderRoots {
-		if strings.HasPrefix(modPath, root+".") {
+	for _, root := range reservedStdNamespaceRoots {
+		if modPath == root || strings.HasPrefix(modPath, root+".") {
 			return true
 		}
 	}

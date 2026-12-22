@@ -35,20 +35,42 @@ func TestVerifyEmbeddedStd_AllModulesPass(t *testing.T) {
 	if sv == nil {
 		t.Fatalf("expected non-nil StdVerification report")
 	}
+	manifest, err := stdembed.LoadVerifyManifest()
+	if err != nil {
+		t.Fatalf("LoadVerifyManifest failed: %v", err)
+	}
+	var wantProved, wantAlgo, wantRuntime, wantNoObl int
+	for _, sp := range manifest.Modules {
+		switch sp.VerifyLevel {
+		case stdembed.VerifyLevelL2Proved:
+			wantProved++
+		case stdembed.VerifyLevelL2AlgoChecked:
+			wantAlgo++
+		case stdembed.VerifyLevelL2RuntimeChecked:
+			wantRuntime++
+		case stdembed.VerifyLevelNoObligations:
+			wantNoObl++
+		}
+	}
+	wantTotal := len(manifest.Modules)
+
 	if sv.ManifestSchema != stdembed.ExpectedManifestSchema {
 		t.Fatalf("ManifestSchema = %q, want %q", sv.ManifestSchema, stdembed.ExpectedManifestSchema)
 	}
-	if sv.TotalModules != 11 {
-		t.Fatalf("TotalModules = %d, want 11", sv.TotalModules)
+	if sv.TotalModules != wantTotal {
+		t.Fatalf("TotalModules = %d, want %d", sv.TotalModules, wantTotal)
 	}
-	if sv.ProvedModules != 1 {
-		t.Fatalf("ProvedModules = %d, want 1", sv.ProvedModules)
+	if sv.ProvedModules != wantProved {
+		t.Fatalf("ProvedModules = %d, want %d", sv.ProvedModules, wantProved)
 	}
-	if sv.RuntimeCheckedModules != 7 {
-		t.Fatalf("RuntimeCheckedModules = %d, want 7", sv.RuntimeCheckedModules)
+	if sv.AlgoCheckedModules != wantAlgo {
+		t.Fatalf("AlgoCheckedModules = %d, want %d", sv.AlgoCheckedModules, wantAlgo)
 	}
-	if sv.NoObligationsModules != 3 {
-		t.Fatalf("NoObligationsModules = %d, want 3", sv.NoObligationsModules)
+	if sv.RuntimeCheckedModules != wantRuntime {
+		t.Fatalf("RuntimeCheckedModules = %d, want %d", sv.RuntimeCheckedModules, wantRuntime)
+	}
+	if sv.NoObligationsModules != wantNoObl {
+		t.Fatalf("NoObligationsModules = %d, want %d", sv.NoObligationsModules, wantNoObl)
 	}
 	if sv.FailedModules != 0 {
 		t.Fatalf("FailedModules = %d, want 0", sv.FailedModules)
@@ -92,39 +114,41 @@ func TestVerifyEmbeddedStd_AllModulesPass(t *testing.T) {
 		t.Fatalf("unexpected std.random counts: %+v", randRep)
 	}
 
-	// All 7 l2_runtime_checked modules must report status "l2_runtime_checked" (never "verified").
-	for _, modName := range []string{
-		"std.net.http",
-		"std.os.env",
-		"std.os.fs",
-		"std.os.io",
-		"std.os.net",
-		"std.random",
-		"std.time.clock",
-	} {
-		rep, found := byMod[modName]
+	// Every manifest module must match its exact level-derived status and structural invariants.
+	for _, sp := range manifest.Modules {
+		rep, found := byMod[sp.Module]
 		if !found {
-			t.Fatalf("missing %s in StdVerification.Modules", modName)
+			t.Fatalf("missing %s in StdVerification.Modules", sp.Module)
 		}
-		if rep.Status != StdStatusL2RuntimeChecked {
-			t.Errorf("%s status = %q, want %q", modName, rep.Status, StdStatusL2RuntimeChecked)
-		}
-		if rep.HostOpCount < 1 {
-			t.Errorf("%s HostOpCount = %d, want >= 1", modName, rep.HostOpCount)
-		}
-	}
-
-	// All 3 placeholder modules must report status "no_obligations".
-	for _, modName := range []string{"std.collections", "std.encoding", "std.text"} {
-		rep, found := byMod[modName]
-		if !found {
-			t.Fatalf("missing %s in StdVerification.Modules", modName)
-		}
-		if rep.Status != StdStatusNoObligations {
-			t.Errorf("%s status = %q, want %q", modName, rep.Status, StdStatusNoObligations)
-		}
-		if rep.VCTotal != 0 || rep.HostOpCount != 0 {
-			t.Errorf("%s expected 0 VCs and 0 hostOps, got %+v", modName, rep)
+		switch sp.VerifyLevel {
+		case stdembed.VerifyLevelL2Proved:
+			if rep.Status != StdStatusVerified {
+				t.Errorf("%s status = %q, want %q", sp.Module, rep.Status, StdStatusVerified)
+			}
+			if rep.HostOpCount != 0 || rep.VCTotal < 1 {
+				t.Errorf("%s expected 0 hostOps and >= 1 VC, got %+v", sp.Module, rep)
+			}
+		case stdembed.VerifyLevelL2AlgoChecked:
+			if rep.Status != StdVerifyAlgoChecked {
+				t.Errorf("%s status = %q, want %q (must NEVER be verified)", sp.Module, rep.Status, StdVerifyAlgoChecked)
+			}
+			if rep.HostOpCount != 0 {
+				t.Errorf("%s expected 0 hostOps, got %+v", sp.Module, rep)
+			}
+		case stdembed.VerifyLevelL2RuntimeChecked:
+			if rep.Status != StdStatusL2RuntimeChecked {
+				t.Errorf("%s status = %q, want %q", sp.Module, rep.Status, StdStatusL2RuntimeChecked)
+			}
+			if rep.HostOpCount < 1 {
+				t.Errorf("%s HostOpCount = %d, want >= 1", sp.Module, rep.HostOpCount)
+			}
+		case stdembed.VerifyLevelNoObligations:
+			if rep.Status != StdStatusNoObligations {
+				t.Errorf("%s status = %q, want %q", sp.Module, rep.Status, StdStatusNoObligations)
+			}
+			if rep.VCTotal != 0 || rep.HostOpCount != 0 {
+				t.Errorf("%s expected 0 VCs and 0 hostOps, got %+v", sp.Module, rep)
+			}
 		}
 	}
 
@@ -137,7 +161,7 @@ func TestVerifyEmbeddedStd_AllModulesPass(t *testing.T) {
 	if err := json.Unmarshal(jsonBytes, &decoded); err != nil {
 		t.Fatalf("JSON unmarshal failed: %v", err)
 	}
-	if decoded.StdVerification == nil || decoded.StdVerification.TotalModules != 11 {
+	if decoded.StdVerification == nil || decoded.StdVerification.TotalModules != wantTotal || decoded.StdVerification.AlgoCheckedModules != wantAlgo {
 		t.Fatalf("decoded JSON missing expected stdVerification: %+v", decoded.StdVerification)
 	}
 }

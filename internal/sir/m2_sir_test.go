@@ -15,13 +15,22 @@ func TestM2_EmbeddedStdModulesProvenanceAndHostABIBijection(t *testing.T) {
 		t.Fatalf("expected zero errors loading embedded std alone, got: %v", prog.Diagnostics)
 	}
 
-	// L9: All 11 embedded std modules load into prog.StdModules, NOT prog.Modules.
+	// L9: All embedded std modules load into prog.StdModules, NOT prog.Modules.
 	if len(prog.Modules) != 0 {
 		t.Fatalf("expected 0 user modules in prog.Modules, got %d", len(prog.Modules))
 	}
+	manifest, err := stdembed.LoadVerifyManifest()
+	if err != nil {
+		t.Fatalf("LoadVerifyManifest() failed: %v", err)
+	}
+	files, err := stdembed.Files()
+	if err != nil {
+		t.Fatalf("stdembed.Files() failed: %v", err)
+	}
 	wantStdPaths := stdembed.ModulePaths()
-	if len(wantStdPaths) != 11 {
-		t.Fatalf("expected 11 embedded std modules in stdembed, got %d (%v)", len(wantStdPaths), wantStdPaths)
+	if len(wantStdPaths) == 0 || len(wantStdPaths) != len(files) || len(wantStdPaths) != len(manifest.Modules) {
+		t.Fatalf("embedded std module count mismatch: ModulePaths=%d Files=%d Manifest=%d (%v)",
+			len(wantStdPaths), len(files), len(manifest.Modules), wantStdPaths)
 	}
 	if len(prog.StdModules) != len(wantStdPaths) {
 		t.Fatalf("expected %d modules in prog.StdModules, got %d", len(wantStdPaths), len(prog.StdModules))
