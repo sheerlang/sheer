@@ -44,9 +44,11 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 	includeTests := fsFlags.Bool("include-tests", false, "include *_test.sheer modules in verification")
 	verifyDeps := fsFlags.Bool("verify-deps", false, "run L3 actor model checking on linked dependency actors")
 	verifyAll := fsFlags.Bool("verify-all", false, "verify all declared dependency modules even if unreferenced by root")
+	verifyStd := fsFlags.Bool("verify-std", false, "verify all compiler-embedded std.* modules against std/verify_manifest.toml")
 	locked := fsFlags.Bool("locked", false, "enforce strict sheer.lock consistency")
 	fsFlags.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: sheer verify [flags] [dir-or-file]")
+		fmt.Fprintln(stderr, "       sheer verify --verify-std [--solver <z3|cvc5>] [--solver-path <path>] [--vc-timeout <dur>] [--json]")
 		fsFlags.PrintDefaults()
 	}
 
@@ -66,6 +68,50 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "sheer verify: --vc-timeout must be positive")
 		return 2
 	}
+
+	rest := fsFlags.Args()
+	if *verifyStd {
+		var forbidden []string
+		fsFlags.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "verify-std", "solver", "solver-path", "vc-timeout", "json":
+				// Permitted with --verify-std.
+			default:
+				forbidden = append(forbidden, "--"+f.Name)
+			}
+		})
+		if len(forbidden) > 0 {
+			fmt.Fprintf(stderr, "sheer verify: --verify-std cannot be combined with %s\n", strings.Join(forbidden, ", "))
+			return 2
+		}
+		if len(rest) > 0 {
+			fmt.Fprintln(stderr, "sheer verify: --verify-std does not accept a target path argument")
+			return 2
+		}
+
+		ctx := context.Background()
+		report, stdErr := verify.VerifyEmbeddedStd(ctx, verify.Options{
+			Solver: verify.SolverConfig{
+				Kind:      solverKind,
+				Path:      *solverPath,
+				VCTimeout: *vcTimeout,
+			},
+		})
+		if report != nil {
+			if writeErr := writeVerifyReport(stdout, report, *jsonOut); writeErr != nil {
+				fmt.Fprintf(stderr, "sheer verify: %v\n", writeErr)
+				return 1
+			}
+		} else if stdErr != nil {
+			fmt.Fprintf(stderr, "sheer verify: %v\n", stdErr)
+			return 1
+		}
+		if stdErr != nil || report == nil || !report.Passed {
+			return 1
+		}
+		return 0
+	}
+
 	if *l3MaxStates <= 0 {
 		fmt.Fprintln(stderr, "sheer verify: --l3-max-states must be positive")
 		return 2
@@ -75,7 +121,6 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	rest := fsFlags.Args()
 	if len(rest) > 1 {
 		fmt.Fprintln(stderr, "sheer verify: expected at most one directory or file path")
 		fsFlags.Usage()

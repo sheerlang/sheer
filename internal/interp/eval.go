@@ -11,6 +11,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/sir"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
 
 // -----------------------------------------------------------------------------
@@ -3812,8 +3813,16 @@ func (f *evalFrame) evalCallExpr(call *cst.CallExpr) (Value, flowSignal, *TrapEr
 		if trap != nil || flow.isReturn {
 			return nil, flow, trap
 		}
-		// Built-in Prelude & std.net.http.HttpServer.default associated functions.
-		if res.Module == "" || (res.Module == "std.net.http" && res.ReceiverType == "HttpServer" && res.Name == "default") {
+		// Closed Host ABI v1 associated functions (e.g. std.net.http.HttpServer.default).
+		if res.Sig != nil && res.Sig.HostOp != stdembed.HostOpNone {
+			v, hTrap := f.exec.host.InvokeHostOp(f.ctx, res.Sig.HostOp, argVals, nil)
+			if hTrap != nil {
+				return nil, flowSignal{}, hTrap.WithLocation(f.filePath(), call.Span)
+			}
+			return v, flowSignal{}, nil
+		}
+		// Built-in Prelude associated functions.
+		if res.Module == "" {
 			v, bTrap := EvalPreludeAssocFn(res.ReceiverType, res.Name, argVals, call.Span)
 			if bTrap != nil {
 				return nil, flowSignal{}, bTrap.WithLocation(f.filePath(), call.Span)
@@ -4230,7 +4239,7 @@ func (f *evalFrame) evalEffectOpCall(
 	finalArgs := opArgs
 	var opTrap *TrapError
 
-	if handler.HostOp != nil {
+	if handler.HostOp != nil || handler.Host != nil {
 		// Special-case std.net.http.HttpServer so `<effects E>` callback invocations
 		// receive the exact parametric evidence captured at `Http.listen(...)`.
 		if effMod == "std.net.http" && effName == "Http" && f.exec.host != nil {
@@ -4246,13 +4255,16 @@ func (f *evalFrame) evalEffectOpCall(
 					}
 					cbEffEnv = merged
 				}
-				perCall := f.exec.host.HTTPServerHandler(func(cbCtx context.Context, cb Value, cbArgs []Value) (Value, *TrapError) {
+				retVal, opTrap = f.exec.host.InvokeHostOp(f.ctx, stdembed.HostOpHttpServerListen, opArgs, func(cbCtx context.Context, cb Value, cbArgs []Value) (Value, *TrapError) {
 					return f.exec.invokeCallbackValue(cbCtx, cb, cbArgs, cbEffEnv, callSpan)
 				})
-				retVal, opTrap = perCall.HostOp(f.ctx, opName, opArgs)
+			} else if handler.Host != nil && opSig != nil && opSig.HostOp != stdembed.HostOpNone {
+				retVal, opTrap = handler.Host.InvokeHostOp(f.ctx, opSig.HostOp, opArgs, nil)
 			} else {
 				retVal, opTrap = handler.HostOp(f.ctx, opName, opArgs)
 			}
+		} else if handler.Host != nil && opSig != nil && opSig.HostOp != stdembed.HostOpNone {
+			retVal, opTrap = handler.Host.InvokeHostOp(f.ctx, opSig.HostOp, opArgs, nil)
 		} else {
 			retVal, opTrap = handler.HostOp(f.ctx, opName, opArgs)
 		}
@@ -4925,8 +4937,18 @@ func (f *evalFrame) callClosure(
 				bindFnSigTypeParams(cv.FnRef, resolvedCallFn, &calleeTypeEnv)
 			}
 		}
+		if cv.FnRef.HostOp != stdembed.HostOpNone {
+			ret, hTrap := f.exec.host.InvokeHostOp(f.ctx, cv.FnRef.HostOp, wrappedArgs, nil)
+			if hTrap != nil {
+				return nil, nil, hTrap.WithLocation(f.filePath(), callSpan)
+			}
+			for _, rc := range cv.ReturnCoercions {
+				ret = coerceValueForWideningWithRows(ret, rc.actual, rc.expected, rc.rowEnv)
+			}
+			return ret, nil, nil
+		}
 		if cv.FnRef.IsBuiltin {
-			if cv.FnRef.Module == "" || (cv.FnRef.Module == "std.net.http" && cv.FnRef.ReceiverType == "HttpServer" && cv.FnRef.Name == "default") {
+			if cv.FnRef.Module == "" {
 				ret, bTrap := EvalPreludeAssocFn(cv.FnRef.ReceiverType, cv.FnRef.Name, wrappedArgs, callSpan)
 				if bTrap != nil {
 					return nil, nil, bTrap.WithLocation(f.filePath(), callSpan)

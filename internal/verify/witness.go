@@ -9,6 +9,7 @@ import (
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/interp"
 	"github.com/sheerlang/sheer/internal/sir"
+	"github.com/sheerlang/sheer/internal/stdembed"
 	"github.com/sheerlang/sheer/internal/vir"
 )
 
@@ -1353,7 +1354,7 @@ func confirmFnEnsuresWitness(
 }
 
 func canExecuteBodyInInterp(sig *sir.FnSig) bool {
-	if sig == nil || sig.Decl == nil || sig.Decl.Body == nil || sig.IsBuiltin {
+	if sig == nil || sig.Decl == nil || sig.Decl.Body == nil || sig.IsBuiltin || sig.HostOp != stdembed.HostOpNone {
 		return false
 	}
 	if sig.Effects != nil {

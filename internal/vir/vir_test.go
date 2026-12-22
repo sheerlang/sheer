@@ -414,7 +414,7 @@ func TestM4DiffSharedTypeTableAndBridge(t *testing.T) {
 
 	var diffVCs []*vir.VC
 	for _, mod := range sirProg.Modules {
-		if mod == nil || mod.Package == "std" || mod.IsExternal || mod.IsTestFile {
+		if mod == nil || mod.IsEmbeddedStd() || mod.IsExternal || mod.IsTestFile {
 			continue
 		}
 		for _, tname := range mod.TypeOrder {

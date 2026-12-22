@@ -9,6 +9,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/sir"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
 
 // recordedMapOp tracks a Map.insert or Map.remove operation in a VC for Z3 frame lemmas.
@@ -64,6 +65,7 @@ type vcBuildInput struct {
 	module                   string
 	pkgName                  string
 	isDependency             bool
+	hostOp                   stdembed.HostOpID
 	declName                 string
 	file                     string
 	span                     cst.Span
@@ -306,6 +308,7 @@ func finalizeVC(in vcBuildInput) *VC {
 		Module:       in.module,
 		Package:      in.pkgName,
 		IsDependency: in.isDependency,
+		HostOp:       in.hostOp,
 		DeclName:     in.declName,
 		File:         in.file,
 		Span:         in.span,

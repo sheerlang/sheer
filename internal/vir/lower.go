@@ -3,11 +3,90 @@ package vir
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/sir"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
+
+// SupportsHostOp reports whether internal/vir supports lowering/verifying the
+// closed Host ABI v1 operation id (HostOpID 1..18).
+func SupportsHostOp(id stdembed.HostOpID) bool {
+	switch id {
+	case stdembed.HostOpEnvGet,
+		stdembed.HostOpStdioPrintln,
+		stdembed.HostOpStdioPrint,
+		stdembed.HostOpStdioEprintln,
+		stdembed.HostOpStdioReadLine,
+		stdembed.HostOpFsReadText,
+		stdembed.HostOpFsWriteText,
+		stdembed.HostOpFsReadBytes,
+		stdembed.HostOpFsWriteBytes,
+		stdembed.HostOpFsExists,
+		stdembed.HostOpNetConnect,
+		stdembed.HostOpNetSend,
+		stdembed.HostOpClockNowMillis,
+		stdembed.HostOpRandomNextInt32,
+		stdembed.HostOpRandomNextInt64,
+		stdembed.HostOpRandomNextBytes,
+		stdembed.HostOpHttpServerListen,
+		stdembed.HostOpHttpServerDefault:
+		return true
+	default:
+		return false
+	}
+}
+
+// LowerStdModule lowers a single compiler-embedded `std.*` module from
+// prog.StdModules into a deterministic *vir.Program.
+//   - Pure Sheer functions/methods with bodies (`HostOp == HostOpNone && Body != nil`)
+//     receive full body + contract + AoRTE + VC-VACUITY lowering.
+//   - Bodyless closed Host ABI v1 functions/methods/effect ops (`HostOp != HostOpNone`)
+//     receive contract AoRTE + VC-VACUITY lowering (skipping body lowering).
+func LowerStdModule(prog *sir.Program, mod *sir.Module, opts LowerOptions) *Program {
+	reg := NewTypeRegistry()
+	var diags []cst.Diagnostic
+	var vcs []*VC
+	var actors []*ActorMachine
+
+	if prog == nil || mod == nil {
+		return &Program{Preamble: reg.EmitPreamble(), Registry: reg}
+	}
+	if !mod.IsEmbeddedStd() {
+		diags = append(diags, cst.Diagnostic{
+			Code:     "SHR-VERIFY-STD-ORIGIN",
+			Severity: cst.SeverityError,
+			File:     mod.FilePath,
+			Span:     cst.Span{Start: cst.Pos{Line: 1, Column: 1}, End: cst.Pos{Line: 1, Column: 1}},
+			Message:  fmt.Sprintf("LowerStdModule requires an embedded std.* module, got %q", mod.Path),
+		})
+		return &Program{
+			Preamble:    reg.EmitPreamble(),
+			Diagnostics: diags,
+			Registry:    reg,
+		}
+	}
+
+	env := newProgEnv(prog, reg, "", &diags)
+	for _, sm := range prog.StdModules {
+		preRegisterModuleTypes(sm, env)
+	}
+	reg.FinalizeInhabitation()
+
+	if mod.File != nil {
+		lowerModule(env, mod, opts, &vcs, &actors)
+	}
+
+	cst.SortDiagnostics(diags)
+
+	return &Program{
+		Preamble:    reg.EmitPreamble(),
+		VCs:         vcs,
+		Actors:      actors,
+		Diagnostics: diags,
+		Registry:    reg,
+	}
+}
 
 // Lower translates a type-checked *sir.Program into a deterministic *vir.Program
 // containing the SMT-LIB2 Preamble, all Verification Conditions (VCs), ActorMachines
@@ -35,7 +114,7 @@ func Lower(prog *sir.Program, opts LowerOptions) *Program {
 	var modulesToLower []*sir.Module
 	if opts.VerifyAll {
 		for _, mod := range prog.Modules {
-			if mod == nil || mod.File == nil || mod.Package == "std" || strings.HasPrefix(mod.Path, "std.") {
+			if mod == nil || mod.File == nil || mod.IsEmbeddedStd() {
 				continue
 			}
 			if mod.IsTestFile && !opts.IncludeTests {
@@ -50,7 +129,7 @@ func Lower(prog *sir.Program, opts LowerOptions) *Program {
 		})
 	}
 	for _, mod := range modulesToLower {
-		if mod == nil || mod.File == nil || mod.Package == "std" || strings.HasPrefix(mod.Path, "std.") {
+		if mod == nil || mod.File == nil || mod.IsEmbeddedStd() {
 			continue
 		}
 		lowerModule(env, mod, opts, &vcs, &actors)
@@ -72,12 +151,17 @@ func preRegisterProgramTypes(prog *sir.Program, env *progEnv) {
 	if prog == nil {
 		return
 	}
-	reg := env.reg
 	for _, mod := range prog.Modules {
-		if mod == nil {
-			continue
-		}
-		for _, tname := range mod.TypeOrder {
+		preRegisterModuleTypes(mod, env)
+	}
+}
+
+func preRegisterModuleTypes(mod *sir.Module, env *progEnv) {
+	if mod == nil {
+		return
+	}
+	reg := env.reg
+	for _, tname := range mod.TypeOrder {
 			td := mod.Types[tname]
 			if td == nil {
 				continue
@@ -144,7 +228,6 @@ func preRegisterProgramTypes(prog *sir.Program, env *progEnv) {
 				preRegisterFnSig(m, env)
 			}
 		}
-	}
 }
 
 func preRegisterFnSig(sig *sir.FnSig, env *progEnv) {
@@ -210,10 +293,16 @@ func lowerModule(env *progEnv, mod *sir.Module, opts LowerOptions, vcs *[]*VC, a
 		// Value methods and associated functions attached to this type (skip actor methods; lowered in lowerActorDecl).
 		if td.Kind != sir.SymActor {
 			for _, m := range td.Methods {
-				if m == nil || m.Decl == nil || m.Decl.Body == nil || m.IsBuiltin {
+				if m == nil || m.Decl == nil || m.IsBuiltin {
 					continue
 				}
 				ownerName := td.Name + "." + m.Name
+				if m.Decl.Body == nil {
+					if m.HostOp != stdembed.HostOpNone {
+						lowerContractOnlySig(env, mod, ownerName, m, vcs)
+					}
+					continue
+				}
 				lowerFunctionDecl(env, mod, ownerName, m, nil, nil, false, nil, "", nil, nil, nil, vcs)
 			}
 		}
@@ -222,7 +311,13 @@ func lowerModule(env *progEnv, mod *sir.Module, opts LowerOptions, vcs *[]*VC, a
 	// 3. Top-level functions (`mod.FnOrder`).
 	for _, fname := range mod.FnOrder {
 		sig := mod.Fns[fname]
-		if sig == nil || sig.Decl == nil || sig.Decl.Body == nil || sig.IsBuiltin {
+		if sig == nil || sig.Decl == nil || sig.IsBuiltin {
+			continue
+		}
+		if sig.Decl.Body == nil {
+			if sig.HostOp != stdembed.HostOpNone {
+				lowerContractOnlySig(env, mod, sig.Name, sig, vcs)
+			}
 			continue
 		}
 		lowerFunctionDecl(env, mod, sig.Name, sig, nil, nil, false, nil, "", nil, nil, nil, vcs)
@@ -313,103 +408,113 @@ func lowerEffectOrInterfaceDecl(env *progEnv, mod *sir.Module, td *sir.TypeDeclI
 		if op == nil || op.Decl == nil || op.IsBuiltin {
 			continue
 		}
-		var reqClauses, ensClauses []*cst.ContractClause
-		for _, c := range op.Decl.Contracts {
-			if c == nil {
-				continue
-			}
-			if c.Kind == cst.ClauseRequires {
-				reqClauses = append(reqClauses, c)
-			} else if c.Kind == cst.ClauseEnsures {
-				ensClauses = append(ensClauses, c)
-			}
-		}
-		if len(reqClauses) == 0 && len(ensClauses) == 0 {
+		lowerContractOnlySig(env, mod, td.Name+"."+op.Name, op, vcs)
+	}
+}
+
+// lowerContractOnlySig lowers `requires` / `ensures` contract AoRTE and `VC-VACUITY`
+// for a bodyless declaration (effect op, interface method, or closed Host ABI v1 op).
+func lowerContractOnlySig(env *progEnv, mod *sir.Module, ownerName string, op *sir.FnSig, vcs *[]*VC) {
+	if op == nil || op.Decl == nil || op.IsBuiltin {
+		return
+	}
+	var reqClauses, ensClauses []*cst.ContractClause
+	for _, c := range op.Decl.Contracts {
+		if c == nil {
 			continue
 		}
-
-		ownerName := td.Name + "." + op.Name
-		ctx := &fnLowerCtx{
-			env:      env,
-			mod:      mod,
-			declName: ownerName,
-			file:     mod.FilePath,
-			fnSig:    op,
-			emitVCs:  true,
-			declSet:  make(map[string]bool),
-			vcs:      vcs,
+		if c.Kind == cst.ClauseRequires {
+			reqClauses = append(reqClauses, c)
+		} else if c.Kind == cst.ClauseEnsures {
+			ensClauses = append(ensClauses, c)
 		}
-		st := &lowerState{
-			ctx:            ctx,
-			curMod:         mod,
-			inContract:     true,
-			currentRetType: op.Return,
-		}
+	}
+	if len(reqClauses) == 0 && len(ensClauses) == 0 {
+		return
+	}
 
-		// Pre-call parameter symbols with ParamInv.
-		pIdx := 0
+	ctx := &fnLowerCtx{
+		env:      env,
+		mod:      mod,
+		declName: ownerName,
+		file:     mod.FilePath,
+		fnSig:    op,
+		emitVCs:  true,
+		declSet:  make(map[string]bool),
+		vcs:      vcs,
+	}
+	st := &lowerState{
+		ctx:            ctx,
+		curMod:         mod,
+		inContract:     true,
+		currentRetType: op.Return,
+	}
+
+	// Pre-call parameter symbols with ParamInv.
+	pIdx := 0
+	for _, p := range op.Params {
+		if p.IsSelf {
+			selfSym := ctx.freshSym("self", p.Type)
+			ctx.addWitness(selfSym.StrVal, "self", "self", p.Type, -1)
+			st.selfVal = selfSym
+			st.selfType = p.Type
+			st.oldSelfVal = selfSym
+			st.bindLocal("self", selfSym, p.Type, p.Mutable, true)
+			st.trackTerm(selfSym, p.Type, true)
+			continue
+		}
+		sym := ctx.freshSym("p_"+SanitizeIdent(p.Name), p.Type)
+		ctx.addWitness(sym.StrVal, "param", p.Name, p.Type, pIdx)
+		st.bindLocal(p.Name, sym, p.Type, p.Mutable, true)
+		st.trackTerm(sym, p.Type, true)
+		pIdx++
+	}
+	st.paramCount = len(st.locals)
+	st.oldLocals = append([]localVar(nil), st.locals...)
+
+	// Lower requires (emits contract AoRTE) and accumulate.
+	for _, rc := range reqClauses {
+		re := st.lowerExpr(rc.Expr)
+		st.addHyp(re)
+	}
+	// P1-6: VC-VACUITY for effect/interface/Host ABI operation `requires`.
+	if len(reqClauses) > 0 {
+		st.emitVC(VCVacuity, VCPolaritySat, op.Decl.Span,
+			fmt.Sprintf("precondition of `%s` is satisfiable", ownerName), reqClauses[0], Expr{})
+	}
+
+	// P1-6: VC-VACUITY & AoRTE for effect/interface/Host ABI operation `ensures` (prevents `ensures false`).
+	if len(ensClauses) > 0 {
+		ensS := st.fork()
+		// Post-call mut parameters (including mut self) get fresh symbols with StructuralInv.
 		for _, p := range op.Params {
-			if p.IsSelf {
-				selfSym := ctx.freshSym("self", p.Type)
-				ctx.addWitness(selfSym.StrVal, "self", "self", p.Type, -1)
-				st.selfVal = selfSym
-				st.selfType = p.Type
-				st.oldSelfVal = selfSym
-				st.bindLocal("self", selfSym, p.Type, p.Mutable, true)
-				st.trackTerm(selfSym, p.Type, true)
-				continue
-			}
-			sym := ctx.freshSym("p_"+SanitizeIdent(p.Name), p.Type)
-			ctx.addWitness(sym.StrVal, "param", p.Name, p.Type, pIdx)
-			st.bindLocal(p.Name, sym, p.Type, p.Mutable, true)
-			st.trackTerm(sym, p.Type, true)
-			pIdx++
-		}
-		st.paramCount = len(st.locals)
-		st.oldLocals = append([]localVar(nil), st.locals...)
-
-		// Lower requires (emits contract AoRTE) and accumulate.
-		for _, rc := range reqClauses {
-			re := st.lowerExpr(rc.Expr)
-			st.addHyp(re)
-		}
-		// P1-6: VC-VACUITY for effect/interface operation `requires`.
-		if len(reqClauses) > 0 {
-			st.emitVC(VCVacuity, VCPolaritySat, op.Decl.Span,
-				fmt.Sprintf("precondition of `%s` is satisfiable", ownerName), reqClauses[0], Expr{})
-		}
-
-		// P1-6: VC-VACUITY & AoRTE for effect/interface operation `ensures` (prevents `ensures false`).
-		if len(ensClauses) > 0 {
-			ensS := st.fork()
-			// Post-call mut parameters (including mut self) get fresh symbols with StructuralInv.
-			for _, p := range op.Params {
-				if p.Mutable {
-					if p.IsSelf {
-						postSelf := ctx.freshSym("post_self", p.Type)
-						ensS.updateLocal("self", postSelf, false)
-						ensS.trackTerm(postSelf, p.Type, false)
-					} else {
-						postSym := ctx.freshSym("post_"+SanitizeIdent(p.Name), p.Type)
-						ensS.updateLocal(p.Name, postSym, false)
-						ensS.trackTerm(postSym, p.Type, false)
-					}
+			if p.Mutable {
+				if p.IsSelf {
+					postSelf := ctx.freshSym("post_self", p.Type)
+					ensS.updateLocal("self", postSelf, false)
+					ensS.trackTerm(postSelf, p.Type, false)
+				} else {
+					postSym := ctx.freshSym("post_"+SanitizeIdent(p.Name), p.Type)
+					ensS.updateLocal(p.Name, postSym, false)
+					ensS.trackTerm(postSym, p.Type, false)
 				}
 			}
-			resSym := ctx.freshSym("result", op.Return)
-			ctx.addWitness(resSym.StrVal, "result", "result", op.Return, -1)
-			ensS.resultVal = resSym
-			ensS.hasResult = true
-			ensS.inEnsures = true
-			ensS.trackTerm(resSym, op.Return, false)
-
-			for _, ec := range ensClauses {
-				ee := ensS.lowerExpr(ec.Expr)
-				ensS.addHyp(ee)
-			}
-			ensS.emitVC(VCVacuity, VCPolaritySat, op.Decl.Span,
-				fmt.Sprintf("postcondition of `%s` is satisfiable", ownerName), ensClauses[0], Expr{})
 		}
+		resSym := ctx.freshSym("result", op.Return)
+		ctx.addWitness(resSym.StrVal, "result", "result", op.Return, -1)
+		ensS.resultVal = resSym
+		ensS.hasResult = true
+		ensS.inEnsures = true
+		// B3: Track return value with ParamInv (true) matching call-site applyModularCallSpec,
+		// so `result.len()` inside `ensures` (e.g. Random.nextBytes) knows len <= MaxInt32.
+		ensS.trackTerm(resSym, op.Return, true)
+
+		for _, ec := range ensClauses {
+			ee := ensS.lowerExpr(ec.Expr)
+			ensS.addHyp(ee)
+		}
+		ensS.emitVC(VCVacuity, VCPolaritySat, op.Decl.Span,
+			fmt.Sprintf("postcondition of `%s` is satisfiable", ownerName), ensClauses[0], Expr{})
 	}
 }
 
@@ -981,7 +1086,7 @@ func lowerImplRecord(env *progEnv, mod *sir.Module, implRec *sir.ImplRecord, vcs
 	}
 
 	for _, m := range implRec.Methods {
-		if m == nil || m.Decl == nil || m.Decl.Body == nil || m.IsBuiltin {
+		if m == nil || m.Decl == nil || m.IsBuiltin {
 			continue
 		}
 		var targetOp *sir.FnSig
@@ -1018,6 +1123,13 @@ func lowerImplRecord(env *progEnv, mod *sir.Module, implRec *sir.ImplRecord, vcs
 		}
 		if len(implReqClauses) > 0 && targetOp != nil {
 			emitLSPRequiresVC(env, mod, ownerName, implRec, m, targetOp, targetReqClauses, implReqClauses, targetTPNames, targetTPArgs, vcs)
+		}
+
+		if m.Decl.Body == nil {
+			if m.HostOp != stdembed.HostOpNone {
+				lowerContractOnlySig(env, mod, ownerName, m, vcs)
+			}
+			continue
 		}
 
 		// Lower impl method body (checking impl `ensures`, actor `invariant` if `@exclusive`,

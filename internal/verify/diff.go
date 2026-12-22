@@ -551,7 +551,7 @@ func diffLayers(baseProg, headProg *sir.Program, onlyModSet map[string]bool, add
 			continue
 		}
 		hMod := headProg.CanonicalModule(bMod.Path)
-		if hMod == nil || hMod.IsTestFile || hMod.IsExternal || hMod.Package == "std" {
+		if hMod == nil || hMod.IsTestFile || hMod.IsExternal || hMod.IsEmbeddedStd() {
 			continue
 		}
 		if bMod.Layer != hMod.Layer {
@@ -872,7 +872,7 @@ func diffDependencies(baseProg, headProg *sir.Program, add func(DiffFinding)) {
 	// 4. Module package-ownership transfer (P0-5, NEVER suppressed by onlyModSet).
 	for _, bMod := range allNonStdProdModules(baseProg) {
 		hMod := headProg.CanonicalModule(bMod.Path)
-		if hMod == nil || hMod.IsTestFile || hMod.Package == "std" || strings.HasPrefix(hMod.Path, "std.") {
+		if hMod == nil || hMod.IsTestFile || hMod.IsEmbeddedStd() {
 			continue
 		}
 		if bMod.IsExternal != hMod.IsExternal || bMod.Package != hMod.Package {
@@ -1009,7 +1009,7 @@ func diffProductionWiring(baseProg, headProg *sir.Program, onlyModSet map[string
 				continue
 			}
 			m := prog.CanonicalModule(e.Module)
-			if m != nil && (m.IsTestFile || m.IsExternal || m.Package == "std") {
+			if m != nil && (m.IsTestFile || m.IsExternal || m.IsEmbeddedStd()) {
 				continue
 			}
 			// Skip `@test` functions even when declared inside a non-test `.sheer` file.
@@ -1225,7 +1225,7 @@ func computeSealedTransitiveFingerprint(prog *sir.Program, implRec *sir.ImplReco
 	var entries []fpEntry
 
 	enqueue := func(key string, mod *sir.Module, decl cst.Decl) {
-		if key == "" || mod == nil || decl == nil || mod.Package == "std" || strings.HasPrefix(mod.Path, "std.") {
+		if key == "" || mod == nil || decl == nil || mod.IsEmbeddedStd() {
 			return
 		}
 		if visited[key] {
@@ -1236,11 +1236,11 @@ func computeSealedTransitiveFingerprint(prog *sir.Program, implRec *sir.ImplReco
 	}
 
 	enqueueType := func(modPath, typeName string) {
-		if modPath == "" || modPath == "std" || strings.HasPrefix(modPath, "std.") {
+		if modPath == "" {
 			return
 		}
 		m := prog.CanonicalModule(modPath)
-		if m == nil || m.File == nil {
+		if m == nil || m.File == nil || m.IsEmbeddedStd() {
 			return
 		}
 		for _, d := range m.File.Decls {
@@ -1298,11 +1298,11 @@ func computeSealedTransitiveFingerprint(prog *sir.Program, implRec *sir.ImplReco
 	}
 
 	enqueueFn := func(modPath, recvType, fnName string) {
-		if modPath == "" || modPath == "std" || strings.HasPrefix(modPath, "std.") {
+		if modPath == "" {
 			return
 		}
 		m := prog.CanonicalModule(modPath)
-		if m == nil {
+		if m == nil || m.IsEmbeddedStd() {
 			return
 		}
 		if recvType == "" {
@@ -1321,11 +1321,11 @@ func computeSealedTransitiveFingerprint(prog *sir.Program, implRec *sir.ImplReco
 	}
 
 	enqueueConst := func(modPath, constName string) {
-		if modPath == "" || modPath == "std" || strings.HasPrefix(modPath, "std.") {
+		if modPath == "" {
 			return
 		}
 		m := prog.CanonicalModule(modPath)
-		if m == nil || m.File == nil {
+		if m == nil || m.File == nil || m.IsEmbeddedStd() {
 			return
 		}
 		for _, d := range m.File.Decls {
@@ -1543,7 +1543,7 @@ func diffModulesAndDecls(
 			continue
 		}
 		hMod := headProg.CanonicalModule(bMod.Path)
-		hasHMod := hMod != nil && !hMod.IsTestFile && hMod.Package != "std" && !strings.HasPrefix(hMod.Path, "std.")
+		hasHMod := hMod != nil && !hMod.IsTestFile && !hMod.IsEmbeddedStd()
 		if !hasHMod {
 			if !bMod.IsExternal {
 				// Entire root module removed: flag every `pub` declaration as signature break.
@@ -3042,7 +3042,7 @@ func userProductionModules(prog *sir.Program) []*sir.Module {
 	}
 	var out []*sir.Module
 	for _, m := range prog.Modules {
-		if m == nil || m.Package == "std" || strings.HasPrefix(m.Path, "std.") || m.IsExternal || m.IsTestFile {
+		if m == nil || m.IsEmbeddedStd() || m.IsExternal || m.IsTestFile {
 			continue
 		}
 		out = append(out, m)
@@ -3059,7 +3059,7 @@ func allNonStdProdModules(prog *sir.Program) []*sir.Module {
 	}
 	var out []*sir.Module
 	for _, m := range prog.Modules {
-		if m == nil || m.Package == "std" || strings.HasPrefix(m.Path, "std.") || m.IsTestFile {
+		if m == nil || m.IsEmbeddedStd() || m.IsTestFile {
 			continue
 		}
 		out = append(out, m)

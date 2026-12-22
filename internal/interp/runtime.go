@@ -130,10 +130,10 @@ func New(prog *sir.Program, opts Options) (*Runtime, error) {
 	}
 
 	// Build AST declaration indexes for all test-linked modules (prodLinked ⊆ testLinked)
-	// in deterministic module & declaration order.
-	for _, mod := range r.testLinked {
+	// and embedded std.* modules in deterministic module & declaration order.
+	indexModDecls := func(mod *sir.Module) {
 		if mod == nil || mod.File == nil {
-			continue
+			return
 		}
 		for _, decl := range mod.File.Decls {
 			if decl == nil {
@@ -150,6 +150,12 @@ func New(prog *sir.Program, opts Options) (*Runtime, error) {
 				r.effectDeclIndex[declKey(mod.Path, d.Name)] = d
 			}
 		}
+	}
+	for _, mod := range prog.StdModules {
+		indexModDecls(mod)
+	}
+	for _, mod := range r.testLinked {
+		indexModDecls(mod)
 	}
 
 	// Eagerly evaluate module-level constants ONLY for production-linked modules
@@ -276,7 +282,7 @@ func (r *Runtime) RunMain(ctx context.Context, modPath string) (Value, *TrapErro
 
 	if modPath != "" {
 		mod := r.prog.CanonicalModule(modPath)
-		if mod == nil || mod.File == nil || mod.Package == "std" {
+		if mod == nil || mod.File == nil || mod.IsEmbeddedStd() {
 			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("module %q not found", modPath))
 		}
 		if mod.IsExternal {
@@ -297,7 +303,7 @@ func (r *Runtime) RunMain(ctx context.Context, modPath string) (Value, *TrapErro
 		var foundMods []*sir.Module
 		var foundSigs []*sir.FnSig
 		for _, mod := range r.prodLinked {
-			if mod == nil || mod.File == nil || mod.IsExternal || mod.IsTestFile || mod.Package == "std" {
+			if mod == nil || mod.File == nil || mod.IsExternal || mod.IsTestFile || mod.IsEmbeddedStd() {
 				continue
 			}
 			if sig, ok := mod.Fns["main"]; ok && sig != nil && sig.Pub {
@@ -396,7 +402,7 @@ func (r *Runtime) RunTests(ctx context.Context, filter string) TestSummary {
 	}
 
 	for _, mod := range r.testLinked {
-		if mod == nil || mod.File == nil || mod.IsExternal || mod.Package == "std" {
+		if mod == nil || mod.File == nil || mod.IsExternal || mod.IsEmbeddedStd() {
 			continue
 		}
 		for _, fnName := range mod.FnOrder {

@@ -1106,6 +1106,7 @@ type HandlerVal struct {
 	Impl       *sir.ImplRecord
 	ImplMod    *sir.Module
 	CapturedBg *EffectEnv
+	Host       *HostRuntime
 	HostOp     HostOpFunc
 }
 
@@ -1121,6 +1122,7 @@ func (v *HandlerVal) Clone() Value {
 		Impl:       v.Impl,
 		ImplMod:    v.ImplMod,
 		CapturedBg: v.CapturedBg,
+		Host:       v.Host,
 		HostOp:     v.HostOp,
 	}
 }

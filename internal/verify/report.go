@@ -121,7 +121,14 @@ func FormatVerifyReportText(r *VerifyReport) string {
 	if r.Passed {
 		verdict = "PASSED"
 	}
-	fmt.Fprintf(&b, "sheer verify (solver=%s) — %s\n", r.Solver, verdict)
+	if r.StdVerification != nil {
+		fmt.Fprintf(&b, "sheer verify --verify-std (solver=%s) — %s\n", r.Solver, verdict)
+		sv := r.StdVerification
+		fmt.Fprintf(&b, "Embedded std.* modules: %d total (%d verified, %d l2_runtime_checked, %d no_obligations, %d failed)\n",
+			sv.TotalModules, sv.ProvedModules, sv.RuntimeCheckedModules, sv.NoObligationsModules, sv.FailedModules)
+	} else {
+		fmt.Fprintf(&b, "sheer verify (solver=%s) — %s\n", r.Solver, verdict)
+	}
 
 	// Count L2 statuses.
 	var l2Verified, l2Refuted, l2Unknown, l2Timeout, l2Error, l2Unavail int
@@ -145,6 +152,19 @@ func FormatVerifyReportText(r *VerifyReport) string {
 	}
 	fmt.Fprintf(&b, "L2 VCs: %d total (%d verified, %d refuted, %d unknown, %d timeout, %d solver_error, %d tool_unavailable)\n",
 		len(r.L2Results), l2Verified, l2Refuted, l2Unknown, l2Timeout, l2Error, l2Unavail)
+
+	if r.StdVerification != nil && len(r.StdVerification.Modules) > 0 {
+		b.WriteString("\nEmbedded std.* Modules:\n")
+		for _, m := range r.StdVerification.Modules {
+			if m.HostOpCount > 0 {
+				fmt.Fprintf(&b, "  [%s] %s (%s) — %d/%d VCs verified (hostOps=%d, contractedChecked=%d)\n",
+					m.Status, m.Module, m.File, m.VCVerified, m.VCTotal, m.HostOpCount, m.ContractedHostOpsChecked)
+			} else {
+				fmt.Fprintf(&b, "  [%s] %s (%s) — %d/%d VCs verified\n",
+					m.Status, m.Module, m.File, m.VCVerified, m.VCTotal)
+			}
+		}
+	}
 
 	if len(r.L3Results) > 0 {
 		var l3Verified, l3Refuted, l3Degraded, l3SkippedDep int

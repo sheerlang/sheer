@@ -208,16 +208,54 @@ type L3Summary struct {
 	SkippedDependency int `json:"skippedDependency,omitempty"`
 }
 
+// StdVerifyStatus classifies the verification outcome of one embedded std.* module.
+type StdVerifyStatus string
+
+const (
+	StdStatusVerified         StdVerifyStatus = "verified"
+	StdStatusL2RuntimeChecked StdVerifyStatus = "l2_runtime_checked"
+	StdStatusNoObligations    StdVerifyStatus = "no_obligations"
+	StdStatusFailed           StdVerifyStatus = "failed"
+)
+
+// StdModuleVerifyReport records the verification summary for one embedded std.* module.
+type StdModuleVerifyReport struct {
+	Module                   string          `json:"module"`
+	File                     string          `json:"file"`
+	VerifyLevel              string          `json:"verifyLevel"`
+	Status                   StdVerifyStatus `json:"status"`
+	VCTotal                  int             `json:"vcTotal"`
+	VCVerified               int             `json:"vcVerified"`
+	VCRefuted                int             `json:"vcRefuted"`
+	VCUnknown                int             `json:"vcUnknown"`
+	Rationale                string          `json:"rationale,omitempty"`
+	HostOpCount              int             `json:"hostOpCount"`
+	ContractedHostOpsChecked int             `json:"contractedHostOpsChecked"`
+}
+
+// StdVerificationReport aggregates verification outcomes for all embedded std.* modules.
+type StdVerificationReport struct {
+	ManifestSchema        string                  `json:"manifestSchema"`
+	SpecVersion           string                  `json:"specVersion"`
+	TotalModules          int                     `json:"totalModules"`
+	ProvedModules         int                     `json:"provedModules"`
+	RuntimeCheckedModules int                     `json:"runtimeCheckedModules"`
+	NoObligationsModules  int                     `json:"noObligationsModules"`
+	FailedModules         int                     `json:"failedModules"`
+	Modules               []StdModuleVerifyReport `json:"modules"`
+}
+
 // VerifyReport aggregates L2 SMT and L3 Pure-Go verification results for `sheer verify`.
 type VerifyReport struct {
-	Solver      SolverKind       `json:"solver"`
-	SolverPath  string           `json:"solverPath,omitempty"`
-	L2Results   []VCResult       `json:"l2Results"`
-	L3Results   []L3ActorResult  `json:"l3Results,omitempty"`
-	L3Summary   *L3Summary       `json:"l3Summary,omitempty"`
-	Diagnostics []cst.Diagnostic `json:"diagnostics,omitempty"`
-	Passed      bool             `json:"passed"`
-	DurationMs  int64            `json:"durationMs"`
+	Solver          SolverKind             `json:"solver"`
+	SolverPath      string                 `json:"solverPath,omitempty"`
+	L2Results       []VCResult             `json:"l2Results"`
+	L3Results       []L3ActorResult        `json:"l3Results,omitempty"`
+	L3Summary       *L3Summary             `json:"l3Summary,omitempty"`
+	StdVerification *StdVerificationReport `json:"stdVerification,omitempty"`
+	Diagnostics     []cst.Diagnostic       `json:"diagnostics,omitempty"`
+	Passed          bool                   `json:"passed"`
+	DurationMs      int64                  `json:"durationMs"`
 }
 
 // DiffSeverity classifies `sheer diff` findings into P0 (breaking/weakening) and P1 (audit).

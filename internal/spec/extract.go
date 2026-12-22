@@ -168,14 +168,12 @@ func selectModules(prog *sir.Program, opts ExtractOptions) []*sir.Module {
 	}
 
 	if opts.IncludeStd {
-		for _, stdMod := range sir.BuiltinStdModules() {
+		for _, stdMod := range prog.StdModules {
 			if stdMod == nil || seen[stdMod.Path] {
 				continue
 			}
-			if existing := prog.CanonicalModule(stdMod.Path); existing != nil {
-				seen[existing.Path] = true
-				out = append(out, existing)
-			}
+			seen[stdMod.Path] = true
+			out = append(out, stdMod)
 		}
 	}
 

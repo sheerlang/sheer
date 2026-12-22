@@ -223,13 +223,11 @@ func EvalPreludeAssocFn(typeName, fnName string, args []Value, span cst.Span) (V
 
 	case "HttpServer":
 		if fnName == "default" {
-			if len(args) != 0 {
-				return nil, NewTrap(TrapRuntime, span, fmt.Sprintf("HttpServer.default expects 0 arguments, got %d", len(args)))
+			val, trap := evalHTTPServerDefault(args)
+			if trap != nil {
+				return nil, trap.WithLocation("", span)
 			}
-			return &StructVal{
-				Module: "std.net.http",
-				Name:   "HttpServer",
-			}, nil
+			return val, nil
 		}
 	}
 	return nil, NewTrap(TrapRuntime, span, fmt.Sprintf("unknown built-in associated function `%s.%s`", typeName, fnName))

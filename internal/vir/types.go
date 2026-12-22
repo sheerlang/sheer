@@ -9,6 +9,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/sir"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
 
 // -----------------------------------------------------------------------------
@@ -82,6 +83,7 @@ type VC struct {
 	Module            string
 	Package           string
 	IsDependency      bool
+	HostOp            stdembed.HostOpID   // Non-zero when VC originates from a closed Host ABI v1 declaration
 	DeclName          string              // Owner declaration (e.g. "applyDiscount", "StockLedger.reserve")
 	File              string
 	Span              cst.Span

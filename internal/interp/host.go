@@ -23,7 +23,36 @@ import (
 	"unicode/utf8"
 
 	"github.com/sheerlang/sheer/internal/cst"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
+
+// SupportsHostOp reports whether the reference interpreter implements the
+// closed Host ABI v1 operation identified by id.
+func SupportsHostOp(id stdembed.HostOpID) bool {
+	switch id {
+	case stdembed.HostOpEnvGet,
+		stdembed.HostOpStdioPrintln,
+		stdembed.HostOpStdioPrint,
+		stdembed.HostOpStdioEprintln,
+		stdembed.HostOpStdioReadLine,
+		stdembed.HostOpFsReadText,
+		stdembed.HostOpFsWriteText,
+		stdembed.HostOpFsReadBytes,
+		stdembed.HostOpFsWriteBytes,
+		stdembed.HostOpFsExists,
+		stdembed.HostOpNetConnect,
+		stdembed.HostOpNetSend,
+		stdembed.HostOpClockNowMillis,
+		stdembed.HostOpRandomNextInt32,
+		stdembed.HostOpRandomNextInt64,
+		stdembed.HostOpRandomNextBytes,
+		stdembed.HostOpHttpServerListen,
+		stdembed.HostOpHttpServerDefault:
+		return true
+	default:
+		return false
+	}
+}
 
 func sanitizeUTF8(s string) string {
 	if utf8.ValidString(s) {
@@ -168,6 +197,7 @@ type HostConfig struct {
 	HTTPTestRequests []HTTPRequest
 	NetConnect       func(ctx context.Context, addr string) error
 	NetSend          func(ctx context.Context, addr string, payload []byte) ([]byte, error)
+	OverrideHostOp   map[stdembed.HostOpID]func(ctx context.Context, args []Value) (Value, *TrapError)
 }
 
 // HostRuntime provides concurrency-safe host effect handlers for the Sheer interpreter.
@@ -191,6 +221,7 @@ type HostRuntime struct {
 	netConnect        func(ctx context.Context, addr string) error
 	netSend           func(ctx context.Context, addr string, payload []byte) ([]byte, error)
 	onHTTPListen      func(addr string)
+	overrideHostOp    map[stdembed.HostOpID]func(ctx context.Context, args []Value) (Value, *TrapError)
 }
 
 type stdinLineResult struct {
@@ -266,6 +297,9 @@ func NewHostRuntime(cfg HostConfig) *HostRuntime {
 	if cfg.Env != nil {
 		h.env = maps.Clone(cfg.Env)
 	}
+	if cfg.OverrideHostOp != nil {
+		h.overrideHostOp = maps.Clone(cfg.OverrideHostOp)
+	}
 
 	if cfg.Stdout != nil {
 		h.stdout = cfg.Stdout
@@ -331,61 +365,95 @@ func (h *HostRuntime) CollectedHTTPResponses() []HTTPResponse {
 	return out
 }
 
+// InvokeHostOp dispatches a closed Host ABI v1 operation by its canonical HostOpID.
+// If HostConfig.OverrideHostOp registered an override for id, it is invoked instead
+// of the default host handler so tests can verify boundary contract enforcement.
+func (h *HostRuntime) InvokeHostOp(
+	ctx context.Context,
+	id stdembed.HostOpID,
+	args []Value,
+	invokeCallback func(ctx context.Context, cb Value, args []Value) (Value, *TrapError),
+) (Value, *TrapError) {
+	if h != nil && h.overrideHostOp != nil {
+		if fn, ok := h.overrideHostOp[id]; ok && fn != nil {
+			return fn(ctx, args)
+		}
+	}
+	if id == stdembed.HostOpHttpServerDefault {
+		return evalHTTPServerDefault(args)
+	}
+	if h == nil {
+		return nil, NewTrap(TrapUnhandledEffect, cst.Span{}, fmt.Sprintf("host runtime unavailable for Host ABI op %s", id.String()))
+	}
+	switch id {
+	case stdembed.HostOpEnvGet:
+		return h.execEnvGet(ctx, args)
+	case stdembed.HostOpStdioPrintln:
+		return h.execStdioPrintln(ctx, args)
+	case stdembed.HostOpStdioPrint:
+		return h.execStdioPrint(ctx, args)
+	case stdembed.HostOpStdioEprintln:
+		return h.execStdioEprintln(ctx, args)
+	case stdembed.HostOpStdioReadLine:
+		return h.execStdioReadLine(ctx, args)
+	case stdembed.HostOpFsReadText:
+		return h.execFsRead(ctx, "readText", true, args)
+	case stdembed.HostOpFsWriteText:
+		return h.execFsWriteText(ctx, args)
+	case stdembed.HostOpFsReadBytes:
+		return h.execFsRead(ctx, "readBytes", false, args)
+	case stdembed.HostOpFsWriteBytes:
+		return h.execFsWriteBytes(ctx, args)
+	case stdembed.HostOpFsExists:
+		return h.execFsExists(ctx, args)
+	case stdembed.HostOpNetConnect:
+		return h.execNetConnect(ctx, args)
+	case stdembed.HostOpNetSend:
+		return h.execNetSend(ctx, args)
+	case stdembed.HostOpClockNowMillis:
+		return h.execClockNowMillis(ctx, args)
+	case stdembed.HostOpRandomNextInt32:
+		return h.execRandomNextInt32(ctx, args)
+	case stdembed.HostOpRandomNextInt64:
+		return h.execRandomNextInt64(ctx, args)
+	case stdembed.HostOpRandomNextBytes:
+		return h.execRandomNextBytes(ctx, args)
+	case stdembed.HostOpHttpServerListen:
+		return h.execHTTPListen(ctx, args, invokeCallback)
+	default:
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("unsupported Host ABI op %s", id.String()))
+	}
+}
+
+func evalHTTPServerDefault(args []Value) (Value, *TrapError) {
+	if len(args) != 0 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("HttpServer.default expects 0 arguments, got %d", len(args)))
+	}
+	return &StructVal{
+		Module: "std.net.http",
+		Name:   "HttpServer",
+	}, nil
+}
+
 // RootHandler returns the built-in root HandlerVal ONLY for Sheer's 6 standard
 // root effects (`Env`, `Stdio`, `Fs`, `Net`, `Clock`, `Random`).
 // It explicitly rejects `std.net.http.Http` and all other effects.
 func (h *HostRuntime) RootHandler(modPath, effectName string) (*HandlerVal, bool) {
-	switch modPath {
-	case "std.os.env":
-		if effectName == "Env" {
-			return &HandlerVal{
-				EffectMod:  modPath,
-				EffectName: effectName,
-				HostOp:     h.handleEnv,
-			}, true
-		}
-	case "std.os.io":
-		if effectName == "Stdio" {
-			return &HandlerVal{
-				EffectMod:  modPath,
-				EffectName: effectName,
-				HostOp:     h.handleStdio,
-			}, true
-		}
-	case "std.os.fs":
-		if effectName == "Fs" {
-			return &HandlerVal{
-				EffectMod:  modPath,
-				EffectName: effectName,
-				HostOp:     h.handleFs,
-			}, true
-		}
-	case "std.os.net":
-		if effectName == "Net" {
-			return &HandlerVal{
-				EffectMod:  modPath,
-				EffectName: effectName,
-				HostOp:     h.handleNet,
-			}, true
-		}
-	case "std.time.clock":
-		if effectName == "Clock" {
-			return &HandlerVal{
-				EffectMod:  modPath,
-				EffectName: effectName,
-				HostOp:     h.handleClock,
-			}, true
-		}
-	case "std.random":
-		if effectName == "Random" {
-			return &HandlerVal{
-				EffectMod:  modPath,
-				EffectName: effectName,
-				HostOp:     h.handleRandom,
-			}, true
-		}
+	if !stdembed.IsRootEffectModule(modPath, effectName) {
+		return nil, false
 	}
-	return nil, false
+	return &HandlerVal{
+		EffectMod:  modPath,
+		EffectName: effectName,
+		Host:       h,
+		HostOp: func(ctx context.Context, opName string, args []Value) (Value, *TrapError) {
+			entry, ok := stdembed.LookupEffectHostOp(modPath, effectName, opName)
+			if !ok {
+				return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("unknown %s operation `%s`", effectName, opName))
+			}
+			return h.InvokeHostOp(ctx, entry.ID, args, nil)
+		},
+	}, true
 }
 
 // HTTPServerHandler returns the built-in `impl Http for HttpServer effects { Net }` handler.
@@ -397,8 +465,13 @@ func (h *HostRuntime) HTTPServerHandler(invokeCallback func(ctx context.Context,
 			Module: "std.net.http",
 			Name:   "HttpServer",
 		},
+		Host: h,
 		HostOp: func(ctx context.Context, opName string, args []Value) (Value, *TrapError) {
-			return h.handleHTTP(ctx, opName, args, invokeCallback)
+			entry, ok := stdembed.LookupImplHostOp("std.net.http", "Http", "HttpServer", opName)
+			if !ok {
+				return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("unknown Http operation `%s`", opName))
+			}
+			return h.InvokeHostOp(ctx, entry.ID, args, invokeCallback)
 		},
 	}
 }
@@ -417,10 +490,7 @@ func checkCancelled(ctx context.Context) *TrapError {
 // Standard Root Effect Handlers
 // -----------------------------------------------------------------------------
 
-func (h *HostRuntime) handleEnv(_ context.Context, opName string, args []Value) (Value, *TrapError) {
-	if opName != "get" {
-		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("unknown Env operation `%s`", opName))
-	}
+func (h *HostRuntime) execEnvGet(_ context.Context, args []Value) (Value, *TrapError) {
 	if len(args) != 1 {
 		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Env.get expects 1 argument, got %d", len(args)))
 	}
@@ -455,93 +525,94 @@ func (h *HostRuntime) handleEnv(_ context.Context, opName string, args []Value) 
 	return NewErr(StringVal(fmt.Sprintf("environment variable %q not set", name))), nil
 }
 
-func (h *HostRuntime) handleStdio(ctx context.Context, opName string, args []Value) (Value, *TrapError) {
-	switch opName {
-	case "println":
-		if len(args) != 1 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.println expects 1 argument, got %d", len(args)))
-		}
-		s, ok := args[0].(StringVal)
-		if !ok {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, "Stdio.println expects a String")
-		}
-		h.mu.Lock()
-		_, err := io.WriteString(h.stdout, string(s)+"\n")
-		h.mu.Unlock()
-		if err != nil {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.println write failed: %v", err))
-		}
-		return UnitValue, nil
-	case "print":
-		if len(args) != 1 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.print expects 1 argument, got %d", len(args)))
-		}
-		s, ok := args[0].(StringVal)
-		if !ok {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, "Stdio.print expects a String")
-		}
-		h.mu.Lock()
-		_, err := io.WriteString(h.stdout, string(s))
-		h.mu.Unlock()
-		if err != nil {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.print write failed: %v", err))
-		}
-		return UnitValue, nil
-	case "eprintln":
-		if len(args) != 1 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.eprintln expects 1 argument, got %d", len(args)))
-		}
-		s, ok := args[0].(StringVal)
-		if !ok {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, "Stdio.eprintln expects a String")
-		}
-		h.mu.Lock()
-		_, err := io.WriteString(h.stderr, string(s)+"\n")
-		h.mu.Unlock()
-		if err != nil {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.eprintln write failed: %v", err))
-		}
-		return UnitValue, nil
-	case "readLine":
-		if trap := checkCancelled(ctx); trap != nil {
-			return nil, trap
-		}
-		if len(args) != 0 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.readLine expects 0 arguments, got %d", len(args)))
-		}
-		ch := h.ensureStdinReader()
-		var (
-			res stdinLineResult
-			ok  bool
-		)
-		if ctx == nil || ctx.Done() == nil {
-			res, ok = <-ch
-		} else {
-			select {
-			case <-ctx.Done():
-				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
-			case res, ok = <-ch:
-			}
-		}
-		if !ok {
-			if ctx != nil && ctx.Err() != nil {
-				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
-			}
-			return NewErr(StringVal("EOF")), nil
-		}
-		if res.err != nil {
-			if ctx != nil && ctx.Err() != nil {
-				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
-			}
-			return NewErr(StringVal(sanitizeUTF8(res.err.Error()))), nil
-		}
-		if !utf8.ValidString(res.line) {
-			return NewErr(StringVal("invalid UTF-8 byte sequence")), nil
-		}
-		return NewOk(StringVal(res.line)), nil
-	default:
-		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("unknown Stdio operation `%s`", opName))
+func (h *HostRuntime) execStdioPrintln(_ context.Context, args []Value) (Value, *TrapError) {
+	if len(args) != 1 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.println expects 1 argument, got %d", len(args)))
 	}
+	s, ok := args[0].(StringVal)
+	if !ok {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, "Stdio.println expects a String")
+	}
+	h.mu.Lock()
+	_, err := io.WriteString(h.stdout, string(s)+"\n")
+	h.mu.Unlock()
+	if err != nil {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.println write failed: %v", err))
+	}
+	return UnitValue, nil
+}
+
+func (h *HostRuntime) execStdioPrint(_ context.Context, args []Value) (Value, *TrapError) {
+	if len(args) != 1 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.print expects 1 argument, got %d", len(args)))
+	}
+	s, ok := args[0].(StringVal)
+	if !ok {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, "Stdio.print expects a String")
+	}
+	h.mu.Lock()
+	_, err := io.WriteString(h.stdout, string(s))
+	h.mu.Unlock()
+	if err != nil {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.print write failed: %v", err))
+	}
+	return UnitValue, nil
+}
+
+func (h *HostRuntime) execStdioEprintln(_ context.Context, args []Value) (Value, *TrapError) {
+	if len(args) != 1 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.eprintln expects 1 argument, got %d", len(args)))
+	}
+	s, ok := args[0].(StringVal)
+	if !ok {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, "Stdio.eprintln expects a String")
+	}
+	h.mu.Lock()
+	_, err := io.WriteString(h.stderr, string(s)+"\n")
+	h.mu.Unlock()
+	if err != nil {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.eprintln write failed: %v", err))
+	}
+	return UnitValue, nil
+}
+
+func (h *HostRuntime) execStdioReadLine(ctx context.Context, args []Value) (Value, *TrapError) {
+	if trap := checkCancelled(ctx); trap != nil {
+		return nil, trap
+	}
+	if len(args) != 0 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Stdio.readLine expects 0 arguments, got %d", len(args)))
+	}
+	ch := h.ensureStdinReader()
+	var (
+		res stdinLineResult
+		ok  bool
+	)
+	if ctx == nil || ctx.Done() == nil {
+		res, ok = <-ch
+	} else {
+		select {
+		case <-ctx.Done():
+			return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
+		case res, ok = <-ch:
+		}
+	}
+	if !ok {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
+		}
+		return NewErr(StringVal("EOF")), nil
+	}
+	if res.err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
+		}
+		return NewErr(StringVal(sanitizeUTF8(res.err.Error()))), nil
+	}
+	if !utf8.ValidString(res.line) {
+		return NewErr(StringVal("invalid UTF-8 byte sequence")), nil
+	}
+	return NewOk(StringVal(res.line)), nil
 }
 
 func normalizeMemPath(p string) string {
@@ -572,76 +643,86 @@ func (h *HostRuntime) resolveOSPath(p string) (string, error) {
 	return targetAbs, nil
 }
 
-func (h *HostRuntime) handleFs(ctx context.Context, opName string, args []Value) (Value, *TrapError) {
+func (h *HostRuntime) execFsRead(ctx context.Context, opName string, asText bool, args []Value) (Value, *TrapError) {
 	if trap := checkCancelled(ctx); trap != nil {
 		return nil, trap
 	}
-	switch opName {
-	case "readText", "readBytes":
-		if len(args) != 1 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Fs.%s expects 1 argument, got %d", opName, len(args)))
-		}
-		pathVal, ok := args[0].(StringVal)
-		if !ok {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Fs.%s expects a String path", opName))
-		}
-		data, err := h.fsRead(string(pathVal))
-		if err != nil {
-			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
-		}
-		if opName == "readText" {
-			if !utf8.Valid(data) {
-				return NewErr(StringVal("invalid UTF-8 byte sequence")), nil
-			}
-			return NewOk(StringVal(string(data))), nil
-		}
-		return NewOk(&BytesVal{Data: data}), nil
-	case "writeText":
-		if len(args) != 2 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Fs.writeText expects 2 arguments, got %d", len(args)))
-		}
-		pathVal, ok1 := args[0].(StringVal)
-		contentVal, ok2 := args[1].(StringVal)
-		if !ok1 || !ok2 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, "Fs.writeText expects (String, String)")
-		}
-		if err := h.fsWrite(string(pathVal), []byte(contentVal)); err != nil {
-			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
-		}
-		return NewOk(UnitValue), nil
-	case "writeBytes":
-		if len(args) != 2 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Fs.writeBytes expects 2 arguments, got %d", len(args)))
-		}
-		pathVal, ok1 := args[0].(StringVal)
-		contentVal, ok2 := args[1].(*BytesVal)
-		if !ok1 || !ok2 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, "Fs.writeBytes expects (String, Bytes)")
-		}
-		var data []byte
-		if contentVal != nil {
-			data = contentVal.Data
-		}
-		if err := h.fsWrite(string(pathVal), data); err != nil {
-			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
-		}
-		return NewOk(UnitValue), nil
-	case "exists":
-		if len(args) != 1 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Fs.exists expects 1 argument, got %d", len(args)))
-		}
-		pathVal, ok := args[0].(StringVal)
-		if !ok {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, "Fs.exists expects a String path")
-		}
-		exists, err := h.fsExists(string(pathVal))
-		if err != nil {
-			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
-		}
-		return NewOk(BoolVal(exists)), nil
-	default:
-		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("unknown Fs operation `%s`", opName))
+	if len(args) != 1 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Fs.%s expects 1 argument, got %d", opName, len(args)))
 	}
+	pathVal, ok := args[0].(StringVal)
+	if !ok {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Fs.%s expects a String path", opName))
+	}
+	data, err := h.fsRead(string(pathVal))
+	if err != nil {
+		return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
+	}
+	if asText {
+		if !utf8.Valid(data) {
+			return NewErr(StringVal("invalid UTF-8 byte sequence")), nil
+		}
+		return NewOk(StringVal(string(data))), nil
+	}
+	return NewOk(&BytesVal{Data: data}), nil
+}
+
+func (h *HostRuntime) execFsWriteText(ctx context.Context, args []Value) (Value, *TrapError) {
+	if trap := checkCancelled(ctx); trap != nil {
+		return nil, trap
+	}
+	if len(args) != 2 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Fs.writeText expects 2 arguments, got %d", len(args)))
+	}
+	pathVal, ok1 := args[0].(StringVal)
+	contentVal, ok2 := args[1].(StringVal)
+	if !ok1 || !ok2 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, "Fs.writeText expects (String, String)")
+	}
+	if err := h.fsWrite(string(pathVal), []byte(contentVal)); err != nil {
+		return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
+	}
+	return NewOk(UnitValue), nil
+}
+
+func (h *HostRuntime) execFsWriteBytes(ctx context.Context, args []Value) (Value, *TrapError) {
+	if trap := checkCancelled(ctx); trap != nil {
+		return nil, trap
+	}
+	if len(args) != 2 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Fs.writeBytes expects 2 arguments, got %d", len(args)))
+	}
+	pathVal, ok1 := args[0].(StringVal)
+	contentVal, ok2 := args[1].(*BytesVal)
+	if !ok1 || !ok2 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, "Fs.writeBytes expects (String, Bytes)")
+	}
+	var data []byte
+	if contentVal != nil {
+		data = contentVal.Data
+	}
+	if err := h.fsWrite(string(pathVal), data); err != nil {
+		return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
+	}
+	return NewOk(UnitValue), nil
+}
+
+func (h *HostRuntime) execFsExists(ctx context.Context, args []Value) (Value, *TrapError) {
+	if trap := checkCancelled(ctx); trap != nil {
+		return nil, trap
+	}
+	if len(args) != 1 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Fs.exists expects 1 argument, got %d", len(args)))
+	}
+	pathVal, ok := args[0].(StringVal)
+	if !ok {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, "Fs.exists expects a String path")
+	}
+	exists, err := h.fsExists(string(pathVal))
+	if err != nil {
+		return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
+	}
+	return NewOk(BoolVal(exists)), nil
 }
 
 func (h *HostRuntime) fsRead(p string) ([]byte, error) {
@@ -714,115 +795,70 @@ func (h *HostRuntime) fsExists(p string) (bool, error) {
 	return false, err
 }
 
-func (h *HostRuntime) handleNet(ctx context.Context, opName string, args []Value) (Value, *TrapError) {
+func (h *HostRuntime) execNetConnect(ctx context.Context, args []Value) (Value, *TrapError) {
 	if trap := checkCancelled(ctx); trap != nil {
 		return nil, trap
 	}
-	switch opName {
-	case "connect":
-		if len(args) != 1 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Net.connect expects 1 argument, got %d", len(args)))
-		}
-		addrVal, ok := args[0].(StringVal)
-		if !ok {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, "Net.connect expects a String address")
-		}
-		addr := string(addrVal)
-		if h.netConnect != nil {
-			if err := h.netConnect(ctx, addr); err != nil {
-				if ctx != nil && ctx.Err() != nil {
-					return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
-				}
-				return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
-			}
-			if ctx != nil && ctx.Err() != nil {
-				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
-			}
-			return NewOk(UnitValue), nil
-		}
-		if !h.allowOS {
-			return NewErr(StringVal("network access disabled in deterministic host")), nil
-		}
-		dialCtx := ctx
-		if dialCtx == nil {
-			dialCtx = context.Background()
-		}
-		var d net.Dialer
-		conn, err := d.DialContext(dialCtx, "tcp", addr)
-		if err != nil {
+	if len(args) != 1 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Net.connect expects 1 argument, got %d", len(args)))
+	}
+	addrVal, ok := args[0].(StringVal)
+	if !ok {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, "Net.connect expects a String address")
+	}
+	addr := string(addrVal)
+	if h.netConnect != nil {
+		if err := h.netConnect(ctx, addr); err != nil {
 			if ctx != nil && ctx.Err() != nil {
 				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
 			}
 			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
 		}
-		_ = conn.Close()
 		if ctx != nil && ctx.Err() != nil {
 			return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
 		}
 		return NewOk(UnitValue), nil
-	case "send":
-		if len(args) != 2 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Net.send expects 2 arguments, got %d", len(args)))
+	}
+	if !h.allowOS {
+		return NewErr(StringVal("network access disabled in deterministic host")), nil
+	}
+	dialCtx := ctx
+	if dialCtx == nil {
+		dialCtx = context.Background()
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(dialCtx, "tcp", addr)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
 		}
-		addrVal, ok1 := args[0].(StringVal)
-		payloadVal, ok2 := args[1].(*BytesVal)
-		if !ok1 || !ok2 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, "Net.send expects (String, Bytes)")
-		}
-		var payload []byte
-		if payloadVal != nil {
-			payload = payloadVal.Data
-		}
-		if h.netSend != nil {
-			resp, err := h.netSend(ctx, string(addrVal), payload)
-			if err != nil {
-				if ctx != nil && ctx.Err() != nil {
-					return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
-				}
-				return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
-			}
-			if ctx != nil && ctx.Err() != nil {
-				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
-			}
-			cp := make([]byte, len(resp))
-			copy(cp, resp)
-			return NewOk(&BytesVal{Data: cp}), nil
-		}
-		if !h.allowOS {
-			return NewErr(StringVal("network access disabled in deterministic host")), nil
-		}
-		dialCtx := ctx
-		if dialCtx == nil {
-			dialCtx = context.Background()
-		}
-		var d net.Dialer
-		conn, err := d.DialContext(dialCtx, "tcp", string(addrVal))
-		if err != nil {
-			if ctx != nil && ctx.Err() != nil {
-				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
-			}
-			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
-		}
-		defer conn.Close()
-		if ctx != nil {
-			stop := context.AfterFunc(ctx, func() {
-				_ = conn.Close()
-			})
-			defer stop()
-			if deadline, ok := ctx.Deadline(); ok {
-				_ = conn.SetDeadline(deadline)
-			}
-		}
-		if _, err := conn.Write(payload); err != nil {
-			if ctx != nil && ctx.Err() != nil {
-				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
-			}
-			return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
-		}
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-		resp, err := io.ReadAll(conn)
+		return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
+	}
+	_ = conn.Close()
+	if ctx != nil && ctx.Err() != nil {
+		return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
+	}
+	return NewOk(UnitValue), nil
+}
+
+func (h *HostRuntime) execNetSend(ctx context.Context, args []Value) (Value, *TrapError) {
+	if trap := checkCancelled(ctx); trap != nil {
+		return nil, trap
+	}
+	if len(args) != 2 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Net.send expects 2 arguments, got %d", len(args)))
+	}
+	addrVal, ok1 := args[0].(StringVal)
+	payloadVal, ok2 := args[1].(*BytesVal)
+	if !ok1 || !ok2 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, "Net.send expects (String, Bytes)")
+	}
+	var payload []byte
+	if payloadVal != nil {
+		payload = payloadVal.Data
+	}
+	if h.netSend != nil {
+		resp, err := h.netSend(ctx, string(addrVal), payload)
 		if err != nil {
 			if ctx != nil && ctx.Err() != nil {
 				return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
@@ -832,16 +868,58 @@ func (h *HostRuntime) handleNet(ctx context.Context, opName string, args []Value
 		if ctx != nil && ctx.Err() != nil {
 			return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
 		}
-		return NewOk(&BytesVal{Data: resp}), nil
-	default:
-		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("unknown Net operation `%s`", opName))
+		cp := make([]byte, len(resp))
+		copy(cp, resp)
+		return NewOk(&BytesVal{Data: cp}), nil
 	}
+	if !h.allowOS {
+		return NewErr(StringVal("network access disabled in deterministic host")), nil
+	}
+	dialCtx := ctx
+	if dialCtx == nil {
+		dialCtx = context.Background()
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(dialCtx, "tcp", string(addrVal))
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
+		}
+		return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
+	}
+	defer conn.Close()
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, func() {
+			_ = conn.Close()
+		})
+		defer stop()
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = conn.SetDeadline(deadline)
+		}
+	}
+	if _, err := conn.Write(payload); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
+		}
+		return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+	}
+	resp, err := io.ReadAll(conn)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
+		}
+		return NewErr(StringVal(sanitizeUTF8(err.Error()))), nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, NewTrap(TrapCancelled, cst.Span{}, "execution cancelled: "+ctx.Err().Error())
+	}
+	return NewOk(&BytesVal{Data: resp}), nil
 }
 
-func (h *HostRuntime) handleClock(_ context.Context, opName string, args []Value) (Value, *TrapError) {
-	if opName != "nowMillis" {
-		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("unknown Clock operation `%s`", opName))
-	}
+func (h *HostRuntime) execClockNowMillis(_ context.Context, args []Value) (Value, *TrapError) {
 	if len(args) != 0 {
 		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Clock.nowMillis expects 0 arguments, got %d", len(args)))
 	}
@@ -859,88 +937,83 @@ func (h *HostRuntime) handleClock(_ context.Context, opName string, args []Value
 	return Int64Val(defaultDeterministicMillis), nil
 }
 
-func (h *HostRuntime) handleRandom(_ context.Context, opName string, args []Value) (Value, *TrapError) {
-	switch opName {
-	case "nextInt32":
-		if len(args) != 0 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Random.nextInt32 expects 0 arguments, got %d", len(args)))
-		}
-		if h.useSeededRandom {
-			h.mu.Lock()
-			v := int32(h.rng.Uint32())
-			h.mu.Unlock()
-			return Int32Val(v), nil
-		}
-		var buf [4]byte
-		if _, err := io.ReadFull(cryptorand.Reader, buf[:]); err != nil {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Random.nextInt32 failed: %v", err))
-		}
-		return Int32Val(int32(binary.LittleEndian.Uint32(buf[:]))), nil
-	case "nextInt64":
-		if len(args) != 0 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Random.nextInt64 expects 0 arguments, got %d", len(args)))
-		}
-		if h.useSeededRandom {
-			h.mu.Lock()
-			v := int64(h.rng.Uint64())
-			h.mu.Unlock()
-			return Int64Val(v), nil
-		}
-		var buf [8]byte
-		if _, err := io.ReadFull(cryptorand.Reader, buf[:]); err != nil {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Random.nextInt64 failed: %v", err))
-		}
-		return Int64Val(int64(binary.LittleEndian.Uint64(buf[:]))), nil
-	case "nextBytes":
-		if len(args) != 1 {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Random.nextBytes expects 1 argument, got %d", len(args)))
-		}
-		lenVal, ok := args[0].(Int32Val)
-		if !ok {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, "Random.nextBytes expects an Int32 length")
-		}
-		if lenVal < 0 {
-			return nil, NewTrap(TrapBounds, cst.Span{}, fmt.Sprintf("Random.nextBytes negative length: %d", lenVal))
-		}
-		if lenVal > maxRandomBytes {
-			return nil, NewTrap(TrapBounds, cst.Span{}, fmt.Sprintf("Random.nextBytes requested byte count %d exceeds safe limit %d", lenVal, maxRandomBytes))
-		}
-		out := make([]byte, int(lenVal))
-		if h.useSeededRandom {
-			h.mu.Lock()
-			for i := 0; i < len(out); i += 8 {
-				word := h.rng.Uint64()
-				var tmp [8]byte
-				binary.LittleEndian.PutUint64(tmp[:], word)
-				copy(out[i:], tmp[:])
-			}
-			h.mu.Unlock()
-			return &BytesVal{Data: out}, nil
-		}
-		if _, err := io.ReadFull(cryptorand.Reader, out); err != nil {
-			return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Random.nextBytes failed: %v", err))
-		}
-		return &BytesVal{Data: out}, nil
-	default:
-		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("unknown Random operation `%s`", opName))
+func (h *HostRuntime) execRandomNextInt32(_ context.Context, args []Value) (Value, *TrapError) {
+	if len(args) != 0 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Random.nextInt32 expects 0 arguments, got %d", len(args)))
 	}
+	if h.useSeededRandom {
+		h.mu.Lock()
+		v := int32(h.rng.Uint32())
+		h.mu.Unlock()
+		return Int32Val(v), nil
+	}
+	var buf [4]byte
+	if _, err := io.ReadFull(cryptorand.Reader, buf[:]); err != nil {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Random.nextInt32 failed: %v", err))
+	}
+	return Int32Val(int32(binary.LittleEndian.Uint32(buf[:]))), nil
+}
+
+func (h *HostRuntime) execRandomNextInt64(_ context.Context, args []Value) (Value, *TrapError) {
+	if len(args) != 0 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Random.nextInt64 expects 0 arguments, got %d", len(args)))
+	}
+	if h.useSeededRandom {
+		h.mu.Lock()
+		v := int64(h.rng.Uint64())
+		h.mu.Unlock()
+		return Int64Val(v), nil
+	}
+	var buf [8]byte
+	if _, err := io.ReadFull(cryptorand.Reader, buf[:]); err != nil {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Random.nextInt64 failed: %v", err))
+	}
+	return Int64Val(int64(binary.LittleEndian.Uint64(buf[:]))), nil
+}
+
+func (h *HostRuntime) execRandomNextBytes(_ context.Context, args []Value) (Value, *TrapError) {
+	if len(args) != 1 {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Random.nextBytes expects 1 argument, got %d", len(args)))
+	}
+	lenVal, ok := args[0].(Int32Val)
+	if !ok {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, "Random.nextBytes expects an Int32 length")
+	}
+	if lenVal < 0 {
+		return nil, NewTrap(TrapBounds, cst.Span{}, fmt.Sprintf("Random.nextBytes negative length: %d", lenVal))
+	}
+	if lenVal > maxRandomBytes {
+		return nil, NewTrap(TrapBounds, cst.Span{}, fmt.Sprintf("Random.nextBytes requested byte count %d exceeds safe limit %d", lenVal, maxRandomBytes))
+	}
+	out := make([]byte, int(lenVal))
+	if h.useSeededRandom {
+		h.mu.Lock()
+		for i := 0; i < len(out); i += 8 {
+			word := h.rng.Uint64()
+			var tmp [8]byte
+			binary.LittleEndian.PutUint64(tmp[:], word)
+			copy(out[i:], tmp[:])
+		}
+		h.mu.Unlock()
+		return &BytesVal{Data: out}, nil
+	}
+	if _, err := io.ReadFull(cryptorand.Reader, out); err != nil {
+		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Random.nextBytes failed: %v", err))
+	}
+	return &BytesVal{Data: out}, nil
 }
 
 // -----------------------------------------------------------------------------
 // Standard HTTP Server Adapter (`impl Http for HttpServer effects { Net }`)
 // -----------------------------------------------------------------------------
 
-func (h *HostRuntime) handleHTTP(
+func (h *HostRuntime) execHTTPListen(
 	ctx context.Context,
-	opName string,
 	args []Value,
 	invokeCallback func(ctx context.Context, cb Value, args []Value) (Value, *TrapError),
 ) (Value, *TrapError) {
 	if trap := checkCancelled(ctx); trap != nil {
 		return nil, trap
-	}
-	if opName != "listen" {
-		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("unknown Http operation `%s`", opName))
 	}
 	if len(args) != 2 {
 		return nil, NewTrap(TrapRuntime, cst.Span{}, fmt.Sprintf("Http.listen expects 2 arguments, got %d", len(args)))

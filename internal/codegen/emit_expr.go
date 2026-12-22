@@ -8,6 +8,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/sir"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
 
 type localBinding struct {
@@ -2908,7 +2909,7 @@ func (e *fnEmitter) emitFnRef(expr cst.Expr, sig *sir.FnSig) (string, error) {
 		if targetCall == "" {
 			return "", fmt.Errorf("codegen: unsupported Prelude FnRef %s.%s", sig.ReceiverType, sig.Name)
 		}
-	} else if sig.Module == "std.net.http" && sig.ReceiverType == "HttpServer" && sig.Name == "default" {
+	} else if sig.HostOp == stdembed.HostOpHttpServerDefault {
 		targetCall = "shrNewHostHttpServer()"
 	} else {
 		var goName string
@@ -3296,8 +3297,8 @@ func (e *fnEmitter) emitCallAssocFn(call *cst.CallExpr, res *sir.CallResolution,
 		return "", nil, fmt.Errorf("codegen: unsupported Prelude associated function %s.%s", res.ReceiverType, res.Name)
 	}
 
-	// std.net.http.HttpServer.default()
-	if res.Module == "std.net.http" && res.ReceiverType == "HttpServer" && res.Name == "default" {
+	// Closed Host ABI v1 associated functions (std.net.http.HttpServer.default).
+	if res.Sig != nil && res.Sig.HostOp == stdembed.HostOpHttpServerDefault {
 		return "shrNewHostHttpServer()", actualRetType, nil
 	}
 

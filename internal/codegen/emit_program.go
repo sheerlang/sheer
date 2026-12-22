@@ -10,7 +10,36 @@ import (
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/sir"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
+
+// SupportsHostOp reports whether the Go codegen backend implements the closed
+// Host ABI v1 operation identified by id.
+func SupportsHostOp(id stdembed.HostOpID) bool {
+	switch id {
+	case stdembed.HostOpEnvGet,
+		stdembed.HostOpStdioPrintln,
+		stdembed.HostOpStdioPrint,
+		stdembed.HostOpStdioEprintln,
+		stdembed.HostOpStdioReadLine,
+		stdembed.HostOpFsReadText,
+		stdembed.HostOpFsWriteText,
+		stdembed.HostOpFsReadBytes,
+		stdembed.HostOpFsWriteBytes,
+		stdembed.HostOpFsExists,
+		stdembed.HostOpNetConnect,
+		stdembed.HostOpNetSend,
+		stdembed.HostOpClockNowMillis,
+		stdembed.HostOpRandomNextInt32,
+		stdembed.HostOpRandomNextInt64,
+		stdembed.HostOpRandomNextBytes,
+		stdembed.HostOpHttpServerListen,
+		stdembed.HostOpHttpServerDefault:
+		return true
+	default:
+		return false
+	}
+}
 
 // fileBuilder accumulates Go source code and tracks stdlib imports for a single
 // emitted `.go` file so every emitted file has zero unused imports.
@@ -82,8 +111,32 @@ func declKey(modPath, name string) string {
 	return modPath + "." + name
 }
 
-func isStdModule(modPath string) bool {
-	return modPath == "std" || strings.HasPrefix(modPath, "std.")
+func stdModuleFileName(modPath string) string {
+	trimmed := strings.TrimPrefix(modPath, "std.")
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	lastUnderscore := false
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			b.WriteByte(c + ('a' - 'A'))
+			lastUnderscore = false
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+			b.WriteByte(c)
+			lastUnderscore = false
+		default:
+			if b.Len() > 0 && !lastUnderscore {
+				b.WriteByte('_')
+				lastUnderscore = true
+			}
+		}
+	}
+	slug := strings.Trim(b.String(), "_")
+	if slug == "" {
+		slug = "mod"
+	}
+	return "shr_mod_std_" + slug + ".go"
 }
 
 func mangleInvokeEffectOp(effMod, effName, opName string) string {
@@ -178,12 +231,18 @@ func generateProgram(prog *sir.Program, opts Options) (*Output, error) {
 		}
 	}
 
-	// Collect linked non-builtin modules in canonical sorted mod.Path order (P0-2: Verified Set = Linked Set).
+	// Collect linked user/external modules and reached pure embedded std.* modules
+	// in canonical sorted mod.Path order (P0-2: Verified Set = Linked Set; Opus B2:
+	// Host-ABI std.* modules keep shr_std.go + runtime_src.go untouched and NEVER
+	// emit shr_mod_std_*.go).
 	linkedMods := sir.LinkedModules(prog, sir.LinkOptions{
 		IncludeTests: opts.Mode == ModeTest,
 	})
 	for _, mod := range linkedMods {
-		if mod == nil || mod.File == nil || isStdModule(mod.Path) {
+		if mod == nil || mod.File == nil {
+			continue
+		}
+		if mod.IsEmbeddedStd() && stdembed.ModuleHasHostBindings(mod.Path) {
 			continue
 		}
 		pe.includedMods = append(pe.includedMods, mod)
@@ -220,8 +279,16 @@ func generateProgram(prog *sir.Program, opts Options) (*Output, error) {
 	}
 	files = append(files, stdFile)
 
-	for idx, mod := range pe.includedMods {
-		modFile, modErr := pe.emitModuleFile(idx, mod)
+	userModIdx := 0
+	for _, mod := range pe.includedMods {
+		filename := ""
+		if mod.IsEmbeddedStd() {
+			filename = stdModuleFileName(mod.Path)
+		} else {
+			filename = ModuleFileName(userModIdx, mod.Path)
+			userModIdx++
+		}
+		modFile, modErr := pe.emitModuleFile(filename, mod)
 		if modErr != nil {
 			return nil, modErr
 		}
@@ -397,12 +464,15 @@ func (pe *programEmitter) emitStdFile() (GeneratedFile, error) {
 	fb := newFileBuilder()
 
 	// Emit the 6 standard root effect interfaces and their boundary wrappers.
+	// Pass the real embedded *sir.Module (Opus B6) so contract checks emit exact
+	// `<std:...>:line:col` spans matching interp byte-for-byte.
 	for _, spec := range stdRootEffects {
 		td := LookupTypeDecl(pe.prog, spec.mod, spec.name)
 		if td == nil {
 			continue
 		}
-		if err := pe.emitEffectDecl(fb, nil, td); err != nil {
+		stdMod := pe.prog.CanonicalModule(spec.mod)
+		if err := pe.emitEffectDecl(fb, stdMod, td); err != nil {
 			return GeneratedFile{}, err
 		}
 	}
@@ -414,7 +484,8 @@ func (pe *programEmitter) emitStdFile() (GeneratedFile, error) {
 	// and built-in `impl Http for HttpServer effects { Net }` handler adapter.
 	if pe.includeHTTP {
 		if httpTD := LookupTypeDecl(pe.prog, "std.net.http", "Http"); httpTD != nil {
-			if err := pe.emitEffectDecl(fb, nil, httpTD); err != nil {
+			httpMod := pe.prog.CanonicalModule("std.net.http")
+			if err := pe.emitEffectDecl(fb, httpMod, httpTD); err != nil {
 				return GeneratedFile{}, err
 			}
 		}
@@ -553,12 +624,11 @@ func (_h %s) shrO_listen(_c shrCtx, _ev_E any, shrL_addr_0 string, shrL_handler_
 `, handlerType, netIface, handlerType)
 }
 
-func (pe *programEmitter) emitModuleFile(idx int, mod *sir.Module) (GeneratedFile, error) {
+func (pe *programEmitter) emitModuleFile(filename string, mod *sir.Module) (GeneratedFile, error) {
 	fb := newFileBuilder()
 	if err := pe.emitModuleDecls(fb, mod); err != nil {
 		return GeneratedFile{}, err
 	}
-	filename := ModuleFileName(idx, mod.Path)
 	content, err := fb.format(filename)
 	if err != nil {
 		return GeneratedFile{}, err
@@ -643,7 +713,7 @@ func (pe *programEmitter) emitInitConsts(fb *fileBuilder) error {
 func (pe *programEmitter) selectMainEntrypoint() (*sir.Module, *sir.FnSig, error) {
 	if pe.opts.MainModule != "" {
 		mod := pe.prog.CanonicalModule(pe.opts.MainModule)
-		if mod == nil || mod.File == nil || isStdModule(mod.Path) {
+		if mod == nil || mod.File == nil || mod.IsEmbeddedStd() {
 			return nil, nil, fmt.Errorf("codegen: main module %q not found", pe.opts.MainModule)
 		}
 		if mod.IsExternal {
@@ -662,7 +732,7 @@ func (pe *programEmitter) selectMainEntrypoint() (*sir.Module, *sir.FnSig, error
 	var foundMods []*sir.Module
 	var foundSigs []*sir.FnSig
 	for _, mod := range pe.includedMods {
-		if mod.IsExternal || mod.IsTestFile || mod.Package == "std" {
+		if mod.IsExternal || mod.IsTestFile || mod.IsEmbeddedStd() {
 			continue
 		}
 		if sig := mod.Fns["main"]; sig != nil && sig.Pub {
@@ -801,7 +871,7 @@ type testEntry struct {
 func (pe *programEmitter) emitTestEntrypoint(fb *fileBuilder) error {
 	var tests []testEntry
 	for _, mod := range pe.includedMods {
-		if mod.IsExternal {
+		if mod.IsExternal || mod.IsEmbeddedStd() {
 			continue
 		}
 		for _, fnName := range mod.FnOrder {

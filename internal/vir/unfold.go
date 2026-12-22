@@ -10,6 +10,7 @@ import (
 
 	"github.com/sheerlang/sheer/internal/cst"
 	"github.com/sheerlang/sheer/internal/sir"
+	"github.com/sheerlang/sheer/internal/stdembed"
 )
 
 const (
@@ -50,9 +51,9 @@ func newProgEnv(prog *sir.Program, reg *TypeRegistry, nsPrefix string, diags *[]
 	if prog == nil {
 		return env
 	}
-	for _, mod := range prog.Modules {
+	indexMod := func(mod *sir.Module) {
 		if mod == nil || mod.File == nil {
-			continue
+			return
 		}
 		for _, decl := range mod.File.Decls {
 			switch d := decl.(type) {
@@ -72,6 +73,12 @@ func newProgEnv(prog *sir.Program, reg *TypeRegistry, nsPrefix string, diags *[]
 				}
 			}
 		}
+	}
+	for _, mod := range prog.StdModules {
+		indexMod(mod)
+	}
+	for _, mod := range prog.Modules {
+		indexMod(mod)
 	}
 	return env
 }
@@ -562,6 +569,10 @@ func (s *lowerState) emitVC(kind VCKind, polarity VCPolarity, span cst.Span, msg
 		}
 		goal = wrapUnfoldLets(s.unfoldLets, g)
 	}
+	var hostOp stdembed.HostOpID
+	if s.ctx.fnSig != nil {
+		hostOp = s.ctx.fnSig.HostOp
+	}
 	vc := finalizeVC(vcBuildInput{
 		id:                       s.ctx.nextVCID(kind),
 		kind:                     kind,
@@ -569,6 +580,7 @@ func (s *lowerState) emitVC(kind VCKind, polarity VCPolarity, span cst.Span, msg
 		module:                   modPath,
 		pkgName:                  pkgName,
 		isDependency:             isDep,
+		hostOp:                   hostOp,
 		declName:                 s.ctx.declName,
 		file:                     s.ctx.file,
 		span:                     span,
@@ -3517,9 +3529,11 @@ func (s *lowerState) lowerCallExpr(e *cst.CallExpr) Expr {
 		return s.ctx.freshSym("call", s.exprType(e))
 	}
 
-	// Prelude / wrapper built-ins (`List.*`, `Map.*`, `Set.*`, `String.*`, `Bytes.*`, `T.from`, `T.value`, `HttpServer.default`)
+	// Prelude / wrapper built-ins (`List.*`, `Map.*`, `Set.*`, `String.*`, `Bytes.*`, `T.from`, `T.value`)
 	// have res.Sig.IsBuiltin == true even when res.Kind is CallMethod or CallAssocFn.
-	if res.Kind == sir.CallBuiltin || (res.Kind != sir.CallEffectOp && res.Sig != nil && res.Sig.IsBuiltin) {
+	// Closed Host ABI v1 `HttpServer.default()` has HostOp == HostOpHttpServerDefault.
+	if res.Kind == sir.CallBuiltin ||
+		(res.Kind != sir.CallEffectOp && res.Sig != nil && (res.Sig.IsBuiltin || res.Sig.HostOp == stdembed.HostOpHttpServerDefault)) {
 		return s.lowerBuiltinCall(e, res)
 	}
 
